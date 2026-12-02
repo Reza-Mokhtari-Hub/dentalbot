@@ -192,7 +192,14 @@ export async function handleWorkerRequest(
 
   const corsHeaders = buildCorsHeaders(request, env);
   const url = new URL(request.url);
-  const path = url.pathname;
+  let path = url.pathname;
+  if (path.length > 1 && path.endsWith("/")) {
+    path = path.slice(0, -1);
+  }
+  if (path === "/api/auth/status" || path === "/api/auth/me") path = "/api/v1/auth/status";
+  if (path === "/api/auth/setup") path = "/api/v1/auth/setup";
+  if (path === "/api/auth/login") path = "/api/v1/auth/login";
+  if (path === "/api/auth/logout") path = "/api/v1/auth/logout";
   const method = request.method.toUpperCase();
 
   if (method === "OPTIONS") {

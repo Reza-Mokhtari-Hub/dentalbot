@@ -82,6 +82,33 @@ describe("D1 Seed and Operator Auth Regression Suite", () => {
     assert.equal(loginBody.success, true);
     assert.ok(loginBody.sessionToken);
 
+    // 5b. Legacy /api/auth/login compatibility and trailing slash normalization
+    const legacyLoginReq = new Request("http://localhost/api/auth/login/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: "SecureAdminPassword!2026" }),
+    });
+    const legacyLoginRes = await handleWorkerRequest(legacyLoginReq, env);
+    assert.equal(legacyLoginRes.status, 200);
+
+    // 5c. OPTIONS preflight
+    const optionsReq = new Request("http://localhost/api/v1/auth/login", {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:3000" },
+    });
+    const optionsRes = await handleWorkerRequest(optionsReq, env);
+    assert.equal(optionsRes.status, 204);
+    assert.ok(optionsRes.headers.get("Access-Control-Allow-Methods"));
+
+    // 5d. Missing fields return 400
+    const missingReq = new Request("http://localhost/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin" }),
+    });
+    const missingRes = await handleWorkerRequest(missingReq, env);
+    assert.equal(missingRes.status, 400);
+
     // 6. Verify an invalid password returns HTTP 401 rather than HTTP 500
     const badLoginReq = new Request("http://localhost/api/v1/auth/login", {
       method: "POST",
@@ -92,6 +119,11 @@ describe("D1 Seed and Operator Auth Regression Suite", () => {
     assert.equal(badLoginRes.status, 401);
     const badLoginBody = await badLoginRes.json() as any;
     assert.equal(badLoginBody.success, false);
+
+    // 6b. Protected endpoints require auth (401)
+    const protReq = new Request("http://localhost/api/v1/overview", { method: "GET" });
+    const protRes = await handleWorkerRequest(protReq, env);
+    assert.equal(protRes.status, 401);
 
     // 7. Verify that existing administrator records remain intact
     const adminRow = await db.prepare("SELECT username, role FROM bot_users WHERE username = 'admin'").first<{ username: string; role: string }>();
