@@ -8,142 +8,46 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
   defaultLanguage?: string;
   defaultTimezone?: string;
 }): Promise<void> {
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS bot_users (
-      id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      display_name TEXT NOT NULL DEFAULT 'اپراتور ربات تحریریه',
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'admin',
-      is_active INTEGER NOT NULL DEFAULT 1,
-      last_login_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS bot_sessions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES bot_users(id) ON DELETE CASCADE,
-      token_hash TEXT NOT NULL UNIQUE,
-      user_agent TEXT DEFAULT '',
-      expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_bot_sessions_token ON bot_sessions(token_hash, expires_at);
-    CREATE TABLE IF NOT EXISTS bot_kv_settings (
-      key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS author_connections (
-      id TEXT PRIMARY KEY DEFAULT 'default',
-      email TEXT NOT NULL DEFAULT '',
-      dentalfy_base_url TEXT NOT NULL DEFAULT 'https://dentalfy.ir',
-      encrypted_password TEXT,
-      password_iv TEXT,
-      auth_mode TEXT NOT NULL DEFAULT 'author_session',
-      encrypted_session_json TEXT,
-      session_iv TEXT,
-      author_id TEXT,
-      author_name TEXT,
-      author_role TEXT,
-      author_permissions_json TEXT NOT NULL DEFAULT '[]',
-      connection_status TEXT NOT NULL DEFAULT 'disconnected',
-      last_login_at TEXT,
-      last_verified_at TEXT,
-      session_expires_at TEXT,
-      last_error_code TEXT,
-      last_error_message TEXT,
-      login_attempt_count INTEGER NOT NULL DEFAULT 0,
-      failed_attempt_count INTEGER NOT NULL DEFAULT 0,
-      last_attempt_at TEXT,
-      rate_limited_until TEXT,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS activity_logs (
-      id TEXT PRIMARY KEY,
-      timestamp_utc TEXT NOT NULL,
-      display_timestamp TEXT NOT NULL,
-      timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
-      severity TEXT NOT NULL DEFAULT 'INFO',
-      category TEXT NOT NULL DEFAULT 'system',
-      action TEXT NOT NULL,
-      description TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'info',
-      job_id TEXT,
-      article_id TEXT,
-      provider_id TEXT,
-      model_id TEXT,
-      duration_ms INTEGER,
-      error_code TEXT,
-      details_json TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_activity_logs_ts ON activity_logs(timestamp_utc DESC);
-    CREATE INDEX IF NOT EXISTS idx_activity_logs_sev_cat ON activity_logs(severity, category, status);
-    CREATE INDEX IF NOT EXISTS idx_activity_logs_job ON activity_logs(job_id);
-    CREATE TABLE IF NOT EXISTS error_logs (
-      id TEXT PRIMARY KEY,
-      activity_log_id TEXT,
-      timestamp_utc TEXT NOT NULL,
-      display_timestamp TEXT NOT NULL,
-      timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
-      severity TEXT NOT NULL DEFAULT 'ERROR',
-      category TEXT NOT NULL,
-      action TEXT NOT NULL,
-      message TEXT NOT NULL,
-      error_code TEXT,
-      stack_or_details TEXT,
-      job_id TEXT,
-      article_id TEXT,
-      is_resolved INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_error_logs_ts ON error_logs(timestamp_utc DESC);
-    CREATE INDEX IF NOT EXISTS idx_error_logs_cat_sev ON error_logs(category, severity);
-    CREATE INDEX IF NOT EXISTS idx_error_logs_job ON error_logs(job_id);
-    CREATE TABLE IF NOT EXISTS weekly_reports (
-      id TEXT PRIMARY KEY,
-      period_start_utc TEXT NOT NULL,
-      period_end_utc TEXT NOT NULL,
-      period_label TEXT NOT NULL,
-      timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
-      generated_at_utc TEXT NOT NULL,
-      trigger_type TEXT NOT NULL DEFAULT 'scheduled',
-      status TEXT NOT NULL DEFAULT 'completed',
-      summary_json TEXT NOT NULL,
-      markdown_report TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(period_start_utc, period_end_utc)
-    );
-    CREATE INDEX IF NOT EXISTS idx_weekly_reports_period ON weekly_reports(period_end_utc DESC);
-    CREATE TABLE IF NOT EXISTS weekly_report_settings (
-      id TEXT PRIMARY KEY DEFAULT 'default',
-      enabled INTEGER NOT NULL DEFAULT 1,
-      report_day INTEGER NOT NULL DEFAULT 5,
-      report_time TEXT NOT NULL DEFAULT '09:00',
-      timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
-      retention_days INTEGER NOT NULL DEFAULT 90,
-      last_generated_at TEXT,
-      next_run_at TEXT,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
+  try {
+    const tableCheck = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='automation_settings'")
+      .first();
+    if (!tableCheck) {
+      throw new Error(
+        "Database initialization error: Required tables (e.g. automation_settings) do not exist. Please apply D1 migrations using wrangler d1 migrations apply."
+      );
+    }
+  } catch (err: any) {
+    if (err.message && err.message.includes("Database initialization error")) {
+      throw err;
+    }
+  }
 
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO author_connections (id, dentalfy_base_url, auth_mode, connection_status)
-       VALUES ('default', ?, 'author_session', 'disconnected')`
-    )
-    .bind(defaults?.dentalfyBaseUrl || "https://dentalfy.ir")
-    .run();
+  try {
+    const connCheck = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='author_connections'").first();
+    if (connCheck) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO author_connections (id, dentalfy_base_url, auth_mode, connection_status)
+           VALUES ('default', ?, 'author_session', 'disconnected')`
+        )
+        .bind(defaults?.dentalfyBaseUrl || "https://dentalfy.ir")
+        .run();
+    }
+  } catch {}
 
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO weekly_report_settings (id, enabled, report_day, report_time, timezone, retention_days)
-       VALUES ('default', 1, 5, '09:00', ?, 90)`
-    )
-    .bind(defaults?.defaultTimezone || "Asia/Tehran")
-    .run();
+  try {
+    const weeklyCheck = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='weekly_report_settings'").first();
+    if (weeklyCheck) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO weekly_report_settings (id, enabled, report_day, report_time, timezone, retention_days)
+           VALUES ('default', 1, 5, '09:00', ?, 90)`
+        )
+        .bind(defaults?.defaultTimezone || "Asia/Tehran")
+        .run();
+    }
+  } catch {}
 
   const existingSettings = await db
     .prepare("SELECT id FROM automation_settings WHERE id = ?")
@@ -246,6 +150,7 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
  * locally in tests and preview without external Wrangler/D1 credentials.
  */
 export async function createLocalNodeD1Database(dbPath: string, migrationSql: string): Promise<D1DatabaseLike> {
+  // @ts-ignore
   const { DatabaseSync } = await import("node:sqlite");
   const sqlite = new DatabaseSync(dbPath);
   sqlite.exec("PRAGMA journal_mode = WAL;");

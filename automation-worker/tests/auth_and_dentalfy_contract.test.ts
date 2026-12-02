@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
 import { createLocalNodeD1Database } from "../src/db/d1.ts";
 import {
@@ -13,17 +12,21 @@ import { handleWorkerRequest } from "../src/router.ts";
 import type { WorkerEnv } from "../src/types.ts";
 
 const MIGRATION_0001 = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0001_init.sql"),
+  new URL("../migrations/0001_init.sql", import.meta.url),
   "utf8"
 );
 const MIGRATION_0002 = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0002_bot_auth.sql"),
+  new URL("../migrations/0002_bot_auth.sql", import.meta.url),
+  "utf8"
+);
+const MIGRATION_0003 = fs.readFileSync(
+  new URL("../migrations/0003_author_logs_weekly.sql", import.meta.url),
   "utf8"
 );
 const MASTER_KEY = "unit-test-encryption-master-key-32b!!";
 
 async function createWorkerTestEnv(extra?: Partial<WorkerEnv>): Promise<WorkerEnv> {
-  const db = await createLocalNodeD1Database(":memory:", `${MIGRATION_0001}\n${MIGRATION_0002}`);
+  const db = await createLocalNodeD1Database(":memory:", `${MIGRATION_0001}\n${MIGRATION_0002}\n${MIGRATION_0003}`);
   return {
     DB: db,
     ENCRYPTION_MASTER_KEY: MASTER_KEY,

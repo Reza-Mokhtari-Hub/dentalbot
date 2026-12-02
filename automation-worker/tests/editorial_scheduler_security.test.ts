@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
 import { createLocalNodeD1Database, ensureAutomationSeedData } from "../src/db/d1.ts";
 import { computeCategoryBalance } from "../src/editorial/balancing.ts";
@@ -19,7 +18,7 @@ import {
 } from "../src/security/crypto.ts";
 
 const MIGRATION_SQL = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0001_init.sql"),
+  new URL("../migrations/0001_init.sql", import.meta.url),
   "utf8"
 );
 

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
 import { createLocalNodeD1Database, ensureAutomationSeedData } from "../src/db/d1.ts";
 import {
@@ -33,11 +32,11 @@ import { encryptSecret } from "../src/security/crypto.ts";
 import type { WorkerEnv } from "../src/types.ts";
 
 const MIGRATION_0001 = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0001_init.sql"),
+  new URL("../migrations/0001_init.sql", import.meta.url),
   "utf8"
 );
 const MIGRATION_0003 = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0003_author_logs_weekly.sql"),
+  new URL("../migrations/0003_author_logs_weekly.sql", import.meta.url),
   "utf8"
 );
 

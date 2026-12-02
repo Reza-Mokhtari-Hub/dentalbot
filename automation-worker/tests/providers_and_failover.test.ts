@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { createLocalNodeD1Database, ensureAutomationSeedData } from "../src/db/d1.ts";
 import {
@@ -14,7 +13,7 @@ import { encryptSecret } from "../src/security/crypto.ts";
 import type { WorkerEnv } from "../src/types.ts";
 
 const MIGRATION_SQL = fs.readFileSync(
-  path.resolve(process.cwd(), "automation-worker/migrations/0001_init.sql"),
+  new URL("../migrations/0001_init.sql", import.meta.url),
   "utf8"
 );
 const MASTER_KEY = "test-master-encryption-key-32-bytes!!";
