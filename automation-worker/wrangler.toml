@@ -1,7 +1,7 @@
 name = "dentalfy-ai-editorial-worker"
 main = "src/worker.ts"
 compatibility_date = "2025-11-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["fetch_redirect_error"]
 
 # Serve the standalone Persian RTL Bot Dashboard SPA directly from Cloudflare Workers Static Assets
 # Run `npm run build` at repo root first so ../dist is populated.
@@ -21,7 +21,7 @@ ALLOWED_ORIGINS = ""
 [[d1_databases]]
 binding = "DB"
 database_name = "dentalfy-automation-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "f2a54a9f-e248-4749-9077-1ae4d03da668"
 migrations_dir = "migrations"
 
 # Cloudflare Cron Trigger (UTC dispatcher - evaluates both article IANA schedules and weekly performance reports in D1)
