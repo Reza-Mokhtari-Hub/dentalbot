@@ -1,0 +1,50 @@
+name = "dentalfy-ai-editorial-worker"
+main = "src/worker.ts"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Serve the standalone Persian RTL Bot Dashboard SPA directly from Cloudflare Workers Static Assets
+# Run `npm run build` at repo root first so ../dist is populated.
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/health"]
+
+[vars]
+DENTALFY_BASE_URL = "https://dentalfy.ir"
+DEFAULT_LANGUAGE = "fa-IR"
+DEFAULT_TIMEZONE = "Asia/Tehran"
+ALLOWED_ORIGINS = ""
+
+# Cloudflare D1 Persistent Automation Database
+[[d1_databases]]
+binding = "DB"
+database_name = "dentalfy-automation-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Cloudflare Cron Trigger (UTC dispatcher - evaluates both article IANA schedules and weekly performance reports in D1)
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Optional Cloudflare Workers AI binding (enable if using Workers AI provider)
+# [ai]
+# binding = "AI"
+
+# Optional Cloudflare Queues (available on Workers Paid plan; Worker falls back to D1 persistent job queue if omitted)
+# [[queues.producers]]
+# binding = "ARTICLE_QUEUE"
+# queue = "dentalfy-article-jobs"
+# [[queues.consumers]]
+# queue = "dentalfy-article-jobs"
+# max_batch_size = 1
+# max_retries = 3
+# dead_letter_queue = "dentalfy-article-dlq"
+
+# Required Cloudflare Secrets (configure with `wrangler secret put <NAME>`):
+# - ENCRYPTION_MASTER_KEY      : Base64-encoded 32-byte AES-256-GCM key for provider API keys, author credentials/session & tokens at rest
+# - DENTALFY_AUTOMATION_TOKEN  : Optional restricted Dentalfy AI Writer token (dfy_live_...) if using automation_token mode instead of Author Login
+# - BOT_ADMIN_USERNAME         : Optional initial dashboard login username (default: admin; or claim via First-Run UI)
+# - BOT_ADMIN_PASSWORD         : Optional initial dashboard login password (min 8 chars; or claim via First-Run UI)
+# - WORKER_ADMIN_HMAC_SECRET   : Optional HMAC-SHA256 secret for programmatic server-to-worker automation calls

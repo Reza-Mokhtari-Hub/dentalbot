@@ -1,0 +1,2201 @@
+import {
+  AuthorAuthError,
+  disconnectAuthorConnection,
+  ensureActiveAuthorSession,
+  getAuthorConnectionRow,
+  loginAuthorWithDentalfy,
+  saveAuthorCredentials,
+  toPublicAuthorConnection,
+  verifyStoredAuthorSession,
+} from "./dentalfy/authorAuth.ts";
+import {
+  resolveActiveDentalfyAuthMode,
+  resolveDentalfyToken,
+  verifyDentalfyConnection,
+} from "./dentalfy/client.ts";
+import { ensureAutomationSeedData } from "./db/d1.ts";
+import { computeCategoryBalance } from "./editorial/balancing.ts";
+import { evaluateDuplicateContent } from "./editorial/dedupe.ts";
+import {
+  approveOrRestorePromptVersion,
+  composeLayeredSystemPrompt,
+  getActiveMasterPrompt,
+  saveNewMasterPromptVersion,
+} from "./editorial/prompts.ts";
+import {
+  createArticleJob,
+  runArticleJobPipeline,
+  syncCategoriesAndArticleIndex,
+} from "./jobs/pipeline.ts";
+import {
+  cleanupExpiredLogs,
+  exportActivityLogsToCsv,
+  exportActivityLogsToJson,
+  getActivitySummaryCounters,
+  queryActivityLogs,
+  queryErrorLogs,
+  recordActivityLog,
+  redactSensitiveString,
+} from "./logging/logger.ts";
+import { createProviderAdapter } from "./providers/adapters.ts";
+import { OFFICIAL_PROVIDER_CATALOG, PROVIDER_ONBOARDING_STEPS } from "./providers/catalog.ts";
+import { executeWithFailover, type AdapterFactory } from "./providers/router.ts";
+import {
+  computeNextWeeklyReportRunIso,
+  evaluateWeeklyReportCron,
+  generateWeeklyReport,
+  getWeeklyReportSettings,
+  type WeeklyReportRecord,
+} from "./reporting/weekly.ts";
+import {
+  gatherVerifiedDentalResearch,
+  verifyCitationIdentifier,
+} from "./research/sources.ts";
+import {
+  computeNextScheduledRunIso,
+  evaluateScheduleAt,
+  getScheduleCounts,
+  isValidIanaTimezone,
+  type ScheduleSettingsRow,
+} from "./scheduler/engine.ts";
+import {
+  createBotSession,
+  extractBearerToken,
+  getBotUserCount,
+  hashBotPassword,
+  syncEnvBootstrapAdmin,
+  verifyBotPassword,
+  verifyBotSessionToken,
+  type VerifiedBotSession,
+} from "./security/auth.ts";
+import {
+  decryptSecret,
+  encryptSecret,
+  maskApiKey,
+  sha256Hex,
+  validateHttpsEndpointUrl,
+  verifyHmacRequest,
+} from "./security/crypto.ts";
+import { ALL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
+
+let bootStartupLogged = false;
+
+function buildCorsHeaders(request: Request, env: WorkerEnv): Record<string, string> {
+  const origin = request.headers.get("origin");
+  const baseHeaders: Record<string, string> = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+  };
+  if (!origin) return baseHeaders;
+
+  try {
+    const reqUrl = new URL(request.url);
+    const originUrl = new URL(origin);
+    const allowedList = (env.ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const sameOrigin = originUrl.origin === reqUrl.origin;
+    const explicitlyAllowed = allowedList.includes(originUrl.origin);
+    const localPreview =
+      originUrl.hostname === "localhost" ||
+      originUrl.hostname === "127.0.0.1" ||
+      originUrl.hostname.endsWith(".pages.dev") ||
+      originUrl.hostname.endsWith(".workers.dev");
+
+    if (sameOrigin || explicitlyAllowed || localPreview) {
+      return {
+        ...baseHeaders,
+        "Access-Control-Allow-Origin": origin,
+        Vary: "Origin",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers":
+          "Content-Type, Authorization, Idempotency-Key, X-Dentalfy-Timestamp, X-Dentalfy-Nonce, X-Dentalfy-Signature",
+      };
+    }
+  } catch {
+    // ignore malformed origin
+  }
+  return baseHeaders;
+}
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      ...(extraHeaders || {}),
+    },
+  });
+}
+
+async function auditEvent(env: WorkerEnv, actor: string, action: string, target: string, details = "") {
+  await env.DB
+    .prepare("INSERT INTO audit_events (id, actor, action, target, details) VALUES (?, ?, ?, ?, ?)")
+    .bind(crypto.randomUUID(), actor, action, target, details.slice(0, 400))
+    .run();
+}
+
+export async function handleWorkerRequest(
+  request: Request,
+  env: WorkerEnv,
+  options?: {
+    skipHmacForTrustedInProcess?: boolean;
+    adapterFactory?: AdapterFactory;
+    waitUntil?: (p: Promise<unknown>) => void;
+  }
+): Promise<Response> {
+  await ensureAutomationSeedData(env.DB, {
+    dentalfyBaseUrl: env.DENTALFY_BASE_URL,
+    defaultLanguage: env.DEFAULT_LANGUAGE,
+    defaultTimezone: env.DEFAULT_TIMEZONE,
+  });
+  await syncEnvBootstrapAdmin(env);
+
+  if (!bootStartupLogged) {
+    bootStartupLogged = true;
+    await recordActivityLog(env.DB, {
+      severity: "INFO",
+      category: "startup",
+      action: "worker_initialized",
+      description: "سرویس ربات تحریریه دنتالفای آماده دریافت درخواست‌ها است.",
+      status: "info",
+    }).catch(() => {});
+  }
+
+  const corsHeaders = buildCorsHeaders(request, env);
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
+  const respond = (data: unknown, status = 200) => jsonResponse(data, status, corsHeaders);
+
+  if (path === "/health" && method === "GET") {
+    const settings = await env.DB
+      .prepare("SELECT is_enabled, is_paused, schedule_mode, next_run_at FROM automation_settings WHERE id = 'default'")
+      .first();
+    return respond({ ok: true, service: "dentalfy-ai-editorial-worker", settings });
+  }
+
+  const rawBody = method === "GET" || method === "HEAD" ? "" : await request.text();
+  let body: any = {};
+  if (rawBody) {
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return respond({ success: false, error: "Invalid JSON request body" }, 400);
+    }
+  }
+
+  const db = env.DB;
+
+  // -------------------------------------------------------------------------
+  // 0. STANDALONE BOT OPERATOR AUTHENTICATION (PUBLIC ENDPOINTS)
+  // -------------------------------------------------------------------------
+  if (path === "/api/v1/auth/status" && method === "GET") {
+    const userCount = await getBotUserCount(db);
+    const bearer = extractBearerToken(request);
+    const session = bearer ? await verifyBotSessionToken(db, bearer) : null;
+    return respond({
+      success: true,
+      setupRequired: userCount === 0,
+      envAdminConfigured: Boolean((env.BOT_ADMIN_PASSWORD || "").trim()),
+      authenticated: Boolean(session),
+      user: session?.user || null,
+    });
+  }
+
+  if (path === "/api/v1/auth/setup" && method === "POST") {
+    const userCount = await getBotUserCount(db);
+    if (userCount > 0) {
+      return respond({ success: false, error: "حساب مدیر ربات قبلاً ثبت شده است. لطفاً وارد شوید." }, 409);
+    }
+    const username = String(body.username || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    const displayName = String(body.displayName || "مدیر ربات تحریریه").trim();
+    if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+      return respond(
+        { success: false, error: "نام کاربری باید بین ۳ تا ۳۲ کاراکتر لاتین (حروف، اعداد، . _ -) باشد." },
+        400
+      );
+    }
+    if (password.length < 8) {
+      return respond({ success: false, error: "رمز عبور باید حداقل ۸ کاراکتر باشد." }, 400);
+    }
+
+    const userId = `bot-user-${crypto.randomUUID().slice(0, 8)}`;
+    const passwordHash = await hashBotPassword(password);
+    await db
+      .prepare(
+        `INSERT INTO bot_users (id, username, display_name, password_hash, role, is_active, last_login_at)
+         VALUES (?, ?, ?, ?, 'admin', 1, datetime('now'))`
+      )
+      .bind(userId, username, displayName, passwordHash)
+      .run();
+
+    const sess = await createBotSession(db, userId, request.headers.get("user-agent") || "");
+    await auditEvent(env, username, "bot_admin_setup", userId, "Initial standalone bot operator created");
+    return respond(
+      {
+        success: true,
+        sessionToken: sess.sessionToken,
+        expiresAt: sess.expiresAt,
+        user: { id: userId, username, displayName, role: "admin", lastLoginAt: new Date().toISOString() },
+      },
+      201
+    );
+  }
+
+  if (path === "/api/v1/auth/login" && method === "POST") {
+    const username = String(body.username || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    if (!username || !password) {
+      return respond({ success: false, error: "نام کاربری و رمز عبور الزامی است." }, 400);
+    }
+
+    const userRow = await db
+      .prepare("SELECT * FROM bot_users WHERE username = ? LIMIT 1")
+      .bind(username)
+      .first<Record<string, any>>();
+
+    if (!userRow || !userRow.is_active) {
+      await auditEvent(env, username || "anonymous", "bot_login_failed", "auth", "User not found or inactive");
+      return respond({ success: false, error: "نام کاربری یا رمز عبور نادرست است." }, 401);
+    }
+
+    const valid = await verifyBotPassword(password, String(userRow.password_hash || ""));
+    if (!valid) {
+      await auditEvent(env, username, "bot_login_failed", userRow.id, "Invalid password");
+      return respond({ success: false, error: "نام کاربری یا رمز عبور نادرست است." }, 401);
+    }
+
+    await db
+      .prepare("UPDATE bot_users SET last_login_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+      .bind(userRow.id)
+      .run();
+
+    const sess = await createBotSession(db, String(userRow.id), request.headers.get("user-agent") || "");
+    await auditEvent(env, username, "bot_login_success", String(userRow.id));
+    return respond({
+      success: true,
+      sessionToken: sess.sessionToken,
+      expiresAt: sess.expiresAt,
+      user: {
+        id: String(userRow.id),
+        username: String(userRow.username),
+        displayName: String(userRow.display_name || username),
+        role: String(userRow.role || "admin"),
+        lastLoginAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  if (path === "/api/v1/auth/logout" && method === "POST") {
+    const bearer = extractBearerToken(request);
+    if (bearer) {
+      const tokenHash = await sha256Hex(bearer);
+      await db.prepare("DELETE FROM bot_sessions WHERE token_hash = ?").bind(tokenHash).run();
+    }
+    return respond({ success: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // AUTHENTICATION GATE FOR ALL PROTECTED /api/v1/* ENDPOINTS
+  // -------------------------------------------------------------------------
+  let currentSession: VerifiedBotSession | null = null;
+  let actorName = "admin";
+
+  if (!options?.skipHmacForTrustedInProcess) {
+    const bearer = extractBearerToken(request);
+    if (bearer) {
+      currentSession = await verifyBotSessionToken(db, bearer);
+      if (!currentSession) {
+        return respond({ success: false, error: "نشست کاربری منقضی شده یا نامعتبر است." }, 401);
+      }
+      actorName = currentSession.user.username;
+    } else if (request.headers.get("x-dentalfy-signature")) {
+      const hmacCheck = await verifyHmacRequest({
+        db: env.DB,
+        secret: env.WORKER_ADMIN_HMAC_SECRET || "",
+        method,
+        path: `${url.pathname}${url.search}`,
+        body: rawBody,
+        timestampHeader: request.headers.get("x-dentalfy-timestamp"),
+        nonceHeader: request.headers.get("x-dentalfy-nonce"),
+        signatureHeader: request.headers.get("x-dentalfy-signature"),
+      });
+      if (!hmacCheck.ok) {
+        return respond({ success: false, error: hmacCheck.error }, hmacCheck.status);
+      }
+      actorName = "hmac_service";
+    } else {
+      return respond({ success: false, error: "احراز هویت برای دسترسی به داشبورد ربات الزامی است." }, 401);
+    }
+  }
+
+  try {
+    // -----------------------------------------------------------------------
+    // PROTECTED BOT AUTH & SECURITY SETTINGS ROUTES
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/auth/sessions" && method === "GET") {
+      if (!currentSession) {
+        return respond({ success: true, sessions: [] });
+      }
+      const rows = await db
+        .prepare(
+          `SELECT id, user_agent as userAgent, expires_at as expiresAt, created_at as createdAt,
+                  CASE WHEN id = ? THEN 1 ELSE 0 END as isCurrent
+           FROM bot_sessions
+           WHERE user_id = ? AND expires_at > datetime('now')
+           ORDER BY created_at DESC`
+        )
+        .bind(currentSession.sessionId, currentSession.user.id)
+        .all();
+      return respond({ success: true, sessions: rows.results, user: currentSession.user });
+    }
+
+    if (path === "/api/v1/auth/revoke-others" && method === "POST") {
+      if (!currentSession) {
+        return respond({ success: false, error: "فقط در نشست کاربری فعال در دسترس است." }, 400);
+      }
+      await db
+        .prepare("DELETE FROM bot_sessions WHERE user_id = ? AND id != ?")
+        .bind(currentSession.user.id, currentSession.sessionId)
+        .run();
+      await auditEvent(env, actorName, "bot_sessions_revoked", currentSession.user.id);
+      return respond({ success: true });
+    }
+
+    if (path === "/api/v1/auth/change-credentials" && method === "POST") {
+      if (!currentSession) {
+        return respond({ success: false, error: "نشست کاربری یافت نشد." }, 401);
+      }
+      const currentPassword = String(body.currentPassword || "");
+      const newUsername = String(body.newUsername || currentSession.user.username).trim().toLowerCase();
+      const newDisplayName = String(body.newDisplayName || currentSession.user.displayName).trim();
+      const newPassword = String(body.newPassword || "");
+
+      const userRow = await db
+        .prepare("SELECT * FROM bot_users WHERE id = ?")
+        .bind(currentSession.user.id)
+        .first<Record<string, any>>();
+      if (!userRow) return respond({ success: false, error: "کاربر یافت نشد." }, 404);
+
+      if (!(await verifyBotPassword(currentPassword, String(userRow.password_hash || "")))) {
+        return respond({ success: false, error: "رمز عبور فعلی نادرست است." }, 401);
+      }
+      if (!/^[a-z0-9_.-]{3,32}$/.test(newUsername)) {
+        return respond({ success: false, error: "نام کاربری جدید معتبر نیست." }, 400);
+      }
+      if (newPassword && newPassword.length < 8) {
+        return respond({ success: false, error: "رمز عبور جدید باید حداقل ۸ کاراکتر باشد." }, 400);
+      }
+
+      const nextHash = newPassword ? await hashBotPassword(newPassword) : String(userRow.password_hash);
+      await db
+        .prepare(
+          `UPDATE bot_users SET username = ?, display_name = ?, password_hash = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(newUsername, newDisplayName || newUsername, nextHash, currentSession.user.id)
+        .run();
+
+      await db
+        .prepare("DELETE FROM bot_sessions WHERE user_id = ? AND id != ?")
+        .bind(currentSession.user.id, currentSession.sessionId)
+        .run();
+
+      await auditEvent(env, actorName, "bot_credentials_updated", newUsername);
+      return respond({
+        success: true,
+        user: {
+          ...currentSession.user,
+          username: newUsername,
+          displayName: newDisplayName || newUsername,
+        },
+      });
+    }
+    // -----------------------------------------------------------------------
+    // 1. OVERVIEW
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/overview" && method === "GET") {
+      const settings = await db.prepare("SELECT * FROM automation_settings WHERE id = 'default'").first<Record<string, any>>();
+      const counts = await getScheduleCounts(db);
+      const [
+        awaitingReviewRow,
+        completedRow,
+        failedRow,
+        dupRejectRow,
+        avgQualRow,
+        providersRows,
+        usageMonthRow,
+        unreadNotifs,
+      ] = await Promise.all([
+        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed' AND requested_submission_status = 'pending'").first<{ cnt: number }>(),
+        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed'").first<{ cnt: number }>(),
+        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('failed','waiting_for_provider')").first<{ cnt: number }>(),
+        db.prepare("SELECT COUNT(*) as cnt FROM topic_candidates WHERE status = 'rejected'").first<{ cnt: number }>(),
+        db.prepare("SELECT AVG(overall_score) as avgScore FROM quality_reports").first<{ avgScore: number | null }>(),
+        db
+          .prepare(
+            `SELECT p.id, p.name, p.slug, p.billing_tier as billingTier, p.is_enabled as isEnabled,
+                    COALESCE(ph.status, 'unknown') as healthStatus, ph.rate_limit_events as rateLimitEvents
+             FROM providers p LEFT JOIN provider_health ph ON ph.provider_id = p.id`
+          )
+          .all(),
+        db
+          .prepare("SELECT COUNT(*) as requests, COALESCE(SUM(total_tokens),0) as tokens, COALESCE(SUM(estimated_cost_usd),0) as cost FROM model_usage WHERE created_at >= datetime('now', '-30 days')")
+          .first<{ requests: number; tokens: number; cost: number }>(),
+        db.prepare("SELECT * FROM notification_events ORDER BY created_at DESC LIMIT 10").all(),
+      ]);
+
+      const balance = await computeCategoryBalance(db, 30);
+      const [authorConnRow, activeAuthMode, unresolvedErrRow, latestWeeklyRow] = await Promise.all([
+        getAuthorConnectionRow(env).catch(() => null),
+        resolveActiveDentalfyAuthMode(env).catch(() => "author_session" as const),
+        db.prepare("SELECT COUNT(*) as cnt FROM error_logs WHERE is_resolved = 0").first<{ cnt: number }>().catch(() => null),
+        db
+          .prepare("SELECT id, period_label as periodLabel, generated_at_utc as generatedAtUtc, trigger_type as triggerType FROM weekly_reports ORDER BY generated_at_utc DESC LIMIT 1")
+          .first<{ id: string; periodLabel: string; generatedAtUtc: string; triggerType: string }>()
+          .catch(() => null),
+      ]);
+
+      return respond({
+        success: true,
+        overview: {
+          robotEnabled: Boolean(settings?.is_enabled),
+          isPaused: Boolean(settings?.is_paused),
+          freeOnlyMode: Boolean(settings?.free_only_mode),
+          autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
+          scheduleMode: settings?.schedule_mode || "daily",
+          timezone: settings?.timezone || "Asia/Tehran",
+          nextRunAt: settings?.next_run_at || null,
+          lastRunAt: settings?.last_run_at || null,
+          articlesToday: counts.todayCount,
+          articlesThisMonth: counts.monthCount,
+          activeJobs: counts.activeJobsCount,
+          awaitingReview: Number(awaitingReviewRow?.cnt || 0),
+          completedCount: Number(completedRow?.cnt || 0),
+          failedOrWaitingCount: Number(failedRow?.cnt || 0),
+          duplicateCandidatesRejected: Number(dupRejectRow?.cnt || 0),
+          averageQualityScore: avgQualRow?.avgScore !== null && avgQualRow?.avgScore !== undefined ? Number(avgQualRow.avgScore.toFixed(1)) : null,
+          providers: providersRows.results,
+          categoryBalance: balance,
+          usage30d: usageMonthRow,
+          notifications: unreadNotifs.results,
+          dentalfyTokenConfigured: Boolean(settings?.dentalfy_token_configured || env.DENTALFY_AUTOMATION_TOKEN),
+          activeAuthMode,
+          authorConnection: authorConnRow ? toPublicAuthorConnection(authorConnRow) : null,
+          unresolvedErrorsCount: Number(unresolvedErrRow?.cnt || 0),
+          latestWeeklyReport: latestWeeklyRow || null,
+        },
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. PROVIDERS & OFFICIAL DIRECTORY
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/providers/catalog" && method === "GET") {
+      return respond({
+        success: true,
+        catalog: OFFICIAL_PROVIDER_CATALOG,
+        onboardingSteps: PROVIDER_ONBOARDING_STEPS,
+      });
+    }
+
+    if (path === "/api/v1/providers" && method === "GET") {
+      const rows = await db
+        .prepare(
+          `SELECT p.id, p.slug, p.name, p.category, p.protocol, p.base_url as baseUrl,
+                  p.docs_url as docsUrl, p.api_key_page_url as apiKeyPageUrl, p.pricing_url as pricingUrl,
+                  p.model_catalog_url as modelCatalogUrl, p.billing_tier as billingTier,
+                  p.trial_available as trialAvailable, p.requires_payment_warning as requiresPaymentWarning,
+                  p.limitations, p.key_mask as keyMask, p.key_version as keyVersion,
+                  p.is_enabled as isEnabled, p.is_custom as isCustom,
+                  p.last_synced_at as lastSyncedAt, p.last_tested_at as lastTestedAt, p.created_at as createdAt,
+                  COALESCE(ph.status, 'unknown') as healthStatus,
+                  ph.rate_limit_events as rateLimitEvents, ph.daily_failures as dailyFailures,
+                  ph.cooldown_until as cooldownUntil, ph.last_error_message as lastErrorMessage,
+                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id) as totalModels,
+                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1) as enabledModels
+           FROM providers p
+           LEFT JOIN provider_health ph ON ph.provider_id = p.id
+           ORDER BY p.created_at DESC`
+        )
+        .all();
+      return respond({ success: true, providers: rows.results });
+    }
+
+    if (path === "/api/v1/providers" && method === "POST") {
+      const slug = String(body.slug || "").trim().toLowerCase();
+      const catalogMatch = OFFICIAL_PROVIDER_CATALOG.find((c) => c.slug === slug);
+      const name = String(body.name || catalogMatch?.name || "").trim();
+      const protocol = String(body.protocol || catalogMatch?.protocol || "openai_compatible");
+      const rawBaseUrl = String(body.baseUrl || catalogMatch?.baseUrl || "").trim();
+      const rawApiKey = String(body.apiKey || "").trim();
+
+      if (!name || !rawBaseUrl) {
+        return respond({ success: false, error: "Provider name and HTTPS base URL are required" }, 400);
+      }
+
+      const urlCheck = validateHttpsEndpointUrl(rawBaseUrl);
+      if (!urlCheck.ok) {
+        return respond({ success: false, error: urlCheck.error }, 400);
+      }
+
+      let encryptedApiKey: string | null = null;
+      let keyIv: string | null = null;
+      let keyMask = "";
+      if (rawApiKey) {
+        const masterKey = env.ENCRYPTION_MASTER_KEY || "";
+        const enc = await encryptSecret(rawApiKey, masterKey);
+        encryptedApiKey = enc.ciphertext;
+        keyIv = enc.iv;
+        keyMask = maskApiKey(rawApiKey);
+      } else if (protocol !== "cloudflare_ai") {
+        return respond({ success: false, error: "API key is required for external AI providers" }, 400);
+      }
+
+      const id = `prov-${slug || "custom"}-${Date.now()}`;
+      const finalSlug = slug || `custom-${Date.now()}`;
+
+      await db
+        .prepare(
+          `INSERT INTO providers (
+             id, slug, name, category, protocol, base_url, docs_url, api_key_page_url,
+             pricing_url, model_catalog_url, billing_tier, trial_available,
+             requires_payment_warning, limitations, encrypted_api_key, key_iv,
+             key_mask, is_enabled, is_custom
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          id,
+          finalSlug,
+          name,
+          catalogMatch ? "built_in" : "custom",
+          protocol,
+          urlCheck.url,
+          String(body.docsUrl || catalogMatch?.docsUrl || ""),
+          String(body.apiKeyPageUrl || catalogMatch?.apiKeyPageUrl || ""),
+          String(body.pricingUrl || catalogMatch?.pricingUrl || ""),
+          String(body.modelCatalogUrl || catalogMatch?.modelCatalogUrl || ""),
+          String(body.billingTier || catalogMatch?.billingTier || "unknown"),
+          catalogMatch?.trialAvailable ? 1 : 0,
+          catalogMatch?.requiresPaymentWarning ? 1 : 0,
+          String(body.limitations || catalogMatch?.limitations || ""),
+          encryptedApiKey,
+          keyIv,
+          keyMask,
+          body.isEnabled === false ? 0 : 1,
+          catalogMatch ? 0 : 1
+        )
+        .run();
+
+      await db
+        .prepare("INSERT OR IGNORE INTO provider_health (provider_id, status) VALUES (?, 'unknown')")
+        .bind(id)
+        .run();
+
+      await auditEvent(env, actorName, "provider_added", name, `Protocol: ${protocol}`);
+      return respond({ success: true, id, keyMask }, 201);
+    }
+
+    const provMatch = /^\/api\/v1\/providers\/([^/]+)$/.exec(path);
+    if (provMatch && method === "PUT") {
+      const id = provMatch[1];
+      const existing = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!existing) return respond({ success: false, error: "Provider not found" }, 404);
+
+      const baseUrl = body.baseUrl ? validateHttpsEndpointUrl(String(body.baseUrl)) : { ok: true as const, url: existing.base_url };
+      if (!baseUrl.ok) return respond({ success: false, error: baseUrl.error }, 400);
+
+      let encryptedApiKey = existing.encrypted_api_key;
+      let keyIv = existing.key_iv;
+      let keyMask = existing.key_mask;
+      let keyVersion = Number(existing.key_version || 1);
+
+      if (typeof body.apiKey === "string" && body.apiKey.trim()) {
+        const enc = await encryptSecret(body.apiKey.trim(), env.ENCRYPTION_MASTER_KEY || "");
+        encryptedApiKey = enc.ciphertext;
+        keyIv = enc.iv;
+        keyMask = maskApiKey(body.apiKey.trim());
+        keyVersion += 1;
+      }
+
+      await db
+        .prepare(
+          `UPDATE providers SET
+             name = ?, base_url = ?, billing_tier = ?, is_enabled = ?,
+             encrypted_api_key = ?, key_iv = ?, key_mask = ?, key_version = ?,
+             updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(
+          String(body.name || existing.name),
+          baseUrl.url,
+          String(body.billingTier || existing.billing_tier),
+          typeof body.isEnabled === "boolean" ? (body.isEnabled ? 1 : 0) : existing.is_enabled,
+          encryptedApiKey,
+          keyIv,
+          keyMask,
+          keyVersion,
+          id
+        )
+        .run();
+
+      await auditEvent(env, actorName, "provider_updated", existing.name);
+      return respond({ success: true, keyMask, keyVersion });
+    }
+
+    if (provMatch && method === "DELETE") {
+      const id = provMatch[1];
+      // Preserve historical job_logs / model_usage / quota_events; remove provider config only
+      await db.prepare("DELETE FROM providers WHERE id = ?").bind(id).run();
+      await auditEvent(env, actorName, "provider_deleted", id);
+      return respond({ success: true });
+    }
+
+    const provTestMatch = /^\/api\/v1\/providers\/([^/]+)\/test$/.exec(path);
+    if (provTestMatch && method === "POST") {
+      const id = provTestMatch[1];
+      const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+
+      const apiKey = p.encrypted_api_key && p.key_iv
+        ? await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "")
+        : "";
+      const adapter = (options?.adapterFactory || createProviderAdapter)({
+        id: p.id,
+        slug: p.slug,
+        name: p.name,
+        protocol: p.protocol,
+        baseUrl: p.base_url,
+        apiKey,
+        billingTier: p.billing_tier,
+        workersAiBinding: env.AI,
+      });
+
+      const testRes = await adapter.testConnection(body.modelId);
+      await db
+        .prepare("UPDATE providers SET last_tested_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO provider_health (provider_id, status, last_error_message, last_checked_at, updated_at)
+           VALUES (?, ?, ?, datetime('now'), datetime('now'))
+           ON CONFLICT(provider_id) DO UPDATE SET
+             status = excluded.status,
+             last_error_message = excluded.last_error_message,
+             last_checked_at = datetime('now'),
+             updated_at = datetime('now')`
+        )
+        .bind(id, testRes.ok ? "healthy" : "temporarily_unavailable", testRes.ok ? null : testRes.message)
+        .run();
+
+      return respond({ success: testRes.ok, ...testRes });
+    }
+
+    const provRefreshMatch = /^\/api\/v1\/providers\/([^/]+)\/models\/refresh$/.exec(path);
+    if (provRefreshMatch && method === "POST") {
+      const id = provRefreshMatch[1];
+      const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+
+      const apiKey = p.encrypted_api_key && p.key_iv
+        ? await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "")
+        : "";
+      const adapter = (options?.adapterFactory || createProviderAdapter)({
+        id: p.id,
+        slug: p.slug,
+        name: p.name,
+        protocol: p.protocol,
+        baseUrl: p.base_url,
+        apiKey,
+        billingTier: p.billing_tier,
+        workersAiBinding: env.AI,
+      });
+
+      const discovered = await adapter.listModels();
+      for (const m of discovered) {
+        await db
+          .prepare(
+            `INSERT INTO provider_models (
+               id, provider_id, model_id, display_name, context_window, max_output_tokens,
+               input_modalities_json, output_modalities_json, supports_json, supports_tools,
+               supports_reasoning, supports_vision, supports_embeddings, is_free_tier,
+               pricing_summary, is_enabled, health_status, discovered_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', datetime('now'))
+             ON CONFLICT(provider_id, model_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               context_window = COALESCE(excluded.context_window, provider_models.context_window),
+               max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens),
+               input_modalities_json = excluded.input_modalities_json,
+               output_modalities_json = excluded.output_modalities_json,
+               supports_json = COALESCE(excluded.supports_json, provider_models.supports_json),
+               supports_tools = COALESCE(excluded.supports_tools, provider_models.supports_tools),
+               supports_reasoning = COALESCE(excluded.supports_reasoning, provider_models.supports_reasoning),
+               supports_vision = COALESCE(excluded.supports_vision, provider_models.supports_vision),
+               supports_embeddings = COALESCE(excluded.supports_embeddings, provider_models.supports_embeddings),
+               is_free_tier = COALESCE(excluded.is_free_tier, provider_models.is_free_tier),
+               pricing_summary = excluded.pricing_summary,
+               discovered_at = datetime('now')`
+          )
+          .bind(
+            `pm-${id}-${m.modelId}`,
+            id,
+            m.modelId,
+            m.displayName,
+            m.contextWindow,
+            m.maxOutputTokens,
+            JSON.stringify(m.inputModalities),
+            JSON.stringify(m.outputModalities),
+            m.supportsJson === null ? null : m.supportsJson ? 1 : 0,
+            m.supportsTools === null ? null : m.supportsTools ? 1 : 0,
+            m.supportsReasoning === null ? null : m.supportsReasoning ? 1 : 0,
+            m.supportsVision === null ? null : m.supportsVision ? 1 : 0,
+            m.supportsEmbeddings === null ? null : m.supportsEmbeddings ? 1 : 0,
+            m.isFreeTier === null ? null : m.isFreeTier ? 1 : 0,
+            m.pricingSummary
+          )
+          .run();
+      }
+
+      await db.prepare("UPDATE providers SET last_synced_at = datetime('now') WHERE id = ?").bind(id).run();
+      await auditEvent(env, actorName, "models_refreshed", p.name, `${discovered.length} models`);
+      return respond({ success: true, count: discovered.length, models: discovered });
+    }
+
+    const provHealthResetMatch = /^\/api\/v1\/providers\/([^/]+)\/health\/reset$/.exec(path);
+    if (provHealthResetMatch && method === "POST") {
+      const id = provHealthResetMatch[1];
+      await db
+        .prepare("UPDATE provider_health SET status = 'healthy', consecutive_failures = 0, cooldown_until = NULL, last_error_message = NULL, updated_at = datetime('now') WHERE provider_id = ?")
+        .bind(id)
+        .run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. MODELS EXPLORER
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/models" && method === "GET") {
+      const rows = await db
+        .prepare(
+          `SELECT pm.*, p.name as providerName, p.slug as providerSlug, p.billing_tier as providerBillingTier
+           FROM provider_models pm
+           JOIN providers p ON p.id = pm.provider_id
+           ORDER BY p.name ASC, pm.model_id ASC`
+        )
+        .all();
+      return respond({ success: true, models: rows.results });
+    }
+
+    const modelUpdateMatch = /^\/api\/v1\/models\/([^/]+)$/.exec(path);
+    if (modelUpdateMatch && method === "PUT") {
+      const id = decodeURIComponent(modelUpdateMatch[1]);
+      const existing = await db.prepare("SELECT * FROM provider_models WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!existing) return respond({ success: false, error: "Model not found" }, 404);
+
+      const isEnabled = typeof body.isEnabled === "boolean" ? (body.isEnabled ? 1 : 0) : existing.is_enabled;
+      const assignedTasks = Array.isArray(body.assignedTasks) ? JSON.stringify(body.assignedTasks) : existing.assigned_tasks_json;
+
+      await db
+        .prepare("UPDATE provider_models SET is_enabled = ?, assigned_tasks_json = ? WHERE id = ?")
+        .bind(isEnabled, assignedTasks, id)
+        .run();
+      return respond({ success: true });
+    }
+
+    const modelTestMatch = /^\/api\/v1\/models\/([^/]+)\/test$/.exec(path);
+    if (modelTestMatch && method === "POST") {
+      const id = decodeURIComponent(modelTestMatch[1]);
+      const modelRow = await db
+        .prepare("SELECT pm.*, p.slug, p.name as providerName, p.protocol, p.base_url, p.billing_tier, p.encrypted_api_key, p.key_iv FROM provider_models pm JOIN providers p ON p.id = pm.provider_id WHERE pm.id = ?")
+        .bind(id)
+        .first<Record<string, any>>();
+      if (!modelRow) return respond({ success: false, error: "Model not found" }, 404);
+
+      const apiKey = modelRow.encrypted_api_key && modelRow.key_iv
+        ? await decryptSecret(modelRow.encrypted_api_key, modelRow.key_iv, env.ENCRYPTION_MASTER_KEY || "")
+        : "";
+      const adapter = (options?.adapterFactory || createProviderAdapter)({
+        id: modelRow.provider_id,
+        slug: modelRow.slug,
+        name: modelRow.providerName,
+        protocol: modelRow.protocol,
+        baseUrl: modelRow.base_url,
+        apiKey,
+        billingTier: modelRow.billing_tier,
+        workersAiBinding: env.AI,
+      });
+
+      const start = Date.now();
+      try {
+        const res = await adapter.generateText(modelRow.model_id, {
+          systemPrompt: "Reply with OK.",
+          userPrompt: "Ping",
+          maxOutputTokens: 16,
+          timeoutMs: 15000,
+        });
+        const latencyMs = Date.now() - start;
+        await db
+          .prepare("UPDATE provider_models SET health_status = 'healthy', last_tested_at = datetime('now'), last_test_latency_ms = ?, last_error = NULL WHERE id = ?")
+          .bind(latencyMs, id)
+          .run();
+        return respond({ success: true, latencyMs, output: res.text });
+      } catch (err: any) {
+        await db
+          .prepare("UPDATE provider_models SET health_status = 'unavailable', last_tested_at = datetime('now'), last_error = ? WHERE id = ?")
+          .bind(String(err?.message || "Test failed").slice(0, 300), id)
+          .run();
+        return respond({ success: false, error: err?.message || "Model test failed" }, 400);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. MODEL PRIORITY CHAINS & FAILOVER EVENTS
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/routes" && method === "GET") {
+      const rows = await db
+        .prepare(
+          `SELECT r.*, p.name as providerName, p.slug as providerSlug,
+                  pm.is_free_tier as isFreeTier, COALESCE(ph.status, 'unknown') as providerHealth,
+                  ph.cooldown_until as cooldownUntil
+           FROM task_model_routes r
+           JOIN providers p ON p.id = r.provider_id
+           LEFT JOIN provider_models pm ON pm.provider_id = r.provider_id AND pm.model_id = r.model_id
+           LEFT JOIN provider_health ph ON ph.provider_id = r.provider_id
+           ORDER BY r.task_type ASC, r.priority_order ASC`
+        )
+        .all();
+      return respond({ success: true, taskTypes: ALL_TASK_TYPES, routes: rows.results });
+    }
+
+    const routeTaskMatch = /^\/api\/v1\/routes\/([^/]+)$/.exec(path);
+    if (routeTaskMatch && method === "PUT") {
+      const taskType = routeTaskMatch[1] as TaskType;
+      if (!ALL_TASK_TYPES.includes(taskType)) {
+        return respond({ success: false, error: "Unsupported taskType" }, 400);
+      }
+      const items: Array<{ providerId: string; modelId: string; isEnabled?: boolean; maxRetries?: number; timeoutMs?: number }> =
+        Array.isArray(body.chain) ? body.chain : [];
+
+      await db.prepare("DELETE FROM task_model_routes WHERE task_type = ?").bind(taskType).run();
+
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        await db
+          .prepare(
+            `INSERT INTO task_model_routes (id, task_type, provider_id, model_id, priority_order, is_enabled, max_retries, timeout_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            `route-${taskType}-${i + 1}-${Date.now()}`,
+            taskType,
+            item.providerId,
+            item.modelId,
+            i + 1,
+            item.isEnabled === false ? 0 : 1,
+            Number(item.maxRetries || 2),
+            Number(item.timeoutMs || 45000)
+          )
+          .run();
+      }
+      await auditEvent(env, actorName, "priority_chain_updated", taskType, `${items.length} models`);
+      return respond({ success: true });
+    }
+
+    if (path === "/api/v1/failover-events" && method === "GET") {
+      const rows = await db
+        .prepare("SELECT * FROM quota_events ORDER BY created_at DESC LIMIT 100")
+        .all();
+      return respond({ success: true, events: rows.results });
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. MASTER EDITORIAL PROMPT & STRATEGY REVIEWS
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/prompts" && method === "GET") {
+      const versions = await db
+        .prepare("SELECT * FROM prompt_versions ORDER BY version_number DESC")
+        .all();
+      return respond({ success: true, versions: versions.results });
+    }
+
+    if (path === "/api/v1/prompts" && method === "POST") {
+      if (!body.masterPrompt || String(body.masterPrompt).trim().length < 20) {
+        return respond({ success: false, error: "Master editorial prompt text is too short" }, 400);
+      }
+      const created = await saveNewMasterPromptVersion({
+        db,
+        masterPrompt: String(body.masterPrompt),
+        seoInstructions: String(body.seoInstructions || ""),
+        clinicalSafetyNotes: String(body.clinicalSafetyNotes || ""),
+        styleGuidelines: String(body.styleGuidelines || ""),
+        targetAudience: String(body.targetAudience || "دانشجویان و دندانپزشکان"),
+        language: String(body.language || "fa-IR"),
+        changeSummary: String(body.changeSummary || "Updated by Administrator"),
+        editorName: String(body.editorName || "Admin"),
+        autoActivate: body.autoActivate !== false,
+      });
+      await auditEvent(env, actorName, "prompt_version_created", `v${created.version_number}`);
+      return respond({ success: true, version: created }, 201);
+    }
+
+    const promptActivateMatch = /^\/api\/v1\/prompts\/([^/]+)\/activate$/.exec(path);
+    if (promptActivateMatch && method === "POST") {
+      const version = await approveOrRestorePromptVersion(db, promptActivateMatch[1], String(body.editorName || "Admin"));
+      if (!version) return respond({ success: false, error: "Prompt version not found" }, 404);
+      await auditEvent(env, actorName, "prompt_version_activated", `v${version.version_number}`);
+      return respond({ success: true, version });
+    }
+
+    if (path === "/api/v1/prompts/review-proposal" && method === "POST") {
+      const active = await getActiveMasterPrompt(db);
+      const balance = await computeCategoryBalance(db, 30);
+      const recentQuality = await db.prepare("SELECT AVG(overall_score) as avgScore FROM quality_reports").first<{ avgScore: number | null }>();
+      const settings = await db.prepare("SELECT auto_adopt_prompt_reviews FROM automation_settings WHERE id = 'default'").first<{ auto_adopt_prompt_reviews: number }>();
+
+      const sysPrompt = await composeLayeredSystemPrompt({
+        db,
+        taskType: "topic_planning",
+        taskInstructions:
+          "Analyze Dentalfy editorial performance and propose an improved Master Editorial Prompt in JSON: { proposedMasterPrompt, changeSummary, analysisNotes }.",
+      });
+
+      const res = await executeWithFailover<{
+        proposedMasterPrompt: string;
+        changeSummary: string;
+        analysisNotes: string;
+      }>({
+        env,
+        taskType: "topic_planning",
+        structured: true,
+        adapterFactory: options?.adapterFactory,
+        request: {
+          systemPrompt: sysPrompt,
+          userPrompt: `Current Prompt:\n${active.master_prompt}\nCategory Balance: ${JSON.stringify(balance.categories.slice(0, 8))}\nAverage Quality Score: ${recentQuality?.avgScore ?? "Unknown"}`,
+          maxOutputTokens: 1600,
+        },
+      });
+
+      const autoAdopt = Boolean(settings?.auto_adopt_prompt_reviews);
+      const created = await saveNewMasterPromptVersion({
+        db,
+        masterPrompt: res.output.proposedMasterPrompt,
+        seoInstructions: active.seo_instructions,
+        clinicalSafetyNotes: active.clinical_safety_notes,
+        styleGuidelines: active.style_guidelines,
+        targetAudience: active.target_audience,
+        language: active.language,
+        changeSummary: res.output.changeSummary || "AI Scheduled Strategy Review Proposal",
+        editorName: `${res.providerName}:${res.modelId}`,
+        proposedByAi: true,
+        aiAnalysisNotes: res.output.analysisNotes || "",
+        autoActivate: autoAdopt,
+      });
+
+      return respond({ success: true, proposal: created, autoAdopted: autoAdopt });
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. CATEGORIES, FAIR ROTATION & TOPIC BANK
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/categories" && method === "GET") {
+      const windowDays = Number(url.searchParams.get("windowDays") || 30);
+      const report = await computeCategoryBalance(db, windowDays);
+      return respond({ success: true, report });
+    }
+
+    if (path === "/api/v1/categories/sync" && method === "POST") {
+      const result = await syncCategoriesAndArticleIndex(env);
+      const report = await computeCategoryBalance(db, 30);
+      await auditEvent(env, actorName, "categories_synced", `${result.categoriesSynced} categories, ${result.articlesIndexed} articles`);
+      return respond({ success: true, ...result, report });
+    }
+
+    if (path === "/api/v1/categories/equalize" && method === "POST") {
+      const enabled = await db.prepare("SELECT id FROM category_configs WHERE is_enabled = 1").all<{ id: string }>();
+      const equalWeight = enabled.results.length > 0 ? Number((100 / enabled.results.length).toFixed(2)) : 10;
+      await db.prepare("UPDATE category_configs SET target_weight = ? WHERE is_enabled = 1").bind(equalWeight).run();
+      return respond({ success: true, equalWeight });
+    }
+
+    const catMatch = /^\/api\/v1\/categories\/([^/]+)$/.exec(path);
+    if (catMatch && method === "PUT") {
+      const id = catMatch[1];
+      const existing = await db.prepare("SELECT * FROM category_configs WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!existing) return respond({ success: false, error: "Category config not found" }, 404);
+
+      await db
+        .prepare(
+          `UPDATE category_configs SET
+             automation_label = ?, is_enabled = ?, priority = ?, target_weight = ?,
+             min_coverage_percent = ?, max_frequency_per_week = ?, cooldown_hours = ?,
+             category_instructions = ?, subtopics_json = ?
+           WHERE id = ?`
+        )
+        .bind(
+          String(body.automationLabel ?? existing.automation_label),
+          typeof body.isEnabled === "boolean" ? (body.isEnabled ? 1 : 0) : existing.is_enabled,
+          Number(body.priority ?? existing.priority),
+          Number(body.targetWeight ?? existing.target_weight),
+          Number(body.minCoveragePercent ?? existing.min_coverage_percent),
+          Number(body.maxFrequencyPerWeek ?? existing.max_frequency_per_week),
+          Number(body.cooldownHours ?? existing.cooldown_hours),
+          String(body.categoryInstructions ?? existing.category_instructions),
+          Array.isArray(body.subtopics) ? JSON.stringify(body.subtopics) : existing.subtopics_json,
+          id
+        )
+        .run();
+      return respond({ success: true });
+    }
+
+    if (path === "/api/v1/taxonomy" && method === "GET") {
+      const rows = await db.prepare("SELECT * FROM topic_taxonomy ORDER BY area_name ASC").all();
+      return respond({ success: true, taxonomy: rows.results });
+    }
+
+    if (path === "/api/v1/topics" && method === "GET") {
+      const rows = await db.prepare("SELECT * FROM topic_candidates ORDER BY created_at DESC LIMIT 200").all();
+      return respond({ success: true, topics: rows.results });
+    }
+
+    if (path === "/api/v1/topics" && method === "POST") {
+      const title = String(body.title || "").trim();
+      const categoryName = String(body.categoryName || "").trim();
+      if (!title || !categoryName) {
+        return respond({ success: false, error: "Title and categoryName are required" }, 400);
+      }
+      const id = `topic-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      await db
+        .prepare(
+          `INSERT INTO topic_candidates (
+             id, title, category_id, category_name, subcategory, topic, angle,
+             target_audience, educational_objective, content_format, status, source
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_admin')`
+        )
+        .bind(
+          id,
+          title,
+          body.categoryId || null,
+          categoryName,
+          String(body.subcategory || ""),
+          String(body.topic || title),
+          String(body.angle || "Clinical practical education"),
+          String(body.targetAudience || "دانشجویان و دندانپزشکان"),
+          String(body.educationalObjective || ""),
+          String(body.contentFormat || "comprehensive_guide"),
+          String(body.status || "approved")
+        )
+        .run();
+      return respond({ success: true, id }, 201);
+    }
+
+    const topicMatch = /^\/api\/v1\/topics\/([^/]+)$/.exec(path);
+    if (topicMatch && method === "PUT") {
+      await db
+        .prepare("UPDATE topic_candidates SET status = ?, rejection_reason = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(String(body.status || "approved"), String(body.rejectionReason || ""), topicMatch[1])
+        .run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. EDITORIAL CALENDAR
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/calendar" && method === "GET") {
+      const rows = await db.prepare("SELECT * FROM editorial_calendar ORDER BY scheduled_date ASC, scheduled_time ASC").all();
+      return respond({ success: true, entries: rows.results });
+    }
+
+    if (path === "/api/v1/calendar" && method === "POST") {
+      const id = `cal-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      await db
+        .prepare(
+          `INSERT INTO editorial_calendar (id, scheduled_date, scheduled_time, timezone, category_name, topic_title, article_format, status, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          id,
+          String(body.scheduledDate),
+          String(body.scheduledTime || "09:00"),
+          String(body.timezone || "Asia/Tehran"),
+          String(body.categoryName || "ترمیمی و زیبایی"),
+          String(body.topicTitle || "موضوع پیشنهادی"),
+          String(body.articleFormat || "comprehensive_guide"),
+          String(body.status || "planned"),
+          String(body.notes || "")
+        )
+        .run();
+      return respond({ success: true, id }, 201);
+    }
+
+    const calMatch = /^\/api\/v1\/calendar\/([^/]+)$/.exec(path);
+    if (calMatch && method === "PUT") {
+      await db
+        .prepare(
+          `UPDATE editorial_calendar SET scheduled_date = COALESCE(?, scheduled_date), scheduled_time = COALESCE(?, scheduled_time),
+           topic_title = COALESCE(?, topic_title), category_name = COALESCE(?, category_name), status = COALESCE(?, status), updated_at = datetime('now') WHERE id = ?`
+        )
+        .bind(
+          body.scheduledDate ?? null,
+          body.scheduledTime ?? null,
+          body.topicTitle ?? null,
+          body.categoryName ?? null,
+          body.status ?? null,
+          calMatch[1]
+        )
+        .run();
+      return respond({ success: true });
+    }
+
+    if (calMatch && method === "DELETE") {
+      await db.prepare("DELETE FROM editorial_calendar WHERE id = ?").bind(calMatch[1]).run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. SETTINGS & SCHEDULER CONTROLS
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/settings" && method === "GET") {
+      const settings = await db.prepare("SELECT * FROM automation_settings WHERE id = 'default'").first<Record<string, any>>();
+      const genDefaultsRow = await db
+        .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+        .first<{ value_json: string }>();
+      let generationDefaults = {
+        defaultFormat: "comprehensive_guide",
+        defaultDepth: "standard",
+        defaultWordCount: 1800,
+        defaultAudience: "دانشجویان دندانپزشکی و دندانپزشکان عمومی",
+        enableImages: true,
+        requireClinicalDisclaimer: true,
+      };
+      if (genDefaultsRow?.value_json) {
+        try {
+          generationDefaults = { ...generationDefaults, ...JSON.parse(genDefaultsRow.value_json) };
+        } catch {
+          // keep defaults
+        }
+      }
+
+      const resolvedToken = await resolveDentalfyToken(env).catch(() => "");
+      const envTokenConfigured = Boolean((env.DENTALFY_AUTOMATION_TOKEN || "").trim());
+      const authorConnection = toPublicAuthorConnection(await getAuthorConnectionRow(env));
+      const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+
+      return respond({
+        success: true,
+        settings: {
+          ...settings,
+          autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
+          encryptionKeyConfigured: Boolean(env.ENCRYPTION_MASTER_KEY && env.ENCRYPTION_MASTER_KEY.trim().length >= 16),
+          envDentalfyTokenConfigured: envTokenConfigured,
+          dentalfyTokenConfigured: Boolean(resolvedToken || settings?.dentalfy_token_configured),
+          dentalfyTokenMask: resolvedToken ? maskApiKey(resolvedToken) : "",
+          dentalfyTokenSource: envTokenConfigured ? "cloudflare_secret" : resolvedToken ? "d1_encrypted" : "none",
+          activeAuthMode,
+          authorConnection,
+          generationDefaults,
+        },
+      });
+    }
+
+    if (path === "/api/v1/settings" && method === "PUT") {
+      const current = await db.prepare("SELECT * FROM automation_settings WHERE id = 'default'").first<Record<string, any>>();
+      if (!current) return respond({ success: false, error: "Settings missing" }, 500);
+
+      const tz = String(body.timezone ?? current.timezone);
+      if (!isValidIanaTimezone(tz)) {
+        return respond({ success: false, error: `Invalid IANA timezone: ${tz}` }, 400);
+      }
+
+      if (body.dentalfyBaseUrl) {
+        const baseCheck = validateHttpsEndpointUrl(String(body.dentalfyBaseUrl));
+        if (!baseCheck.ok) {
+          return respond({ success: false, error: baseCheck.error }, 400);
+        }
+      }
+
+      if (typeof body.dentalfyAutomationToken === "string" && body.dentalfyAutomationToken.trim()) {
+        const enc = await encryptSecret(body.dentalfyAutomationToken.trim(), env.ENCRYPTION_MASTER_KEY || "");
+        await db.prepare("DELETE FROM service_tokens WHERE token_type = 'dentalfy_author_token_enc'").run();
+        await db
+          .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'dentalfy_author_token_enc', ?, '2099-12-31T23:59:59Z')")
+          .bind(crypto.randomUUID(), JSON.stringify(enc))
+          .run();
+      }
+
+      if (body.clearDentalfyToken === true) {
+        await db.prepare("DELETE FROM service_tokens WHERE token_type = 'dentalfy_author_token_enc'").run();
+      }
+
+      if (body.generationDefaults && typeof body.generationDefaults === "object") {
+        await db
+          .prepare(
+            `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+             VALUES ('generation_defaults', ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+          )
+          .bind(JSON.stringify(body.generationDefaults))
+          .run();
+      }
+
+      const nextAutoPublish =
+        typeof body.autoPublishEnabled === "boolean"
+          ? body.autoPublishEnabled
+            ? 1
+            : 0
+          : Number(current.auto_publish_enabled || 0);
+
+      const nextDefaultSubStatus =
+        body.defaultSubmissionStatus === "draft"
+          ? "draft"
+          : body.defaultSubmissionStatus === "published" && nextAutoPublish === 1
+          ? "published"
+          : body.defaultSubmissionStatus === "pending"
+          ? "pending"
+          : current.default_submission_status || "pending";
+
+      const merged = {
+        ...current,
+        is_enabled: typeof body.isEnabled === "boolean" ? (body.isEnabled ? 1 : 0) : current.is_enabled,
+        is_paused: typeof body.isPaused === "boolean" ? (body.isPaused ? 1 : 0) : current.is_paused,
+        free_only_mode: typeof body.freeOnlyMode === "boolean" ? (body.freeOnlyMode ? 1 : 0) : current.free_only_mode,
+        allow_paid_fallback: typeof body.allowPaidFallback === "boolean" ? (body.allowPaidFallback ? 1 : 0) : current.allow_paid_fallback,
+        monthly_budget_usd: Number(body.monthlyBudgetUsd ?? current.monthly_budget_usd),
+        daily_article_limit: Number(body.dailyArticleLimit ?? current.daily_article_limit),
+        weekly_article_limit: Number(body.weeklyArticleLimit ?? current.weekly_article_limit),
+        monthly_article_limit: Number(body.monthlyArticleLimit ?? current.monthly_article_limit),
+        max_concurrent_jobs: Number(body.maxConcurrentJobs ?? current.max_concurrent_jobs),
+        min_hours_between_articles: Number(body.minHoursBetweenArticles ?? current.min_hours_between_articles),
+        schedule_mode: String(body.scheduleMode ?? current.schedule_mode),
+        daily_count: Number(body.dailyCount ?? current.daily_count),
+        interval_value: Number(body.intervalValue ?? current.interval_value),
+        interval_unit: String(body.intervalUnit ?? current.interval_unit),
+        weekly_days_json: Array.isArray(body.weeklyDays) ? JSON.stringify(body.weeklyDays) : current.weekly_days_json,
+        posting_times_json: Array.isArray(body.postingTimes) ? JSON.stringify(body.postingTimes) : current.posting_times_json,
+        custom_windows_json: Array.isArray(body.customWindows) ? JSON.stringify(body.customWindows) : current.custom_windows_json,
+        timezone: tz,
+        quiet_hours_start: body.quietHoursStart !== undefined ? body.quietHoursStart : current.quiet_hours_start,
+        quiet_hours_end: body.quietHoursEnd !== undefined ? body.quietHoursEnd : current.quiet_hours_end,
+        active_days_json: Array.isArray(body.activeDays) ? JSON.stringify(body.activeDays) : current.active_days_json,
+        missed_job_policy: String(body.missedJobPolicy ?? current.missed_job_policy),
+        default_language: String(body.defaultLanguage ?? current.default_language),
+        default_submission_status: nextDefaultSubStatus,
+        auto_publish_enabled: nextAutoPublish,
+        quality_threshold: Number(body.qualityThreshold ?? current.quality_threshold),
+        quality_weights_json: body.qualityWeights ? JSON.stringify(body.qualityWeights) : current.quality_weights_json,
+        dedupe_reject_threshold: Number(body.dedupeRejectThreshold ?? current.dedupe_reject_threshold),
+        dedupe_new_angle_threshold: Number(body.dedupeNewAngleThreshold ?? current.dedupe_new_angle_threshold),
+        dedupe_review_threshold: Number(body.dedupeReviewThreshold ?? current.dedupe_review_threshold),
+        max_topic_regen_attempts: Number(body.maxTopicRegenAttempts ?? current.max_topic_regen_attempts),
+        max_revision_attempts: Number(body.maxRevisionAttempts ?? current.max_revision_attempts),
+        prompt_review_interval_days: Number(body.promptReviewIntervalDays ?? current.prompt_review_interval_days),
+        auto_adopt_prompt_reviews: typeof body.autoAdoptPromptReviews === "boolean" ? (body.autoAdoptPromptReviews ? 1 : 0) : current.auto_adopt_prompt_reviews,
+        dentalfy_base_url: String(body.dentalfyBaseUrl ?? current.dentalfy_base_url),
+        dentalfy_author_name: String(body.dentalfyAuthorName ?? current.dentalfy_author_name),
+        dentalfy_token_configured: body.dentalfyAutomationToken ? 1 : current.dentalfy_token_configured,
+        notifications_config_json: body.notificationsConfig ? JSON.stringify(body.notificationsConfig) : current.notifications_config_json,
+      };
+
+      const nextRunAt = computeNextScheduledRunIso(merged as unknown as ScheduleSettingsRow);
+
+      await db
+        .prepare(
+          `UPDATE automation_settings SET
+             is_enabled = ?, is_paused = ?, free_only_mode = ?, allow_paid_fallback = ?,
+             monthly_budget_usd = ?, daily_article_limit = ?, weekly_article_limit = ?, monthly_article_limit = ?,
+             max_concurrent_jobs = ?, min_hours_between_articles = ?, schedule_mode = ?, daily_count = ?,
+             interval_value = ?, interval_unit = ?, weekly_days_json = ?, posting_times_json = ?,
+             custom_windows_json = ?, timezone = ?, quiet_hours_start = ?, quiet_hours_end = ?,
+             active_days_json = ?, missed_job_policy = ?, next_run_at = ?,
+             default_language = ?, default_submission_status = ?, auto_publish_enabled = ?, quality_threshold = ?, quality_weights_json = ?,
+             dedupe_reject_threshold = ?, dedupe_new_angle_threshold = ?, dedupe_review_threshold = ?,
+             max_topic_regen_attempts = ?, max_revision_attempts = ?, prompt_review_interval_days = ?,
+             auto_adopt_prompt_reviews = ?, dentalfy_base_url = ?, dentalfy_author_name = ?,
+             dentalfy_token_configured = ?, notifications_config_json = ?, updated_at = datetime('now')
+           WHERE id = 'default'`
+        )
+        .bind(
+          merged.is_enabled,
+          merged.is_paused,
+          merged.free_only_mode,
+          merged.allow_paid_fallback,
+          merged.monthly_budget_usd,
+          merged.daily_article_limit,
+          merged.weekly_article_limit,
+          merged.monthly_article_limit,
+          merged.max_concurrent_jobs,
+          merged.min_hours_between_articles,
+          merged.schedule_mode,
+          merged.daily_count,
+          merged.interval_value,
+          merged.interval_unit,
+          merged.weekly_days_json,
+          merged.posting_times_json,
+          merged.custom_windows_json,
+          merged.timezone,
+          merged.quiet_hours_start,
+          merged.quiet_hours_end,
+          merged.active_days_json,
+          merged.missed_job_policy,
+          nextRunAt,
+          merged.default_language,
+          merged.default_submission_status,
+          merged.auto_publish_enabled,
+          merged.quality_threshold,
+          merged.quality_weights_json,
+          merged.dedupe_reject_threshold,
+          merged.dedupe_new_angle_threshold,
+          merged.dedupe_review_threshold,
+          merged.max_topic_regen_attempts,
+          merged.max_revision_attempts,
+          merged.prompt_review_interval_days,
+          merged.auto_adopt_prompt_reviews,
+          merged.dentalfy_base_url,
+          merged.dentalfy_author_name,
+          merged.dentalfy_token_configured,
+          merged.notifications_config_json
+        )
+        .run();
+
+      await auditEvent(env, actorName, "settings_updated", `Schedule: ${merged.schedule_mode} (${tz})`);
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "config",
+        action: "settings_updated",
+        description: `تنظیمات ربات (${merged.schedule_mode} · ${tz} · وضعیت انتشار: ${merged.default_submission_status}) بروزرسانی شد.`,
+        status: "success",
+      }).catch(() => {});
+      return respond({ success: true, nextRunAt });
+    }
+
+    if (path === "/api/v1/scheduler/pause" && method === "POST") {
+      await db.prepare("UPDATE automation_settings SET is_paused = 1, updated_at = datetime('now') WHERE id = 'default'").run();
+      await auditEvent(env, actorName, "scheduler_paused", "default");
+      return respond({ success: true });
+    }
+    if (path === "/api/v1/scheduler/resume" && method === "POST") {
+      await db.prepare("UPDATE automation_settings SET is_paused = 0, is_enabled = 1, updated_at = datetime('now') WHERE id = 'default'").run();
+      await auditEvent(env, actorName, "scheduler_resumed", "default");
+      return respond({ success: true });
+    }
+    if (path === "/api/v1/scheduler/skip-next" && method === "POST") {
+      await db.prepare("UPDATE automation_settings SET skip_next_run = 1, updated_at = datetime('now') WHERE id = 'default'").run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. JOBS, MANUAL GENERATE NOW & CHECKPOINTS
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/jobs" && method === "GET") {
+      const rows = await db
+        .prepare("SELECT * FROM article_jobs ORDER BY created_at DESC LIMIT 100")
+        .all();
+      return respond({ success: true, jobs: rows.results });
+    }
+
+    const jobDetailMatch = /^\/api\/v1\/jobs\/([^/]+)$/.exec(path);
+    if (jobDetailMatch && method === "GET") {
+      const id = jobDetailMatch[1];
+      const [job, steps, logs, qualityReport] = await Promise.all([
+        db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first(),
+        db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all(),
+        db.prepare("SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at DESC LIMIT 100").bind(id).all(),
+        db.prepare("SELECT * FROM quality_reports WHERE job_id = ? ORDER BY created_at DESC LIMIT 1").bind(id).first(),
+      ]);
+      if (!job) return respond({ success: false, error: "Job not found" }, 404);
+      return respond({
+        success: true,
+        job,
+        steps: steps.results,
+        logs: logs.results,
+        qualityReport,
+      });
+    }
+
+    if (path === "/api/v1/jobs/generate" && method === "POST") {
+      const requestedStatus =
+        body.requestedSubmissionStatus === "draft"
+          ? "draft"
+          : body.requestedSubmissionStatus === "published"
+          ? "published"
+          : "pending";
+      const jobId = await createArticleJob(db, {
+        triggerType: "manual",
+        categoryId: body.categoryId,
+        categoryName: body.categoryName,
+        requestedTopic: body.requestedTopic,
+        articleFormat: body.articleFormat || "comprehensive_guide",
+        contentDepth: body.contentDepth || "standard",
+        targetWordCount: body.targetWordCount ? Number(body.targetWordCount) : undefined,
+        targetAudience: body.targetAudience,
+        additionalInstructions: body.additionalInstructions,
+        enableImages: body.enableImages !== false,
+        requestedSubmissionStatus: requestedStatus,
+      });
+
+      const runPromise = runArticleJobPipeline({
+        env,
+        jobId,
+        adapterFactory: options?.adapterFactory,
+      });
+
+      if (body.waitForCompletion) {
+        const result = await runPromise;
+        return respond({ success: true, jobId, result }, 201);
+      }
+      if (options?.waitUntil) {
+        options.waitUntil(runPromise);
+      } else {
+        void runPromise;
+      }
+
+      return respond({ success: true, jobId, status: "queued" }, 202);
+    }
+
+    const jobActionMatch = /^\/api\/v1\/jobs\/([^/]+)\/(pause|resume|retry|cancel)$/.exec(path);
+    if (jobActionMatch && method === "POST") {
+      const [, id, action] = jobActionMatch;
+      const job = await db.prepare("SELECT status FROM article_jobs WHERE id = ?").bind(id).first<{ status: string }>();
+      if (!job) return respond({ success: false, error: "Job not found" }, 404);
+
+      // Do not mutate completed/submitted jobs into fake states
+      if (["completed", "submitted"].includes(job.status)) {
+        return respond({ success: false, error: "Completed or submitted jobs cannot be altered" }, 409);
+      }
+
+      if (action === "pause") {
+        await db.prepare("UPDATE article_jobs SET status = 'paused', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+        await recordActivityLog(db, {
+          severity: "INFO",
+          category: "scheduler",
+          action: "job_paused",
+          description: `کار ${id} توسط مدیر متوقف شد.`,
+          status: "info",
+          jobId: id,
+        }).catch(() => {});
+        return respond({ success: true, status: "paused" });
+      }
+      if (action === "cancel") {
+        await db.prepare("UPDATE article_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+        await recordActivityLog(db, {
+          severity: "WARNING",
+          category: "scheduler",
+          action: "job_cancelled",
+          description: `کار ${id} توسط مدیر لغو شد.`,
+          status: "warning",
+          jobId: id,
+        }).catch(() => {});
+        return respond({ success: true, status: "cancelled" });
+      }
+
+      // Resume or Retry preserves completed checkpoints!
+      await db.prepare("UPDATE article_jobs SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "retry",
+        action: action === "retry" ? "job_retried" : "job_resumed",
+        description: `کار ${id} برای اجرای مجدد از آخرین Checkpoint در صف قرار گرفت.`,
+        status: "info",
+        jobId: id,
+      }).catch(() => {});
+      const runPromise = runArticleJobPipeline({ env, jobId: id, adapterFactory: options?.adapterFactory });
+      if (body.waitForCompletion) {
+        const result = await runPromise;
+        return respond({ success: true, jobId: id, result });
+      }
+      if (options?.waitUntil) options.waitUntil(runPromise);
+      else void runPromise;
+      return respond({ success: true, jobId: id, status: "queued" });
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. ARTICLES, QUALITY REPORTS, DUPLICATES, USAGE & LOGS
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/articles" && method === "GET") {
+      const rows = await db
+        .prepare(
+          `SELECT j.id, j.title, j.slug, j.category_name as categoryName, j.status,
+                  j.requested_submission_status as submissionStatus, j.quality_score as qualityScore,
+                  j.duplicate_score as duplicateScore, j.models_used_json as modelsUsedJson,
+                  j.references_json as referencesJson, j.dentalfy_post_id as dentalfyPostId,
+                  j.dentalfy_post_url as dentalfyPostUrl, j.article_payload_json as articlePayloadJson,
+                  j.created_at as createdAt, j.completed_at as completedAt
+           FROM article_jobs j
+           WHERE j.dentalfy_post_id IS NOT NULL OR j.article_payload_json IS NOT NULL
+           ORDER BY j.created_at DESC LIMIT 100`
+        )
+        .all();
+      return respond({ success: true, articles: rows.results });
+    }
+
+    if (path === "/api/v1/quality-reports" && method === "GET") {
+      const rows = await db
+        .prepare(
+          `SELECT qr.*, j.title as jobTitle, j.category_name as categoryName
+           FROM quality_reports qr
+           JOIN article_jobs j ON j.id = qr.job_id
+           ORDER BY qr.created_at DESC LIMIT 100`
+        )
+        .all();
+      return respond({ success: true, reports: rows.results });
+    }
+
+    if (path === "/api/v1/duplicates/index" && method === "GET") {
+      const rows = await db.prepare("SELECT * FROM article_index ORDER BY synced_at DESC LIMIT 200").all();
+      return respond({ success: true, articles: rows.results });
+    }
+
+    if (path === "/api/v1/duplicates/check" && method === "POST") {
+      const title = String(body.title || "").trim();
+      if (!title) return respond({ success: false, error: "Title is required" }, 400);
+      const settings = await db.prepare("SELECT * FROM automation_settings WHERE id = 'default'").first<Record<string, any>>();
+      const result = await evaluateDuplicateContent(
+        db,
+        {
+          title,
+          summary: String(body.summary || ""),
+          keywords: Array.isArray(body.keywords) ? body.keywords : [],
+          angle: String(body.angle || ""),
+        },
+        {
+          veryHighReject: Number(settings?.dedupe_reject_threshold || 0.82),
+          highNewAngle: Number(settings?.dedupe_new_angle_threshold || 0.68),
+          moderateReview: Number(settings?.dedupe_review_threshold || 0.52),
+        }
+      );
+      return respond({ success: true, result });
+    }
+
+    if (path === "/api/v1/usage" && method === "GET") {
+      const [byProvider, byModel, dailyTrend, totals] = await Promise.all([
+        db
+          .prepare(
+            `SELECT u.provider_id as providerId, COALESCE(p.name, u.provider_id) as providerName,
+                    COUNT(*) as requests, SUM(u.total_tokens) as totalTokens,
+                    SUM(u.estimated_cost_usd) as estimatedCostUsd,
+                    MAX(u.is_cost_estimated) as isCostEstimated
+             FROM model_usage u
+             LEFT JOIN providers p ON p.id = u.provider_id
+             GROUP BY u.provider_id`
+          )
+          .all(),
+        db
+          .prepare(
+            `SELECT u.model_id as modelId, u.provider_id as providerId,
+                    COUNT(*) as requests, SUM(u.total_tokens) as totalTokens,
+                    AVG(u.latency_ms) as avgLatencyMs, SUM(u.estimated_cost_usd) as estimatedCostUsd
+             FROM model_usage u
+             GROUP BY u.provider_id, u.model_id`
+          )
+          .all(),
+        db
+          .prepare(
+            `SELECT substr(created_at, 1, 10) as day, COUNT(*) as requests, SUM(total_tokens) as tokens
+             FROM model_usage
+             WHERE created_at >= datetime('now', '-30 days')
+             GROUP BY substr(created_at, 1, 10)
+             ORDER BY day ASC`
+          )
+          .all(),
+        db
+          .prepare(
+            `SELECT COUNT(*) as totalRequests, COALESCE(SUM(total_tokens), 0) as totalTokens,
+                    COALESCE(SUM(estimated_cost_usd), 0) as estimatedCostUsd,
+                    (SELECT COUNT(*) FROM quota_events) as totalFailovers
+             FROM model_usage`
+          )
+          .first(),
+      ]);
+
+      return respond({
+        success: true,
+        usage: {
+          byProvider: byProvider.results,
+          byModel: byModel.results,
+          dailyTrend: dailyTrend.results,
+          totals,
+        },
+      });
+    }
+
+    if (path === "/api/v1/logs" && method === "GET") {
+      const level = url.searchParams.get("level");
+      const category = url.searchParams.get("category");
+      const jobId = url.searchParams.get("jobId");
+
+      const conditions: string[] = [];
+      const bindings: unknown[] = [];
+      if (level) {
+        conditions.push("level = ?");
+        bindings.push(level);
+      }
+      if (category) {
+        conditions.push("category = ?");
+        bindings.push(category);
+      }
+      if (jobId) {
+        conditions.push("job_id = ?");
+        bindings.push(jobId);
+      }
+      const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+      const rows = await db
+        .prepare(`SELECT * FROM job_logs ${where} ORDER BY created_at DESC LIMIT 200`)
+        .bind(...bindings)
+        .all();
+
+      const auditRows = await db.prepare("SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 100").all();
+      return respond({ success: true, logs: rows.results, auditEvents: auditRows.results });
+    }
+
+    if (path === "/api/v1/notifications" && method === "GET") {
+      const rows = await db.prepare("SELECT * FROM notification_events ORDER BY created_at DESC LIMIT 50").all();
+      return respond({ success: true, notifications: rows.results });
+    }
+
+    if (path === "/api/v1/notifications/read-all" && method === "POST") {
+      await db.prepare("UPDATE notification_events SET is_read = 1").run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. STANDALONE CRON TICK, DENTALFY VERIFICATION & LIVE RESEARCH
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/cron/tick" && method === "POST") {
+      const result = await runScheduledCronTick(env, new Date());
+      await auditEvent(env, actorName, "manual_cron_tick", result.jobId || "none", result.reason);
+      return respond({ success: true, ...result });
+    }
+
+    if (path === "/api/v1/dentalfy/verify" && method === "POST") {
+      const report = await verifyDentalfyConnection(env);
+      return respond({ success: true, report });
+    }
+
+    if (path === "/api/v1/research/search" && method === "POST") {
+      const query = String(body.query || "").trim();
+      if (!query || query.length < 3) {
+        return respond({ success: false, error: "عبارت جستجوی علمی (حداقل ۳ کاراکتر انگلیسی) الزامی است." }, 400);
+      }
+      const research = await gatherVerifiedDentalResearch(query);
+      return respond({ success: true, research });
+    }
+
+    if (path === "/api/v1/research/verify-id" && method === "POST") {
+      const doi = body.doi ? String(body.doi).trim() : undefined;
+      const pmid = body.pmid ? String(body.pmid).trim() : undefined;
+      if (!doi && !pmid) {
+        return respond({ success: false, error: "شناسه DOI یا PMID الزامی است." }, 400);
+      }
+      const verification = await verifyCitationIdentifier({ doi, pmid });
+      return respond({ success: true, verification });
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. DENTAlFY AUTHOR ACCOUNT CONNECTION («اتصال حساب نویسنده»)
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/author-connection" && method === "GET") {
+      const row = await getAuthorConnectionRow(env);
+      const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+      return respond({
+        success: true,
+        connection: toPublicAuthorConnection(row),
+        activeAuthMode,
+      });
+    }
+
+    if (path === "/api/v1/author-connection" && method === "PUT") {
+      try {
+        const connection = await saveAuthorCredentials(env, {
+          email: String(body.email || ""),
+          password: typeof body.password === "string" ? body.password : undefined,
+          dentalfyBaseUrl: body.dentalfyBaseUrl ? String(body.dentalfyBaseUrl) : undefined,
+          authMode: body.authMode === "automation_token" ? "automation_token" : "author_session",
+        });
+        await auditEvent(env, actorName, "author_credentials_saved", connection.email);
+        const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+        return respond({ success: true, connection, activeAuthMode });
+      } catch (err: any) {
+        const status = err instanceof AuthorAuthError && err.status ? err.status : 400;
+        return respond({ success: false, error: redactSensitiveString(err?.message || "خطا در ذخیره اطلاعات نویسنده") }, status);
+      }
+    }
+
+    if (path === "/api/v1/author-connection/test" && method === "POST") {
+      try {
+        if (body.email && typeof body.password === "string" && body.password.length > 0) {
+          await saveAuthorCredentials(env, {
+            email: String(body.email),
+            password: body.password,
+            dentalfyBaseUrl: body.dentalfyBaseUrl ? String(body.dentalfyBaseUrl) : undefined,
+            authMode: body.authMode === "automation_token" ? "automation_token" : "author_session",
+          });
+        }
+
+        const row = await getAuthorConnectionRow(env);
+        let connection = toPublicAuthorConnection(row);
+
+        if (row.encrypted_session_json && !body.forceLogin && !(body.email && body.password)) {
+          const verified = await verifyStoredAuthorSession(env);
+          if (verified.valid) {
+            connection = verified.connection;
+          } else {
+            const relogin = await loginAuthorWithDentalfy(env, { isReconnect: true });
+            connection = relogin.connection;
+          }
+        } else {
+          const loginRes = await loginAuthorWithDentalfy(env, { isReconnect: false });
+          connection = loginRes.connection;
+        }
+
+        const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+        return respond({ success: true, connection, activeAuthMode });
+      } catch (err: any) {
+        const row = await getAuthorConnectionRow(env).catch(() => null);
+        const status = err instanceof AuthorAuthError && err.status ? err.status : 401;
+        return respond(
+          {
+            success: false,
+            error: redactSensitiveString(err?.message || "تست اتصال حساب نویسنده ناموفق بود"),
+            code: err instanceof AuthorAuthError ? err.code : "failed",
+            connection: row ? toPublicAuthorConnection(row) : null,
+          },
+          status >= 400 && status < 600 ? status : 502
+        );
+      }
+    }
+
+    if (path === "/api/v1/author-connection/reconnect" && method === "POST") {
+      try {
+        const loginRes = await loginAuthorWithDentalfy(env, { isReconnect: true });
+        await auditEvent(env, actorName, "author_reconnected", loginRes.connection.email);
+        const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+        return respond({ success: true, connection: loginRes.connection, activeAuthMode });
+      } catch (err: any) {
+        const row = await getAuthorConnectionRow(env).catch(() => null);
+        const status = err instanceof AuthorAuthError && err.status ? err.status : 401;
+        return respond(
+          {
+            success: false,
+            error: redactSensitiveString(err?.message || "اتصال مجدد ناموفق بود"),
+            code: err instanceof AuthorAuthError ? err.code : "failed",
+            connection: row ? toPublicAuthorConnection(row) : null,
+          },
+          status >= 400 && status < 600 ? status : 502
+        );
+      }
+    }
+
+    if (path === "/api/v1/author-connection/disconnect" && method === "POST") {
+      const connection = await disconnectAuthorConnection(env);
+      await auditEvent(env, actorName, "author_disconnected", connection.email || "default");
+      const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+      return respond({ success: true, connection, activeAuthMode });
+    }
+
+    // -----------------------------------------------------------------------
+    // 13. COMPREHENSIVE ACTIVITY & ERROR LOGS («گزارش فعالیت و لاگ سیستم»)
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/activity-logs" && method === "GET") {
+      const filters = {
+        search: url.searchParams.get("search") || undefined,
+        from: url.searchParams.get("from") || undefined,
+        to: url.searchParams.get("to") || undefined,
+        severity: url.searchParams.get("severity") || undefined,
+        category: url.searchParams.get("category") || undefined,
+        jobId: url.searchParams.get("jobId") || undefined,
+        status: url.searchParams.get("status") || undefined,
+        limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 100,
+        offset: url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : 0,
+      };
+      const [result, summary] = await Promise.all([
+        queryActivityLogs(db, filters),
+        getActivitySummaryCounters(db, filters.from, filters.to),
+      ]);
+      return respond({ success: true, ...result, summary });
+    }
+
+    if (path === "/api/v1/activity-logs/summary" && method === "GET") {
+      const summary = await getActivitySummaryCounters(
+        db,
+        url.searchParams.get("from") || undefined,
+        url.searchParams.get("to") || undefined
+      );
+      return respond({ success: true, summary });
+    }
+
+    if (path === "/api/v1/activity-logs/export" && method === "GET") {
+      const format = (url.searchParams.get("format") || "csv").toLowerCase();
+      const { logs } = await queryActivityLogs(db, {
+        search: url.searchParams.get("search") || undefined,
+        from: url.searchParams.get("from") || undefined,
+        to: url.searchParams.get("to") || undefined,
+        severity: url.searchParams.get("severity") || undefined,
+        category: url.searchParams.get("category") || undefined,
+        jobId: url.searchParams.get("jobId") || undefined,
+        status: url.searchParams.get("status") || undefined,
+        limit: 500,
+      });
+
+      if (format === "json") {
+        return new Response(exportActivityLogsToJson(logs), {
+          status: 200,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": `attachment; filename="dentalfy-bot-activity-logs-${new Date().toISOString().slice(0, 10)}.json"`,
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
+      return new Response(exportActivityLogsToCsv(logs), {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="dentalfy-bot-activity-logs-${new Date().toISOString().slice(0, 10)}.csv"`,
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    if (path === "/api/v1/activity-logs/cleanup" && method === "POST") {
+      const weeklyCfg = await getWeeklyReportSettings(db);
+      const retentionDays = Math.min(
+        3650,
+        Math.max(1, Number(body.retentionDays ?? weeklyCfg.retention_days ?? 90))
+      );
+      const result = await cleanupExpiredLogs(db, retentionDays);
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "system",
+        action: "log_retention_cleanup",
+        description: `پاکسازی لاگ‌های قدیمی‌تر از ${retentionDays} روز انجام شد (گزارش‌های هفتگی حفظ شدند).`,
+        status: "success",
+        details: result,
+      });
+      return respond({ success: true, ...result });
+    }
+
+    if (path === "/api/v1/error-logs" && method === "GET") {
+      const errors = await queryErrorLogs(db, {
+        search: url.searchParams.get("search") || undefined,
+        from: url.searchParams.get("from") || undefined,
+        to: url.searchParams.get("to") || undefined,
+        severity: url.searchParams.get("severity") || undefined,
+        category: url.searchParams.get("category") || undefined,
+        jobId: url.searchParams.get("jobId") || undefined,
+        unresolvedOnly: url.searchParams.get("unresolvedOnly") === "1",
+        limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 100,
+      });
+      return respond({ success: true, errors });
+    }
+
+    const errResolveMatch = /^\/api\/v1\/error-logs\/([^/]+)\/resolve$/.exec(path);
+    if (errResolveMatch && method === "POST") {
+      await db.prepare("UPDATE error_logs SET is_resolved = 1 WHERE id = ?").bind(errResolveMatch[1]).run();
+      return respond({ success: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // 14. AUTOMATIC WEEKLY PERFORMANCE REPORTS («گزارش هفتگی عملکرد ربات»)
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/weekly-reports" && method === "GET") {
+      const [reportsRes, reportSettings] = await Promise.all([
+        db.prepare("SELECT * FROM weekly_reports ORDER BY generated_at_utc DESC LIMIT 52").all<WeeklyReportRecord>(),
+        getWeeklyReportSettings(db),
+      ]);
+      const reports = reportsRes.results.map((r) => {
+        let summary = null;
+        try {
+          summary = JSON.parse(r.summary_json);
+        } catch {
+          summary = null;
+        }
+        return { ...r, summary };
+      });
+      return respond({ success: true, reports, settings: reportSettings });
+    }
+
+    if (path === "/api/v1/weekly-reports/generate" && method === "POST") {
+      const { report, summary } = await generateWeeklyReport(db, {
+        triggerType: "manual",
+        now: new Date(),
+        periodStartUtc: body.periodStartUtc ? String(body.periodStartUtc) : undefined,
+        periodEndUtc: body.periodEndUtc ? String(body.periodEndUtc) : undefined,
+        runLogCleanup: Boolean(body.runLogCleanup),
+      });
+      return respond({ success: true, report: { ...report, summary } }, 201);
+    }
+
+    if (path === "/api/v1/weekly-reports/settings" && method === "GET") {
+      const reportSettings = await getWeeklyReportSettings(db);
+      return respond({ success: true, settings: reportSettings });
+    }
+
+    if (path === "/api/v1/weekly-reports/settings" && method === "PUT") {
+      const current = await getWeeklyReportSettings(db);
+      const tz = String(body.timezone ?? current.timezone);
+      if (!isValidIanaTimezone(tz)) {
+        return respond({ success: false, error: `منطقه زمانی معتبر نیست: ${tz}` }, 400);
+      }
+      const reportDay = Math.min(6, Math.max(0, Number(body.reportDay ?? current.report_day)));
+      const reportTime = String(body.reportTime ?? current.report_time);
+      if (!/^\d{1,2}:\d{2}$/.test(reportTime)) {
+        return respond({ success: false, error: "فرمت ساعت گزارش باید HH:MM باشد." }, 400);
+      }
+      const retentionDays = Math.min(3650, Math.max(7, Number(body.retentionDays ?? current.retention_days)));
+      const enabled = typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : current.enabled;
+      const nextRunAt = computeNextWeeklyReportRunIso({
+        report_day: reportDay,
+        report_time: reportTime,
+        timezone: tz,
+      });
+
+      await db
+        .prepare(
+          `UPDATE weekly_report_settings
+           SET enabled = ?, report_day = ?, report_time = ?, timezone = ?, retention_days = ?, next_run_at = ?, updated_at = datetime('now')
+           WHERE id = 'default'`
+        )
+        .bind(enabled, reportDay, reportTime, tz, retentionDays, nextRunAt)
+        .run();
+
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "config",
+        action: "weekly_report_settings_updated",
+        description: `تنظیمات گزارش هفتگی بروزرسانی شد (روز ${reportDay} ساعت ${reportTime}، نگهداری لاگ ${retentionDays} روز).`,
+        status: "success",
+      }).catch(() => {});
+
+      const updated = await getWeeklyReportSettings(db);
+      return respond({ success: true, settings: updated });
+    }
+
+    const weeklyDlMatch = /^\/api\/v1\/weekly-reports\/([^/]+)\/download$/.exec(path);
+    if (weeklyDlMatch && method === "GET") {
+      const row = await db
+        .prepare("SELECT * FROM weekly_reports WHERE id = ?")
+        .bind(weeklyDlMatch[1])
+        .first<WeeklyReportRecord>();
+      if (!row) return respond({ success: false, error: "گزارش هفتگی یافت نشد." }, 404);
+      const format = (url.searchParams.get("format") || "md").toLowerCase();
+      if (format === "json") {
+        let parsedSummary: unknown = null;
+        try {
+          parsedSummary = JSON.parse(row.summary_json);
+        } catch {
+          parsedSummary = row.summary_json;
+        }
+        return new Response(
+          JSON.stringify(
+            {
+              id: row.id,
+              periodStartUtc: row.period_start_utc,
+              periodEndUtc: row.period_end_utc,
+              periodLabel: row.period_label,
+              timezone: row.timezone,
+              generatedAtUtc: row.generated_at_utc,
+              triggerType: row.trigger_type,
+              summary: parsedSummary,
+            },
+            null,
+            2
+          ),
+          {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Disposition": `attachment; filename="dentalfy-weekly-report-${row.id}.json"`,
+              "X-Content-Type-Options": "nosniff",
+            },
+          }
+        );
+      }
+      return new Response(`\uFEFF${row.markdown_report}`, {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Content-Disposition": `attachment; filename="dentalfy-weekly-report-${row.id}.md"`,
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    return respond({ success: false, error: `Endpoint not found: ${method} ${path}` }, 404);
+  } catch (err: any) {
+    const safeError = redactSensitiveString(String(err?.message || "Worker internal error"));
+    await recordActivityLog(db, {
+      severity: "ERROR",
+      category: "api",
+      action: "api_request_error",
+      description: `خطای داخلی مسیر ${method} ${path}: ${safeError}`,
+      status: "failed",
+      errorCode: "WORKER_INTERNAL_ERROR",
+      stackOrDetails: safeError,
+    }).catch(() => {});
+    return respond({ success: false, error: safeError }, 500);
+  }
+}
+
+export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Promise<{
+  dispatched: boolean;
+  reason: string;
+  jobId?: string;
+  weeklyReportGenerated?: boolean;
+  weeklyReportId?: string;
+}> {
+  await ensureAutomationSeedData(env.DB, {
+    dentalfyBaseUrl: env.DENTALFY_BASE_URL,
+    defaultLanguage: env.DEFAULT_LANGUAGE,
+    defaultTimezone: env.DEFAULT_TIMEZONE,
+  });
+
+  // 1. Evaluate Automatic Weekly Performance Review & Retention Cleanup
+  const weeklyTick = await evaluateWeeklyReportCron(env.DB, now).catch(() => ({
+    generated: false,
+    reason: "Weekly report evaluation error",
+    reportId: undefined,
+  }));
+
+  const settings = await env.DB
+    .prepare("SELECT * FROM automation_settings WHERE id = 'default'")
+    .first<ScheduleSettingsRow>();
+  if (!settings) {
+    return {
+      dispatched: false,
+      reason: "Missing automation settings",
+      weeklyReportGenerated: weeklyTick.generated,
+      weeklyReportId: weeklyTick.reportId,
+    };
+  }
+
+  const counts = await getScheduleCounts(env.DB, now);
+  const evalRes = evaluateScheduleAt(settings, now, counts);
+
+  if (settings.skip_next_run && evalRes.reason.includes("Skipped next run")) {
+    await env.DB
+      .prepare("UPDATE automation_settings SET skip_next_run = 0, next_run_at = ?, updated_at = datetime('now') WHERE id = 'default'")
+      .bind(evalRes.nextRunAtIso)
+      .run();
+    return {
+      dispatched: false,
+      reason: evalRes.reason,
+      weeklyReportGenerated: weeklyTick.generated,
+      weeklyReportId: weeklyTick.reportId,
+    };
+  }
+
+  if (!evalRes.shouldDispatch) {
+    return {
+      dispatched: false,
+      reason: evalRes.reason,
+      weeklyReportGenerated: weeklyTick.generated,
+      weeklyReportId: weeklyTick.reportId,
+    };
+  }
+
+  // 2. If author_session mode is active, validate/refresh Dentalfy author session before dispatching
+  const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+  if (activeAuthMode === "author_session") {
+    try {
+      await ensureActiveAuthorSession(env, false);
+    } catch (err: any) {
+      const msg = redactSensitiveString(String(err?.message || "Author authentication failed during scheduled run"));
+      await env.DB
+        .prepare("UPDATE automation_settings SET is_paused = 1, updated_at = datetime('now') WHERE id = 'default'")
+        .run();
+      await recordActivityLog(env.DB, {
+        severity: "CRITICAL",
+        category: "auth",
+        action: "scheduled_author_auth_failed",
+        description: `زمان‌بندی خودکار به دلیل خطای احراز هویت نویسنده متوقف شد: ${msg}`,
+        status: "failed",
+        errorCode: "SCHEDULED_AUTH_FAILED",
+      }).catch(() => {});
+      return {
+        dispatched: false,
+        reason: `Paused scheduled run due to author auth failure: ${msg}`,
+        weeklyReportGenerated: weeklyTick.generated,
+        weeklyReportId: weeklyTick.reportId,
+      };
+    }
+  }
+
+  // Idempotent cron dispatch slot lock in D1 so duplicate cron events never double-dispatch
+  const existingSlot = await env.DB
+    .prepare("SELECT id FROM service_tokens WHERE value_hash = ?")
+    .bind(`cron:${evalRes.dispatchSlotKey}`)
+    .first();
+  if (existingSlot) {
+    return {
+      dispatched: false,
+      reason: `Cron slot ${evalRes.dispatchSlotKey} already dispatched`,
+      weeklyReportGenerated: weeklyTick.generated,
+      weeklyReportId: weeklyTick.reportId,
+    };
+  }
+
+  await env.DB
+    .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'cron_slot', ?, ?)")
+    .bind(crypto.randomUUID(), `cron:${evalRes.dispatchSlotKey}`, new Date(now.getTime() + 86400_000).toISOString())
+    .run();
+
+  const fullSettings = await env.DB
+    .prepare("SELECT default_submission_status, auto_publish_enabled FROM automation_settings WHERE id = 'default'")
+    .first<{ default_submission_status: string; auto_publish_enabled: number }>()
+    .catch(() => null);
+
+  const scheduledSubStatus =
+    fullSettings?.default_submission_status === "draft"
+      ? "draft"
+      : fullSettings?.default_submission_status === "published" && Boolean(fullSettings?.auto_publish_enabled)
+      ? "published"
+      : "pending";
+
+  const jobId = await createArticleJob(env.DB, {
+    triggerType: "scheduled",
+    requestedSubmissionStatus: scheduledSubStatus,
+  });
+
+  await recordActivityLog(env.DB, {
+    severity: "INFO",
+    category: "scheduler",
+    action: "scheduled_job_dispatched",
+    description: `اجرای زمان‌بندی‌شده با شناسه ${jobId} آغاز شد (${evalRes.reason}).`,
+    status: "info",
+    jobId,
+  }).catch(() => {});
+
+  await env.DB
+    .prepare("UPDATE automation_settings SET last_run_at = ?, next_run_at = ?, updated_at = datetime('now') WHERE id = 'default'")
+    .bind(now.toISOString(), evalRes.nextRunAtIso)
+    .run();
+
+  if (env.ARTICLE_QUEUE) {
+    await env.ARTICLE_QUEUE.send({ jobId });
+  } else {
+    await runArticleJobPipeline({ env, jobId });
+  }
+
+  return {
+    dispatched: true,
+    reason: evalRes.reason,
+    jobId,
+    weeklyReportGenerated: weeklyTick.generated,
+    weeklyReportId: weeklyTick.reportId,
+  };
+}

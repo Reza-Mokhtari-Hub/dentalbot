@@ -1,0 +1,64 @@
+import { runArticleJobPipeline } from "./jobs/pipeline.ts";
+import { handleWorkerRequest, runScheduledCronTick } from "./router.ts";
+import type { WorkerEnv } from "./types.ts";
+
+export interface CfExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
+}
+
+export interface CfScheduledController {
+  cron: string;
+  scheduledTime: number;
+  noRetry?(): void;
+}
+
+export interface CfQueueMessage<T = unknown> {
+  id: string;
+  body: T;
+  ack(): void;
+  retry(): void;
+}
+
+export interface CfMessageBatch<T = unknown> {
+  queue: string;
+  messages: CfQueueMessage<T>[];
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx: CfExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/") || url.pathname === "/health") {
+      return handleWorkerRequest(request, env, {
+        waitUntil: (promise) => ctx.waitUntil(promise),
+      });
+    }
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+    return new Response("Dentalfy AI Editorial Automation Worker", {
+      status: 200,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  },
+
+  async scheduled(_controller: CfScheduledController, env: WorkerEnv, ctx: CfExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduledCronTick(env, new Date()));
+  },
+
+  async queue(batch: CfMessageBatch<{ jobId?: string }>, env: WorkerEnv): Promise<void> {
+    for (const msg of batch.messages) {
+      const jobId = msg.body?.jobId;
+      if (!jobId) {
+        msg.ack();
+        continue;
+      }
+      try {
+        await runArticleJobPipeline({ env, jobId });
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
+  },
+};

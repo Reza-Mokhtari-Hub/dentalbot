@@ -1,0 +1,6 @@
+{
+  "name": "Dentalfy AI Editorial Automation Bot",
+  "description": "Standalone Cloudflare Workers + D1 AI editorial automation bot and Persian RTL operator console connecting to https://dentalfy.ir via /api/automation/posts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
