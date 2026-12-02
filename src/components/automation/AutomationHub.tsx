@@ -11,6 +11,7 @@ import {
   Cpu,
   FileSearch,
   FileText,
+  FlaskConical,
   History,
   Key,
   Layers,
@@ -20,12 +21,14 @@ import {
   Moon,
   RefreshCw,
   Scale,
+  ScanSearch,
   Settings2,
   Shield,
   SlidersHorizontal,
   Sparkles,
   Sun,
   UserCheck,
+  Workflow,
   X,
 } from "lucide-react";
 import type { BotUser } from "../BotLoginView";
@@ -33,6 +36,9 @@ import { AUTOMATION_TABS, SECTION_GROUPS, autoApi, type AutomationSubTab } from 
 import { OverviewModule } from "./OverviewModule";
 import { AuthorConnectionModule } from "./AuthorConnectionModule";
 import { ProvidersAndModelsModule } from "./ProvidersAndModelsModule";
+import { ModelAuditModule } from "./ModelAuditModule";
+import { AiTestCenterModule } from "./AiTestCenterModule";
+import { TaskRoutingModule } from "./TaskRoutingModule";
 import { EditorialStrategyModule } from "./EditorialStrategyModule";
 import { JobsAndReportsModule } from "./JobsAndReportsModule";
 import { ActivityLogsModule } from "./ActivityLogsModule";
@@ -52,6 +58,9 @@ const TAB_ICONS: Record<AutomationSubTab, React.ComponentType<{ className?: stri
   author_connection: UserCheck,
   providers: Layers,
   models: Cpu,
+  model_audit: ScanSearch,
+  test_center: FlaskConical,
+  task_routing: Workflow,
   api_keys: Key,
   generation_settings: SlidersHorizontal,
   prompts: FileText,
@@ -125,8 +134,8 @@ export function AutomationHub({
         </button>
       </div>
 
-      {/* 19 Sections Navigation */}
-      <nav aria-label="بخش‌های ۱۹گانه ربات اتوماسیون" className="flex-1 overflow-y-auto p-3 space-y-4">
+      {/* 22 Sections Navigation */}
+      <nav aria-label="بخش‌های ۲۲گانه ربات اتوماسیون" className="flex-1 overflow-y-auto p-3 space-y-4">
         {SECTION_GROUPS.map((grp) => {
           const items = AUTOMATION_TABS.filter((t) => t.group === grp.group);
           return (
@@ -227,7 +236,7 @@ export function AutomationHub({
                 {activeTabMeta.label}
               </h1>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                بخش {activeTabMeta.number.toLocaleString("fa-IR")} از ۱۹ · اتصال: {settings?.dentalfy_base_url || "https://dentalfy.ir"}
+                بخش {activeTabMeta.number.toLocaleString("fa-IR")} از ۲۲ · اتصال: {settings?.dentalfy_base_url || "https://dentalfy.ir"}
               </p>
             </div>
           </div>
@@ -285,6 +294,28 @@ export function AutomationHub({
             <ProvidersAndModelsModule
               mode={subTab}
               settings={settings}
+              onRefreshOverview={refreshAll}
+              onNavigateTab={handleSelectTab}
+              showToast={showToast}
+            />
+          )}
+
+          {subTab === "model_audit" && (
+            <ModelAuditModule
+              onRefreshOverview={refreshAll}
+              showToast={showToast}
+            />
+          )}
+
+          {subTab === "test_center" && (
+            <AiTestCenterModule
+              onRefreshOverview={refreshAll}
+              showToast={showToast}
+            />
+          )}
+
+          {subTab === "task_routing" && (
+            <TaskRoutingModule
               onRefreshOverview={refreshAll}
               showToast={showToast}
             />

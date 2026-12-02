@@ -49,6 +49,76 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
     }
   } catch {}
 
+  try {
+    const taskCfgCheck = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_task_configs'").first();
+    if (taskCfgCheck) {
+      const canonicalTasks: Array<[string, number, string]> = [
+        ["topic_selection", 70, "auto_multi_provider"],
+        ["topic_planning", 70, "auto_multi_provider"],
+        ["research", 65, "auto_multi_provider"],
+        ["research_synthesis", 75, "auto_multi_provider"],
+        ["article_outline", 75, "auto_multi_provider"],
+        ["article_drafting", 80, "auto_multi_provider"],
+        ["article_expansion", 78, "auto_multi_provider"],
+        ["article_rewriting", 78, "auto_multi_provider"],
+        ["seo_optimization", 75, "auto_multi_provider"],
+        ["title_generation", 75, "auto_multi_provider"],
+        ["meta_description", 72, "auto_multi_provider"],
+        ["faq_generation", 75, "auto_multi_provider"],
+        ["content_review", 78, "auto_multi_provider"],
+        ["fact_checking", 80, "auto_multi_provider"],
+        ["medical_accuracy_review", 82, "auto_multi_provider"],
+        ["persian_language_review", 78, "auto_multi_provider"],
+        ["final_article_validation", 80, "auto_multi_provider"],
+        ["category_classification", 70, "auto_multi_provider"],
+        ["duplicate_detection", 70, "auto_multi_provider"],
+      ];
+      for (const [taskKey, minQual, fallbackPolicy] of canonicalTasks) {
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO ai_task_configs (task_key, min_quality_threshold, fallback_policy, max_retries, allow_auto_selection, is_enabled)
+             VALUES (?, ?, ?, 2, 1, 1)`
+          )
+          .bind(taskKey, minQual, fallbackPolicy)
+          .run();
+      }
+    }
+  } catch {}
+
+  try {
+    const kvCheck = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='bot_kv_settings'").first();
+    if (kvCheck) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO bot_kv_settings (key, value_json)
+           VALUES ('ai_orchestration_config', ?)`
+        )
+        .bind(
+          JSON.stringify({
+            weights: {
+              health: 0.3,
+              compatibility: 0.25,
+              reliability: 0.2,
+              quality: 0.15,
+              speed: 0.05,
+              cost: 0.05,
+            },
+            maintenance: {
+              discoveryIntervalHours: 12,
+              healthyRecheckHours: 24,
+              unhealthyProbeMinutes: 15,
+              quotaResetRecheckMinutes: 10,
+              unknownRecheckMinutes: 30,
+              testResultCacheMinutes: 60,
+              auditConcurrency: 3,
+              maxAuditModelsPerRun: 60,
+            },
+          })
+        )
+        .run();
+    }
+  } catch {}
+
   const existingSettings = await db
     .prepare("SELECT id FROM automation_settings WHERE id = ?")
     .bind("default")
@@ -155,7 +225,31 @@ export async function createLocalNodeD1Database(dbPath: string, migrationSql: st
   const sqlite = new DatabaseSync(dbPath);
   sqlite.exec("PRAGMA journal_mode = WAL;");
   sqlite.exec("PRAGMA foreign_keys = ON;");
-  sqlite.exec(migrationSql);
+  try {
+    sqlite.exec(migrationSql);
+  } catch (err: any) {
+    const msg = String(err?.message || "");
+    if (!msg.includes("duplicate column name")) {
+      throw err;
+    }
+    // Persisted local dev DB already ran some ALTER TABLE ADD COLUMN migrations;
+    // execute remaining statements individually skipping already-added columns.
+    const statements = migrationSql
+      .split(/;\s*(?:\r?\n|$)/)
+      .map((s) => s.replace(/^(?:\s*--[^\r\n]*(?:\r?\n|$))+/, "").trim())
+      .filter(Boolean);
+    for (const stmt of statements) {
+      try {
+        sqlite.exec(`${stmt};`);
+      } catch (stmtErr: any) {
+        const stmtMsg = String(stmtErr?.message || "");
+        if (/\bALTER\s+TABLE\s+.+\s+ADD\s+COLUMN\b/i.test(stmt) && stmtMsg.includes("duplicate column name")) {
+          continue;
+        }
+        throw stmtErr;
+      }
+    }
+  }
 
   const normalizeBindings = (values: unknown[]) =>
     values.map((v) => {

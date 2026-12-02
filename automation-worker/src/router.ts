@@ -1,4 +1,24 @@
 import {
+  exportAuditReportToCsv,
+  executeAdvancedCleanup,
+  executeSafeCleanup,
+  getLatestAuditDetails,
+  previewModelCleanup,
+  runGlobalModelAudit,
+} from "./ai/audit.ts";
+import { getAiOrchestrationConfig, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
+import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
+import { resetProviderAndModelHealth } from "./ai/health.ts";
+import { recoverWaitingJobs, runScheduledAiMaintenance } from "./ai/maintenance.ts";
+import { selectModelCandidatesForTask } from "./ai/selection.ts";
+import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
+import {
+  runBatchTests,
+  runModelHealthTest,
+  runModelTaskCompatibilitySuite,
+  runProviderConnectivityTest,
+} from "./ai/testing.ts";
+import {
   AuthorAuthError,
   disconnectAuthorConnection,
   ensureActiveAuthorSession,
@@ -24,7 +44,12 @@ import {
 } from "./editorial/prompts.ts";
 import {
   createArticleJob,
+  detectAndRecoverStalledJobs,
+  isJobStalled,
+  prepareJobForCheckpointRetry,
+  processQueuedJobs,
   runArticleJobPipeline,
+  STEP_METADATA,
   syncCategoriesAndArticleIndex,
 } from "./jobs/pipeline.ts";
 import {
@@ -76,7 +101,7 @@ import {
   validateHttpsEndpointUrl,
   verifyHmacRequest,
 } from "./security/crypto.ts";
-import { ALL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
+import { ALL_TASK_TYPES, CANONICAL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
 
 let bootStartupLogged = false;
 
@@ -456,15 +481,42 @@ export async function handleWorkerRequest(
       ]);
 
       const balance = await computeCategoryBalance(db, 30);
-      const [authorConnRow, activeAuthMode, unresolvedErrRow, latestWeeklyRow] = await Promise.all([
-        getAuthorConnectionRow(env).catch(() => null),
-        resolveActiveDentalfyAuthMode(env).catch(() => "author_session" as const),
-        db.prepare("SELECT COUNT(*) as cnt FROM error_logs WHERE is_resolved = 0").first<{ cnt: number }>().catch(() => null),
-        db
-          .prepare("SELECT id, period_label as periodLabel, generated_at_utc as generatedAtUtc, trigger_type as triggerType FROM weekly_reports ORDER BY generated_at_utc DESC LIMIT 1")
-          .first<{ id: string; periodLabel: string; generatedAtUtc: string; triggerType: string }>()
-          .catch(() => null),
-      ]);
+      const hasMh = await hasTable(db, "model_health");
+      const [authorConnRow, activeAuthMode, unresolvedErrRow, latestWeeklyRow, aiHealthStats, failovers24hRow, latestAuditRow] =
+        await Promise.all([
+          getAuthorConnectionRow(env).catch(() => null),
+          resolveActiveDentalfyAuthMode(env).catch(() => "author_session" as const),
+          db.prepare("SELECT COUNT(*) as cnt FROM error_logs WHERE is_resolved = 0").first<{ cnt: number }>().catch(() => null),
+          db
+            .prepare("SELECT id, period_label as periodLabel, generated_at_utc as generatedAtUtc, trigger_type as triggerType FROM weekly_reports ORDER BY generated_at_utc DESC LIMIT 1")
+            .first<{ id: string; periodLabel: string; generatedAtUtc: string; triggerType: string }>()
+            .catch(() => null),
+          hasMh
+            ? db
+                .prepare(
+                  `SELECT
+                     SUM(CASE WHEN health_status = 'healthy' AND is_archived = 0 THEN 1 ELSE 0 END) as healthyModels,
+                     SUM(CASE WHEN health_status = 'degraded' AND is_archived = 0 THEN 1 ELSE 0 END) as degradedModels,
+                     SUM(CASE WHEN health_status IN ('unavailable','deprecated','auth_failed','invalid_config') AND is_archived = 0 THEN 1 ELSE 0 END) as unavailableModels,
+                     SUM(CASE WHEN quota_state = 'RATE_LIMITED' AND is_archived = 0 THEN 1 ELSE 0 END) as rateLimitedModels,
+                     SUM(CASE WHEN quota_state = 'QUOTA_EXHAUSTED' AND is_archived = 0 THEN 1 ELSE 0 END) as quotaExhaustedModels,
+                     COUNT(*) as totalTrackedModels
+                   FROM model_health`
+                )
+                .first<Record<string, number>>()
+                .catch(() => null)
+            : Promise.resolve(null),
+          db
+            .prepare("SELECT COUNT(*) as cnt FROM quota_events WHERE created_at >= datetime('now', '-1 day')")
+            .first<{ cnt: number }>()
+            .catch(() => null),
+          hasMh
+            ? db
+                .prepare("SELECT id, completed_at as completedAt, recommended_removals_count as removals FROM model_audit_runs WHERE status = 'completed' ORDER BY started_at DESC LIMIT 1")
+                .first<{ id: string; completedAt: string; removals: number }>()
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
 
       return respond({
         success: true,
@@ -494,6 +546,16 @@ export async function handleWorkerRequest(
           authorConnection: authorConnRow ? toPublicAuthorConnection(authorConnRow) : null,
           unresolvedErrorsCount: Number(unresolvedErrRow?.cnt || 0),
           latestWeeklyReport: latestWeeklyRow || null,
+          aiSummary: {
+            healthyModels: Number(aiHealthStats?.healthyModels || 0),
+            degradedModels: Number(aiHealthStats?.degradedModels || 0),
+            unavailableModels: Number(aiHealthStats?.unavailableModels || 0),
+            rateLimitedModels: Number(aiHealthStats?.rateLimitedModels || 0),
+            quotaExhaustedModels: Number(aiHealthStats?.quotaExhaustedModels || 0),
+            totalTrackedModels: Number(aiHealthStats?.totalTrackedModels || 0),
+            failovers24h: Number(failovers24hRow?.cnt || 0),
+            latestAudit: latestAuditRow || null,
+          },
         },
       });
     }
@@ -705,95 +767,77 @@ export async function handleWorkerRequest(
     const provRefreshMatch = /^\/api\/v1\/providers\/([^/]+)\/models\/refresh$/.exec(path);
     if (provRefreshMatch && method === "POST") {
       const id = provRefreshMatch[1];
-      const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
+      const p = await db.prepare("SELECT id, name FROM providers WHERE id = ?").bind(id).first<{ id: string; name: string }>();
       if (!p) return respond({ success: false, error: "Provider not found" }, 404);
 
-      const apiKey = p.encrypted_api_key && p.key_iv
-        ? await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "")
-        : "";
-      const adapter = (options?.adapterFactory || createProviderAdapter)({
-        id: p.id,
-        slug: p.slug,
-        name: p.name,
-        protocol: p.protocol,
-        baseUrl: p.base_url,
-        apiKey,
-        billingTier: p.billing_tier,
-        workersAiBinding: env.AI,
-      });
-
-      const discovered = await adapter.listModels();
-      for (const m of discovered) {
-        await db
-          .prepare(
-            `INSERT INTO provider_models (
-               id, provider_id, model_id, display_name, context_window, max_output_tokens,
-               input_modalities_json, output_modalities_json, supports_json, supports_tools,
-               supports_reasoning, supports_vision, supports_embeddings, is_free_tier,
-               pricing_summary, is_enabled, health_status, discovered_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', datetime('now'))
-             ON CONFLICT(provider_id, model_id) DO UPDATE SET
-               display_name = excluded.display_name,
-               context_window = COALESCE(excluded.context_window, provider_models.context_window),
-               max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens),
-               input_modalities_json = excluded.input_modalities_json,
-               output_modalities_json = excluded.output_modalities_json,
-               supports_json = COALESCE(excluded.supports_json, provider_models.supports_json),
-               supports_tools = COALESCE(excluded.supports_tools, provider_models.supports_tools),
-               supports_reasoning = COALESCE(excluded.supports_reasoning, provider_models.supports_reasoning),
-               supports_vision = COALESCE(excluded.supports_vision, provider_models.supports_vision),
-               supports_embeddings = COALESCE(excluded.supports_embeddings, provider_models.supports_embeddings),
-               is_free_tier = COALESCE(excluded.is_free_tier, provider_models.is_free_tier),
-               pricing_summary = excluded.pricing_summary,
-               discovered_at = datetime('now')`
-          )
-          .bind(
-            `pm-${id}-${m.modelId}`,
-            id,
-            m.modelId,
-            m.displayName,
-            m.contextWindow,
-            m.maxOutputTokens,
-            JSON.stringify(m.inputModalities),
-            JSON.stringify(m.outputModalities),
-            m.supportsJson === null ? null : m.supportsJson ? 1 : 0,
-            m.supportsTools === null ? null : m.supportsTools ? 1 : 0,
-            m.supportsReasoning === null ? null : m.supportsReasoning ? 1 : 0,
-            m.supportsVision === null ? null : m.supportsVision ? 1 : 0,
-            m.supportsEmbeddings === null ? null : m.supportsEmbeddings ? 1 : 0,
-            m.isFreeTier === null ? null : m.isFreeTier ? 1 : 0,
-            m.pricingSummary
-          )
-          .run();
+      const report = await discoverProviderModels(env, id, { adapterFactory: options?.adapterFactory });
+      await auditEvent(env, actorName, "models_refreshed", p.name, `${report.discoveredCount} models`);
+      if (!report.ok) {
+        return respond({ success: false, error: report.errorMessage || "Model discovery failed", report }, report.httpStatus && report.httpStatus >= 400 ? report.httpStatus : 502);
       }
-
-      await db.prepare("UPDATE providers SET last_synced_at = datetime('now') WHERE id = ?").bind(id).run();
-      await auditEvent(env, actorName, "models_refreshed", p.name, `${discovered.length} models`);
-      return respond({ success: true, count: discovered.length, models: discovered });
+      return respond({
+        success: true,
+        count: report.discoveredCount,
+        models: report.models,
+        report,
+      });
     }
 
     const provHealthResetMatch = /^\/api\/v1\/providers\/([^/]+)\/health\/reset$/.exec(path);
     if (provHealthResetMatch && method === "POST") {
       const id = provHealthResetMatch[1];
-      await db
-        .prepare("UPDATE provider_health SET status = 'healthy', consecutive_failures = 0, cooldown_until = NULL, last_error_message = NULL, updated_at = datetime('now') WHERE provider_id = ?")
-        .bind(id)
-        .run();
+      await resetProviderAndModelHealth(db, id);
       return respond({ success: true });
     }
 
     // -----------------------------------------------------------------------
-    // 3. MODELS EXPLORER
+    // 3. MODELS EXPLORER & DIAGNOSTICS
     // -----------------------------------------------------------------------
     if (path === "/api/v1/models" && method === "GET") {
-      const rows = await db
-        .prepare(
-          `SELECT pm.*, p.name as providerName, p.slug as providerSlug, p.billing_tier as providerBillingTier
-           FROM provider_models pm
-           JOIN providers p ON p.id = pm.provider_id
-           ORDER BY p.name ASC, pm.model_id ASC`
-        )
-        .all();
+      const hasMh = await hasTable(db, "model_health");
+      const hasCompat = await hasTable(db, "model_task_compatibility");
+      const rows = hasMh
+        ? await db
+            .prepare(
+              `SELECT pm.*, p.name as providerName, p.slug as providerSlug, p.billing_tier as providerBillingTier,
+                      COALESCE(mh.audit_classification, 'UNKNOWN') as auditClassification,
+                      COALESCE(mh.health_status, pm.health_status, 'unknown') as detailedHealthStatus,
+                      COALESCE(mh.circuit_state, 'closed') as circuitState,
+                      COALESCE(mh.quota_state, 'UNKNOWN') as quotaState,
+                      COALESCE(mh.health_score, 50) as healthScore,
+                      COALESCE(mh.priority_override, 100) as priorityOverride,
+                      COALESCE(mh.is_preferred, 0) as isPreferred,
+                      COALESCE(mh.is_archived, 0) as isArchived,
+                      COALESCE(mh.is_deprecated, 0) as isDeprecated,
+                      mh.duplicate_of as duplicateOf,
+                      mh.cooldown_until as cooldownUntil,
+                      mh.reset_at as resetAt,
+                      mh.avg_latency_ms as avgLatencyMs,
+                      mh.consecutive_failures as consecutiveFailures,
+                      mh.last_error_code as lastErrorCode,
+                      mh.last_error_category as lastErrorCategory,
+                      mh.last_error_message as lastErrorMessage,
+                      mh.recommended_action as recommendedAction
+                      ${
+                        hasCompat
+                          ? `,(SELECT COUNT(*) FROM model_task_compatibility c WHERE c.provider_id = pm.provider_id AND c.model_id = pm.model_id AND c.compatibility_status IN ('PASSED','PARTIALLY_PASSED')) as compatPassedCount,
+                             (SELECT COUNT(*) FROM model_task_compatibility c WHERE c.provider_id = pm.provider_id AND c.model_id = pm.model_id) as compatTotalCount`
+                          : ""
+                      }
+               FROM provider_models pm
+               JOIN providers p ON p.id = pm.provider_id
+               LEFT JOIN model_health mh ON mh.provider_id = pm.provider_id AND mh.model_id = pm.model_id
+               ORDER BY COALESCE(mh.is_preferred, 0) DESC, COALESCE(mh.priority_override, 100) ASC, p.name ASC, pm.model_id ASC`
+            )
+            .all()
+        : await db
+            .prepare(
+              `SELECT pm.*, p.name as providerName, p.slug as providerSlug, p.billing_tier as providerBillingTier
+               FROM provider_models pm
+               JOIN providers p ON p.id = pm.provider_id
+               ORDER BY p.name ASC, pm.model_id ASC`
+            )
+            .all();
       return respond({ success: true, models: rows.results });
     }
 
@@ -810,53 +854,115 @@ export async function handleWorkerRequest(
         .prepare("UPDATE provider_models SET is_enabled = ?, assigned_tasks_json = ? WHERE id = ?")
         .bind(isEnabled, assignedTasks, id)
         .run();
+
+      if (await hasTable(db, "model_health")) {
+        const curMh = await db
+          .prepare("SELECT * FROM model_health WHERE provider_id = ? AND model_id = ?")
+          .bind(existing.provider_id, existing.model_id)
+          .first<Record<string, any>>();
+
+        const priorityOverride =
+          typeof body.priorityOverride === "number"
+            ? Math.max(1, Math.min(999, Math.floor(body.priorityOverride)))
+            : Number(curMh?.priority_override ?? 100);
+        const isPreferred =
+          typeof body.isPreferred === "boolean" ? (body.isPreferred ? 1 : 0) : Number(curMh?.is_preferred ?? 0);
+        const isArchived =
+          typeof body.isArchived === "boolean" ? (body.isArchived ? 1 : 0) : Number(curMh?.is_archived ?? 0);
+
+        await db
+          .prepare(
+            `INSERT INTO model_health (provider_id, model_id, priority_override, is_preferred, is_archived, updated_at)
+             VALUES (?, ?, ?, ?, ?, datetime('now'))
+             ON CONFLICT(provider_id, model_id) DO UPDATE SET
+               priority_override = excluded.priority_override,
+               is_preferred = excluded.is_preferred,
+               is_archived = excluded.is_archived,
+               updated_at = datetime('now')`
+          )
+          .bind(existing.provider_id, existing.model_id, priorityOverride, isPreferred, isArchived)
+          .run();
+
+        if (body.resetCooldown === true) {
+          await db
+            .prepare(
+              `UPDATE model_health
+               SET circuit_state = 'closed', cooldown_until = NULL, consecutive_failures = 0,
+                   health_status = CASE WHEN is_deprecated = 1 THEN 'deprecated' ELSE 'unknown' END,
+                   quota_state = 'AVAILABLE', updated_at = datetime('now')
+               WHERE provider_id = ? AND model_id = ?`
+            )
+            .bind(existing.provider_id, existing.model_id)
+            .run();
+        }
+      }
+
       return respond({ success: true });
+    }
+
+    const modelDiagMatch = /^\/api\/v1\/models\/([^/]+)\/diagnostics$/.exec(path);
+    if (modelDiagMatch && method === "GET") {
+      const id = decodeURIComponent(modelDiagMatch[1]);
+      const modelRow = await db
+        .prepare("SELECT pm.*, p.name as providerName FROM provider_models pm JOIN providers p ON p.id = pm.provider_id WHERE pm.id = ?")
+        .bind(id)
+        .first<Record<string, any>>();
+      if (!modelRow) return respond({ success: false, error: "Model not found" }, 404);
+
+      const [health, compatibility, testRuns, failures] = await Promise.all([
+        (await hasTable(db, "model_health"))
+          ? db.prepare("SELECT * FROM model_health WHERE provider_id = ? AND model_id = ?").bind(modelRow.provider_id, modelRow.model_id).first()
+          : Promise.resolve(null),
+        (await hasTable(db, "model_task_compatibility"))
+          ? db.prepare("SELECT * FROM model_task_compatibility WHERE provider_id = ? AND model_id = ? ORDER BY task_key ASC").bind(modelRow.provider_id, modelRow.model_id).all()
+          : Promise.resolve({ results: [] }),
+        (await hasTable(db, "model_test_runs"))
+          ? db.prepare("SELECT * FROM model_test_runs WHERE provider_id = ? AND model_id = ? ORDER BY created_at DESC LIMIT 30").bind(modelRow.provider_id, modelRow.model_id).all()
+          : Promise.resolve({ results: [] }),
+        (await hasTable(db, "model_failure_history"))
+          ? db.prepare("SELECT * FROM model_failure_history WHERE provider_id = ? AND model_id = ? ORDER BY created_at DESC LIMIT 30").bind(modelRow.provider_id, modelRow.model_id).all()
+          : Promise.resolve({ results: [] }),
+      ]);
+
+      return respond({
+        success: true,
+        model: modelRow,
+        health,
+        compatibility: compatibility.results,
+        testRuns: testRuns.results,
+        failureHistory: failures.results,
+      });
     }
 
     const modelTestMatch = /^\/api\/v1\/models\/([^/]+)\/test$/.exec(path);
     if (modelTestMatch && method === "POST") {
       const id = decodeURIComponent(modelTestMatch[1]);
       const modelRow = await db
-        .prepare("SELECT pm.*, p.slug, p.name as providerName, p.protocol, p.base_url, p.billing_tier, p.encrypted_api_key, p.key_iv FROM provider_models pm JOIN providers p ON p.id = pm.provider_id WHERE pm.id = ?")
+        .prepare("SELECT pm.* FROM provider_models pm WHERE pm.id = ?")
         .bind(id)
         .first<Record<string, any>>();
       if (!modelRow) return respond({ success: false, error: "Model not found" }, 404);
 
-      const apiKey = modelRow.encrypted_api_key && modelRow.key_iv
-        ? await decryptSecret(modelRow.encrypted_api_key, modelRow.key_iv, env.ENCRYPTION_MASTER_KEY || "")
-        : "";
-      const adapter = (options?.adapterFactory || createProviderAdapter)({
-        id: modelRow.provider_id,
-        slug: modelRow.slug,
-        name: modelRow.providerName,
-        protocol: modelRow.protocol,
-        baseUrl: modelRow.base_url,
-        apiKey,
-        billingTier: modelRow.billing_tier,
-        workersAiBinding: env.AI,
+      const report = await runModelHealthTest(env, modelRow.provider_id, modelRow.model_id, {
+        forceFresh: true,
+        adapterFactory: options?.adapterFactory,
       });
-
-      const start = Date.now();
-      try {
-        const res = await adapter.generateText(modelRow.model_id, {
-          systemPrompt: "Reply with OK.",
-          userPrompt: "Ping",
-          maxOutputTokens: 16,
-          timeoutMs: 15000,
+      if (report.status === "PASSED") {
+        return respond({
+          success: true,
+          latencyMs: report.durationMs,
+          output: report.sampleOutput || "OK",
+          report,
         });
-        const latencyMs = Date.now() - start;
-        await db
-          .prepare("UPDATE provider_models SET health_status = 'healthy', last_tested_at = datetime('now'), last_test_latency_ms = ?, last_error = NULL WHERE id = ?")
-          .bind(latencyMs, id)
-          .run();
-        return respond({ success: true, latencyMs, output: res.text });
-      } catch (err: any) {
-        await db
-          .prepare("UPDATE provider_models SET health_status = 'unavailable', last_tested_at = datetime('now'), last_error = ? WHERE id = ?")
-          .bind(String(err?.message || "Test failed").slice(0, 300), id)
-          .run();
-        return respond({ success: false, error: err?.message || "Model test failed" }, 400);
       }
+      return respond(
+        {
+          success: false,
+          error: report.failureReason || `Model test failed (${report.status})`,
+          report,
+        },
+        400
+      );
     }
 
     // -----------------------------------------------------------------------
@@ -875,15 +981,21 @@ export async function handleWorkerRequest(
            ORDER BY r.task_type ASC, r.priority_order ASC`
         )
         .all();
-      return respond({ success: true, taskTypes: ALL_TASK_TYPES, routes: rows.results });
+      return respond({
+        success: true,
+        taskTypes: ALL_TASK_TYPES,
+        canonicalTaskTypes: CANONICAL_TASK_TYPES,
+        routes: rows.results,
+      });
     }
 
     const routeTaskMatch = /^\/api\/v1\/routes\/([^/]+)$/.exec(path);
     if (routeTaskMatch && method === "PUT") {
-      const taskType = routeTaskMatch[1] as TaskType;
-      if (!ALL_TASK_TYPES.includes(taskType)) {
+      const taskTypeInput = routeTaskMatch[1];
+      if (!isKnownTaskKey(taskTypeInput)) {
         return respond({ success: false, error: "Unsupported taskType" }, 400);
       }
+      const taskType = taskTypeInput as TaskType;
       const items: Array<{ providerId: string; modelId: string; isEnabled?: boolean; maxRetries?: number; timeoutMs?: number }> =
         Array.isArray(body.chain) ? body.chain : [];
 
@@ -1397,28 +1509,120 @@ export async function handleWorkerRequest(
     // 9. JOBS, MANUAL GENERATE NOW & CHECKPOINTS
     // -----------------------------------------------------------------------
     if (path === "/api/v1/jobs" && method === "GET") {
-      const rows = await db
-        .prepare("SELECT * FROM article_jobs ORDER BY created_at DESC LIMIT 100")
-        .all();
-      return respond({ success: true, jobs: rows.results });
+      const [rows, runningStepsRows] = await Promise.all([
+        db.prepare("SELECT * FROM article_jobs ORDER BY created_at DESC LIMIT 100").all<Record<string, any>>(),
+        db.prepare("SELECT * FROM job_steps WHERE status = 'running'").all<Record<string, any>>(),
+      ]);
+      const stepsByJob = new Map<string, Array<Record<string, any>>>();
+      for (const s of runningStepsRows.results) {
+        const list = stepsByJob.get(String(s.job_id)) || [];
+        list.push(s);
+        stepsByJob.set(String(s.job_id), list);
+      }
+      const now = new Date();
+      const enriched = rows.results.map((j) => {
+        const jSteps = stepsByJob.get(String(j.id)) || [];
+        const stallInfo = isJobStalled(j, jSteps, now);
+        const activeStep = jSteps[0] || null;
+        return {
+          ...j,
+          isStalled: stallInfo.stalled,
+          stalledReason: stallInfo.reason,
+          stalledStepKey: stallInfo.stalledStepKey,
+          activeStep: activeStep
+            ? {
+                step_name: activeStep.step_name,
+                execution_type: activeStep.execution_type || STEP_METADATA[String(activeStep.step_name)]?.executionType || "ai_model",
+                execution_state: activeStep.execution_state || activeStep.status,
+                provider_id: activeStep.provider_id || null,
+                model_id: activeStep.model_id || null,
+                last_heartbeat_at: activeStep.last_heartbeat_at || null,
+                attempt_number: activeStep.attempt_number || 0,
+              }
+            : null,
+        };
+      });
+      return respond({ success: true, jobs: enriched });
+    }
+
+    if (path === "/api/v1/jobs/recover-stalled" && method === "POST") {
+      const stalledRes = await detectAndRecoverStalledJobs(env, {
+        staleThresholdMs: body.staleThresholdMs ? Number(body.staleThresholdMs) : undefined,
+        autoResume: body.autoResume !== false,
+        adapterFactory: options?.adapterFactory,
+        runPipelineFn: runArticleJobPipeline,
+      });
+      const queuedRes = await processQueuedJobs(env, {
+        limit: 3,
+        adapterFactory: options?.adapterFactory,
+        runPipelineFn: runArticleJobPipeline,
+      });
+      return respond({
+        success: true,
+        stalled: stalledRes,
+        queued: queuedRes,
+      });
     }
 
     const jobDetailMatch = /^\/api\/v1\/jobs\/([^/]+)$/.exec(path);
     if (jobDetailMatch && method === "GET") {
       const id = jobDetailMatch[1];
-      const [job, steps, logs, qualityReport] = await Promise.all([
-        db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first(),
-        db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all(),
+      const [hasOrch, hasFailHist] = await Promise.all([
+        hasTable(db, "job_orchestration_state"),
+        hasTable(db, "model_failure_history"),
+      ]);
+      const [job, steps, logs, qualityReport, orchestrationState, failureHistory] = await Promise.all([
+        db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first<Record<string, any>>(),
+        db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at DESC LIMIT 100").bind(id).all(),
         db.prepare("SELECT * FROM quality_reports WHERE job_id = ? ORDER BY created_at DESC LIMIT 1").bind(id).first(),
+        hasOrch
+          ? db.prepare("SELECT * FROM job_orchestration_state WHERE job_id = ?").bind(id).first()
+          : Promise.resolve(null),
+        hasFailHist
+          ? db.prepare("SELECT * FROM model_failure_history WHERE job_id = ? ORDER BY created_at DESC LIMIT 50").bind(id).all()
+          : Promise.resolve({ results: [] }),
       ]);
       if (!job) return respond({ success: false, error: "Job not found" }, 404);
+      const now = new Date();
+      const stallInfo = isJobStalled(job, steps.results, now);
+      const enrichedSteps = steps.results.map((s) => {
+        const meta = STEP_METADATA[String(s.step_name)];
+        const resolvedExecType =
+          s.execution_type && s.execution_type !== "pending"
+            ? s.execution_type
+            : meta?.executionType || "ai_model";
+        const resolvedExecState =
+          s.execution_state && s.execution_state !== "waiting"
+            ? s.execution_state
+            : s.status === "completed"
+            ? "completed"
+            : s.status === "running"
+            ? "running"
+            : s.status === "failed"
+            ? "recoverable_failure"
+            : "waiting";
+        const stepStalled = s.status === "running" && stallInfo.stalled && stallInfo.stalledStepKey === s.step_name;
+        return {
+          ...s,
+          execution_type: resolvedExecType,
+          execution_state: resolvedExecState,
+          isStalled: stepStalled,
+        };
+      });
       return respond({
         success: true,
-        job,
-        steps: steps.results,
+        job: {
+          ...job,
+          isStalled: stallInfo.stalled,
+          stalledReason: stallInfo.reason,
+          stalledStepKey: stallInfo.stalledStepKey,
+        },
+        steps: enrichedSteps,
         logs: logs.results,
         qualityReport,
+        orchestrationState,
+        failureHistory: failureHistory.results,
       });
     }
 
@@ -1443,23 +1647,33 @@ export async function handleWorkerRequest(
         requestedSubmissionStatus: requestedStatus,
       });
 
+      if (body.waitForCompletion) {
+        const result = await runArticleJobPipeline({
+          env,
+          jobId,
+          adapterFactory: options?.adapterFactory,
+        });
+        return respond({ success: true, jobId, result }, 201);
+      }
+
+      if (env.ARTICLE_QUEUE) {
+        await env.ARTICLE_QUEUE.send({ jobId });
+        return respond({ success: true, jobId, status: "queued", dispatchedVia: "queue" }, 202);
+      }
+
       const runPromise = runArticleJobPipeline({
         env,
         jobId,
         adapterFactory: options?.adapterFactory,
+        maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
       });
-
-      if (body.waitForCompletion) {
-        const result = await runPromise;
-        return respond({ success: true, jobId, result }, 201);
-      }
       if (options?.waitUntil) {
         options.waitUntil(runPromise);
       } else {
         void runPromise;
       }
 
-      return respond({ success: true, jobId, status: "queued" }, 202);
+      return respond({ success: true, jobId, status: "queued", dispatchedVia: "background" }, 202);
     }
 
     const jobActionMatch = /^\/api\/v1\/jobs\/([^/]+)\/(pause|resume|retry|cancel)$/.exec(path);
@@ -1498,24 +1712,44 @@ export async function handleWorkerRequest(
         return respond({ success: true, status: "cancelled" });
       }
 
-      // Resume or Retry preserves completed checkpoints!
-      await db.prepare("UPDATE article_jobs SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+      // Resume or Retry safely prepares any stalled steps while preserving completed checkpoints
+      const prep = await prepareJobForCheckpointRetry(db, id, { force: Boolean(body.force) });
+      if (prep.ok === false) {
+        return respond({ success: false, error: prep.error }, prep.statusCode);
+      }
+
       await recordActivityLog(db, {
         severity: "INFO",
         category: "retry",
         action: action === "retry" ? "job_retried" : "job_resumed",
-        description: `کار ${id} برای اجرای مجدد از آخرین Checkpoint در صف قرار گرفت.`,
+        description: `کار ${id} برای اجرای مجدد از آخرین Checkpoint در صف قرار گرفت (${prep.recoveredStepsCount} مرحله بازیابی شد).`,
         status: "info",
         jobId: id,
       }).catch(() => {});
-      const runPromise = runArticleJobPipeline({ env, jobId: id, adapterFactory: options?.adapterFactory });
+
       if (body.waitForCompletion) {
-        const result = await runPromise;
+        const result = await runArticleJobPipeline({
+          env,
+          jobId: id,
+          adapterFactory: options?.adapterFactory,
+        });
         return respond({ success: true, jobId: id, result });
       }
+
+      if (env.ARTICLE_QUEUE) {
+        await env.ARTICLE_QUEUE.send({ jobId: id, checkpointRetry: true });
+        return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "queue" });
+      }
+
+      const runPromise = runArticleJobPipeline({
+        env,
+        jobId: id,
+        adapterFactory: options?.adapterFactory,
+        maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
+      });
       if (options?.waitUntil) options.waitUntil(runPromise);
       else void runPromise;
-      return respond({ success: true, jobId: id, status: "queued" });
+      return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "background" });
     }
 
     // -----------------------------------------------------------------------
@@ -2035,6 +2269,281 @@ export async function handleWorkerRequest(
       });
     }
 
+    // -----------------------------------------------------------------------
+    // 15. AI ORCHESTRATION, DISCOVERY, MODEL AUDIT & CLEANUP, 3-LEVEL TEST CENTER
+    // -----------------------------------------------------------------------
+    if (path === "/api/v1/ai/config" && method === "GET") {
+      const config = await getAiOrchestrationConfig(db);
+      return respond({ success: true, config });
+    }
+
+    if (path === "/api/v1/ai/config" && method === "PUT") {
+      const config = await saveAiOrchestrationConfig(db, {
+        weights: body.weights,
+        maintenance: body.maintenance,
+      });
+      await auditEvent(env, actorName, "ai_orchestration_config_updated", "default");
+      return respond({ success: true, config });
+    }
+
+    if (path === "/api/v1/ai/discover-all" && method === "POST") {
+      const report = await discoverAllProviders(env, {
+        includeDisabled: Boolean(body.includeDisabled),
+        adapterFactory: options?.adapterFactory,
+      });
+      await auditEvent(env, actorName, "ai_discover_all", `${report.succeededProviders}/${report.totalProviders}`, `${report.totalModelsDiscovered} models`);
+      return respond({ success: true, ...report });
+    }
+
+    if (path === "/api/v1/ai/maintenance/run" && method === "POST") {
+      const maint = await runScheduledAiMaintenance(env, new Date(), {
+        force: body.force !== false,
+        adapterFactory: options?.adapterFactory,
+      });
+      const recovery = await recoverWaitingJobs(env, {
+        adapterFactory: options?.adapterFactory,
+        runPipelineFn: runArticleJobPipeline,
+      });
+      return respond({ success: true, maintenance: maint, recovery });
+    }
+
+    if (path === "/api/v1/ai/audit/run" && method === "POST") {
+      const report = await runGlobalModelAudit(env, {
+        triggerType: "manual",
+        skipLiveProbe: Boolean(body.skipLiveProbe),
+        forceFresh: Boolean(body.forceFresh),
+        adapterFactory: options?.adapterFactory,
+      });
+      await auditEvent(env, actorName, "ai_global_audit_run", report.auditRunId, `${report.totalModels} models`);
+      return respond({ success: true, report });
+    }
+
+    if (path === "/api/v1/ai/audit/runs" && method === "GET") {
+      if (!(await hasTable(db, "model_audit_runs"))) {
+        return respond({ success: true, runs: [], latest: null });
+      }
+      const runs = await db.prepare("SELECT * FROM model_audit_runs ORDER BY started_at DESC LIMIT 30").all();
+      const latest = await getLatestAuditDetails(db);
+      return respond({ success: true, runs: runs.results, latest });
+    }
+
+    const auditExportMatch = /^\/api\/v1\/ai\/audit\/runs\/([^/]+)\/export$/.exec(path);
+    if (auditExportMatch && method === "GET") {
+      const details = await getLatestAuditDetails(db, auditExportMatch[1] === "latest" ? undefined : auditExportMatch[1]);
+      if (!details) return respond({ success: false, error: "گزارش ممیزی یافت نشد." }, 404);
+      const format = (url.searchParams.get("format") || "json").toLowerCase();
+      if (format === "csv") {
+        return new Response(exportAuditReportToCsv(details.findings), {
+          status: 200,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": `attachment; filename="dentalfy-model-audit-${details.run.id}.csv"`,
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+      return new Response(JSON.stringify(details, null, 2), {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="dentalfy-model-audit-${details.run.id}.json"`,
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    const auditRunDetailMatch = /^\/api\/v1\/ai\/audit\/runs\/([^/]+)$/.exec(path);
+    if (auditRunDetailMatch && method === "GET") {
+      const details = await getLatestAuditDetails(db, auditRunDetailMatch[1] === "latest" ? undefined : auditRunDetailMatch[1]);
+      if (!details) return respond({ success: false, error: "گزارش ممیزی یافت نشد." }, 404);
+      return respond({ success: true, ...details });
+    }
+
+    if (path === "/api/v1/ai/audit/cleanup/preview" && method === "POST") {
+      const preview = await previewModelCleanup(db, body.auditRunId);
+      return respond({ success: true, ...preview });
+    }
+
+    if (path === "/api/v1/ai/audit/cleanup/safe" && method === "POST") {
+      const result = await executeSafeCleanup(db, actorName, body.auditRunId);
+      return respond({ success: true, ...result });
+    }
+
+    if (path === "/api/v1/ai/audit/cleanup/advanced" && method === "POST") {
+      if (body.confirmed !== true) {
+        return respond({ success: false, error: "پاکسازی پیشرفته نیازمند تایید صریح (confirmed: true) است." }, 400);
+      }
+      const targets = Array.isArray(body.targets) ? body.targets : [];
+      const result = await executeAdvancedCleanup(db, actorName, {
+        confirmed: true,
+        auditRunId: body.auditRunId,
+        operation: body.operation === "delete" ? "delete" : body.operation === "disable" ? "disable" : "archive",
+        targets,
+      });
+      return respond({ success: true, ...result });
+    }
+
+    const testCenterProvMatch = /^\/api\/v1\/ai\/test-center\/provider\/([^/]+)$/.exec(path);
+    if (testCenterProvMatch && method === "POST") {
+      const report = await runProviderConnectivityTest(env, testCenterProvMatch[1], {
+        adapterFactory: options?.adapterFactory,
+      });
+      return respond({ success: report.status === "PASSED", report });
+    }
+
+    if (path === "/api/v1/ai/test-center/model" && method === "POST") {
+      const providerId = String(body.providerId || "");
+      const modelId = String(body.modelId || "");
+      if (!providerId || !modelId) {
+        return respond({ success: false, error: "providerId و modelId الزامی است" }, 400);
+      }
+      const level = Number(body.level || 2);
+      if (level === 3) {
+        const suite = await runModelTaskCompatibilitySuite(env, providerId, modelId, {
+          taskKeys: Array.isArray(body.taskKeys) ? body.taskKeys : undefined,
+          adapterFactory: options?.adapterFactory,
+        });
+        return respond({ success: true, level: 3, suite });
+      }
+      const report = await runModelHealthTest(env, providerId, modelId, {
+        forceFresh: body.forceFresh !== false,
+        adapterFactory: options?.adapterFactory,
+      });
+      return respond({ success: report.status === "PASSED", level: 2, report });
+    }
+
+    if (path === "/api/v1/ai/test-center/batch" && method === "POST") {
+      const scope =
+        body.scope === "provider_models" || body.scope === "model_tasks" ? body.scope : "all_providers";
+      const result = await runBatchTests(env, {
+        scope,
+        providerId: body.providerId,
+        modelId: body.modelId,
+        forceFresh: Boolean(body.forceFresh),
+        taskKeys: Array.isArray(body.taskKeys) ? body.taskKeys : undefined,
+        adapterFactory: options?.adapterFactory,
+      });
+      return respond({ success: true, ...result });
+    }
+
+    if (path === "/api/v1/ai/test-center/runs" && method === "GET") {
+      if (!(await hasTable(db, "model_test_runs"))) {
+        return respond({ success: true, runs: [] });
+      }
+      const level = url.searchParams.get("level");
+      const providerId = url.searchParams.get("providerId");
+      const conds: string[] = [];
+      const binds: unknown[] = [];
+      if (level) {
+        conds.push("level = ?");
+        binds.push(Number(level));
+      }
+      if (providerId) {
+        conds.push("provider_id = ?");
+        binds.push(providerId);
+      }
+      const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+      const rows = await db
+        .prepare(`SELECT * FROM model_test_runs ${where} ORDER BY created_at DESC LIMIT 120`)
+        .bind(...binds)
+        .all();
+      return respond({ success: true, runs: rows.results });
+    }
+
+    if (path === "/api/v1/ai/tasks" && method === "GET") {
+      const hasCfg = await hasTable(db, "ai_task_configs");
+      const cfgRows = hasCfg ? await db.prepare("SELECT * FROM ai_task_configs").all<Record<string, any>>() : { results: [] };
+      const cfgMap = new Map(cfgRows.results.map((r) => [r.task_key, r]));
+
+      const tasks = CANONICAL_TASK_TYPES.map((key) => {
+        const spec = getTaskSpecification(key);
+        const cfg = cfgMap.get(key);
+        return {
+          ...spec,
+          preferredProviderId: cfg?.preferred_provider_id || null,
+          preferredModelId: cfg?.preferred_model_id || null,
+          minQualityThreshold: Number(cfg?.min_quality_threshold ?? spec.minQualityThreshold),
+          fallbackPolicy: cfg?.fallback_policy || "auto_multi_provider",
+          maxRetries: Number(cfg?.max_retries ?? 2),
+          allowAutoSelection: cfg ? Boolean(cfg.allow_auto_selection) : true,
+          isEnabled: cfg ? Boolean(cfg.is_enabled) : true,
+        };
+      });
+      return respond({ success: true, tasks, registryCount: Object.keys(TASK_REGISTRY).length });
+    }
+
+    const aiTaskUpdateMatch = /^\/api\/v1\/ai\/tasks\/([^/]+)$/.exec(path);
+    if (aiTaskUpdateMatch && method === "PUT") {
+      const taskKeyInput = aiTaskUpdateMatch[1];
+      if (!isKnownTaskKey(taskKeyInput)) {
+        return respond({ success: false, error: `Unknown task key: ${taskKeyInput}` }, 400);
+      }
+      const canonical = normalizeTaskKey(taskKeyInput);
+      const spec = getTaskSpecification(canonical);
+      await db
+        .prepare(
+          `INSERT INTO ai_task_configs (
+             task_key, preferred_provider_id, preferred_model_id, min_quality_threshold,
+             fallback_policy, max_retries, allow_auto_selection, is_enabled, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+           ON CONFLICT(task_key) DO UPDATE SET
+             preferred_provider_id = excluded.preferred_provider_id,
+             preferred_model_id = excluded.preferred_model_id,
+             min_quality_threshold = excluded.min_quality_threshold,
+             fallback_policy = excluded.fallback_policy,
+             max_retries = excluded.max_retries,
+             allow_auto_selection = excluded.allow_auto_selection,
+             is_enabled = excluded.is_enabled,
+             updated_at = datetime('now')`
+        )
+        .bind(
+          canonical,
+          body.preferredProviderId || null,
+          body.preferredModelId || null,
+          Number(body.minQualityThreshold ?? spec.minQualityThreshold),
+          body.fallbackPolicy === "same_provider_first" || body.fallbackPolicy === "strict_chain_only"
+            ? body.fallbackPolicy
+            : "auto_multi_provider",
+          Math.max(1, Math.min(4, Number(body.maxRetries ?? 2))),
+          body.allowAutoSelection === false ? 0 : 1,
+          body.isEnabled === false ? 0 : 1
+        )
+        .run();
+      await auditEvent(env, actorName, "ai_task_policy_updated", canonical);
+      return respond({ success: true, taskKey: canonical });
+    }
+
+    const aiTaskCandidatesMatch = /^\/api\/v1\/ai\/tasks\/([^/]+)\/candidates$/.exec(path);
+    if (aiTaskCandidatesMatch && method === "GET") {
+      const taskKeyInput = aiTaskCandidatesMatch[1];
+      if (!isKnownTaskKey(taskKeyInput)) {
+        return respond({ success: false, error: `Unknown task key: ${taskKeyInput}` }, 400);
+      }
+      const plan = await selectModelCandidatesForTask(db, taskKeyInput);
+      return respond({
+        success: true,
+        canonicalTask: plan.canonicalTask,
+        freeOnlyMode: plan.freeOnlyMode,
+        fallbackPolicy: plan.fallbackPolicy,
+        weights: plan.weights,
+        candidates: plan.candidates.map((c) => ({
+          providerId: c.providerId,
+          providerName: c.providerName,
+          modelId: c.modelId,
+          selectionScore: c.selectionScore,
+          scoreBreakdown: c.scoreBreakdown,
+          healthStatus: c.modelHealthStatus,
+          compatibilityStatus: c.compatibilityStatus,
+          quotaState: c.quotaState,
+          source: c.source,
+        })),
+        rejectedCandidates: plan.rejectedCandidates,
+        earliestRetryAt: plan.earliestRetryAt,
+      });
+    }
+
     return respond({ success: false, error: `Endpoint not found: ${method} ${path}` }, 404);
   } catch (err: any) {
     const safeError = redactSensitiveString(String(err?.message || "Worker internal error"));
@@ -2057,12 +2566,26 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
   jobId?: string;
   weeklyReportGenerated?: boolean;
   weeklyReportId?: string;
+  aiMaintenance?: { discoveryRan: boolean; probedModelsCount: number; recoveredHealthyCount: number };
+  waitingRecovery?: { waitingJobsChecked: number; waitingJobsResumed: number; resumedJobIds: string[] };
 }> {
   await ensureAutomationSeedData(env.DB, {
     dentalfyBaseUrl: env.DENTALFY_BASE_URL,
     defaultLanguage: env.DEFAULT_LANGUAGE,
     defaultTimezone: env.DEFAULT_TIMEZONE,
   });
+
+  // 0. Run tiered AI health maintenance & recover eligible waiting_for_provider jobs
+  const aiMaintenance = await runScheduledAiMaintenance(env, now).catch(() => ({
+    discoveryRan: false,
+    discoveredProviders: 0,
+    probedModelsCount: 0,
+    recoveredHealthyCount: 0,
+  }));
+  const waitingRecovery = await recoverWaitingJobs(env, {
+    now,
+    runPipelineFn: runArticleJobPipeline,
+  }).catch(() => ({ waitingJobsChecked: 0, waitingJobsResumed: 0, resumedJobIds: [] as string[] }));
 
   // 1. Evaluate Automatic Weekly Performance Review & Retention Cleanup
   const weeklyTick = await evaluateWeeklyReportCron(env.DB, now).catch(() => ({
@@ -2080,6 +2603,8 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       reason: "Missing automation settings",
       weeklyReportGenerated: weeklyTick.generated,
       weeklyReportId: weeklyTick.reportId,
+      aiMaintenance,
+      waitingRecovery,
     };
   }
 
@@ -2096,6 +2621,8 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       reason: evalRes.reason,
       weeklyReportGenerated: weeklyTick.generated,
       weeklyReportId: weeklyTick.reportId,
+      aiMaintenance,
+      waitingRecovery,
     };
   }
 
@@ -2105,6 +2632,8 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       reason: evalRes.reason,
       weeklyReportGenerated: weeklyTick.generated,
       weeklyReportId: weeklyTick.reportId,
+      aiMaintenance,
+      waitingRecovery,
     };
   }
 
@@ -2131,6 +2660,8 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
         reason: `Paused scheduled run due to author auth failure: ${msg}`,
         weeklyReportGenerated: weeklyTick.generated,
         weeklyReportId: weeklyTick.reportId,
+        aiMaintenance,
+        waitingRecovery,
       };
     }
   }
@@ -2146,6 +2677,8 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       reason: `Cron slot ${evalRes.dispatchSlotKey} already dispatched`,
       weeklyReportGenerated: weeklyTick.generated,
       weeklyReportId: weeklyTick.reportId,
+      aiMaintenance,
+      waitingRecovery,
     };
   }
 
@@ -2197,5 +2730,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
     jobId,
     weeklyReportGenerated: weeklyTick.generated,
     weeklyReportId: weeklyTick.reportId,
+    aiMaintenance,
+    waitingRecovery,
   };
 }

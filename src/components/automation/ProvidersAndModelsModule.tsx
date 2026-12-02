@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Archive,
   CheckCircle2,
   Cpu,
   ExternalLink,
@@ -14,18 +15,31 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   ShieldAlert,
   ShieldCheck,
+  Star,
+  Stethoscope,
   Trash2,
   Wifi,
+  X,
 } from "lucide-react";
 import { EmptyState } from "../ui/UiPrimitives";
-import { autoApi, TASK_TYPE_LABELS } from "./automationApi";
+import {
+  AUDIT_CLASSIFICATION_META,
+  HEALTH_STATUS_META,
+  QUOTA_STATE_META,
+  TASK_TYPE_LABELS,
+  TEST_STATUS_META,
+  autoApi,
+  type AutomationSubTab,
+} from "./automationApi";
 
 export interface ProvidersAndModelsModuleProps {
   mode: "providers" | "models" | "api_keys";
   settings: any;
   onRefreshOverview: () => Promise<void>;
+  onNavigateTab?: (tab: AutomationSubTab) => void;
   showToast: (text: string, type?: "success" | "error" | "info") => void;
 }
 
@@ -33,6 +47,7 @@ export function ProvidersAndModelsModule({
   mode,
   settings,
   onRefreshOverview,
+  onNavigateTab,
   showToast,
 }: ProvidersAndModelsModuleProps) {
   const [providers, setProviders] = React.useState<any[]>([]);
@@ -68,6 +83,8 @@ export function ProvidersAndModelsModule({
   const [modelProviderFilter, setModelProviderFilter] = React.useState("all");
   const [modelFreeOnly, setModelFreeOnly] = React.useState(false);
   const [modelCapFilter, setModelCapFilter] = React.useState("all");
+  const [showArchivedModels, setShowArchivedModels] = React.useState(false);
+  const [modelDiagnostics, setModelDiagnostics] = React.useState<any>(null);
 
   // Priority Chain state (Section 3)
   const [selectedTask, setSelectedTask] = React.useState("article_writing");
@@ -275,6 +292,7 @@ export function ProvidersAndModelsModule({
   };
 
   const filteredModels = models.filter((m) => {
+    if (!showArchivedModels && Boolean(m.isArchived)) return false;
     if (modelProviderFilter !== "all" && m.provider_id !== modelProviderFilter) return false;
     if (modelFreeOnly && !m.is_free_tier) return false;
     if (modelCapFilter === "json" && !m.supports_json) return false;
@@ -291,6 +309,33 @@ export function ProvidersAndModelsModule({
     }
     return true;
   });
+
+  const handleDiscoverAllProviders = async () => {
+    setBusyId("discover-all");
+    const res = await autoApi("/ai/discover-all", { method: "POST", body: {} });
+    setBusyId("");
+    if (res.ok) {
+      showToast(
+        `کشف مدل‌های همه ارائه‌دهندگان انجام شد: ${res.data?.succeededProviders || 0}/${res.data?.totalProviders || 0} موفق · ${res.data?.totalModelsDiscovered || 0} مدل`,
+        "success"
+      );
+      await loadData();
+      await onRefreshOverview();
+    } else {
+      showToast(res.error || "خطا در کشف همگانی مدل‌ها", "error");
+    }
+  };
+
+  const handleOpenDiagnostics = async (modelId: string) => {
+    setBusyId(`diag-${modelId}`);
+    const res = await autoApi(`/models/${encodeURIComponent(modelId)}/diagnostics`);
+    setBusyId("");
+    if (res.ok) {
+      setModelDiagnostics(res.data);
+    } else {
+      showToast(res.error || "خطا در دریافت گزارش تشخیصی مدل", "error");
+    }
+  };
 
   const handleAddToChain = () => {
     if (!addModelComposite) return;
@@ -362,6 +407,25 @@ export function ProvidersAndModelsModule({
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busyId === "discover-all"}
+              onClick={handleDiscoverAllProviders}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${busyId === "discover-all" ? "animate-spin" : ""}`} />
+              {busyId === "discover-all" ? "در حال کشف همه..." : "کشف همه مدل‌ها"}
+            </button>
+            {onNavigateTab && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab("model_audit")}
+                className="px-3.5 py-2 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ScanSearch className="w-4 h-4" />
+                ممیزی جامع مدل‌ها
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowGuide((v) => !v)}
@@ -555,10 +619,12 @@ export function ProvidersAndModelsModule({
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
                             : p.healthStatus === "rate_limited" || p.healthStatus === "cooldown"
                             ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                            : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
+                            ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
                             : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                         }`}
                       >
-                        {p.healthStatus}
+                        {HEALTH_STATUS_META[p.healthStatus]?.label || p.healthStatus}
                       </span>
                       {!p.isEnabled && (
                         <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[11px] font-bold">
@@ -994,6 +1060,36 @@ export function ProvidersAndModelsModule({
             </label>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <label className="flex items-center gap-2 font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showArchivedModels}
+                onChange={(e) => setShowArchivedModels(e.target.checked)}
+                className="accent-indigo-600"
+              />
+              نمایش مدل‌های بایگانی‌شده ({models.filter((m) => Boolean(m.isArchived)).length.toLocaleString("fa-IR")})
+            </label>
+            {onNavigateTab && (
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("model_audit")}
+                  className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline cursor-pointer"
+                >
+                  ممیزی و پاکسازی مدل‌ها ←
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("test_center")}
+                  className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline cursor-pointer"
+                >
+                  مرکز تست ۳سطحی ←
+                </button>
+              </div>
+            )}
+          </div>
+
           {filteredModels.length === 0 ? (
             <EmptyState
               icon={Cpu}
@@ -1005,99 +1101,308 @@ export function ProvidersAndModelsModule({
               <table className="w-full text-right text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                    <th className="py-3 px-4">شناسه مدل</th>
-                    <th className="py-3 px-4">ارائه‌دهنده</th>
-                    <th className="py-3 px-4">پنجره کانتکست</th>
-                    <th className="py-3 px-4">قابلیت‌ها</th>
-                    <th className="py-3 px-4">تعرفه</th>
-                    <th className="py-3 px-4">سلامت و تاخیر</th>
-                    <th className="py-3 px-4">عملیات</th>
+                    <th className="py-3 px-3">شناسه مدل</th>
+                    <th className="py-3 px-3">ارائه‌دهنده</th>
+                    <th className="py-3 px-3">کانتکست / قابلیت‌ها</th>
+                    <th className="py-3 px-3">تعرفه</th>
+                    <th className="py-3 px-3">سلامت و ممیزی</th>
+                    <th className="py-3 px-3">سازگاری و سهمیه</th>
+                    <th className="py-3 px-3">عملیات و اولویت</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredModels.map((m) => (
-                    <tr key={m.id}>
-                      <td className="py-3 px-4">
-                        <p className="font-mono font-bold text-slate-900 dark:text-white" dir="ltr">
-                          {m.model_id}
-                        </p>
-                        <p className="text-[11px] text-slate-500">{m.display_name}</p>
-                      </td>
-                      <td className="py-3 px-4 font-bold">{m.providerName}</td>
-                      <td className="py-3 px-4 tabular-nums">
-                        {m.context_window ? Number(m.context_window).toLocaleString("fa-IR") : "نامشخص"}
-                      </td>
-                      <td className="py-3 px-4 text-[11px] text-slate-600 dark:text-slate-300">
-                        {[
-                          m.supports_json ? "JSON" : null,
-                          m.supports_tools ? "Tools" : null,
-                          m.supports_reasoning ? "Reasoning" : null,
-                          m.supports_vision ? "Vision" : null,
-                          m.supports_embeddings ? "Embeddings" : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ") || "متن استاندارد"}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                            m.is_free_tier
-                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                          }`}
-                        >
-                          {m.is_free_tier ? "رایگان" : m.pricing_summary || "پولی / نامشخص"}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 tabular-nums text-[11px]">
-                        <span>{m.health_status || "unknown"}</span>
-                        {m.last_test_latency_ms ? ` · ${m.last_test_latency_ms}ms` : ""}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busyId === `mtest-${m.id}`}
-                            onClick={async () => {
-                              setBusyId(`mtest-${m.id}`);
-                              const r = await autoApi(`/models/${encodeURIComponent(m.id)}/test`, { method: "POST" });
-                              setBusyId("");
-                              showToast(
-                                r.ok ? `پاسخ دریافت شد (${r.data?.latencyMs}ms): ${r.data?.output}` : r.error || "خطا",
-                                r.ok ? "success" : "error"
-                              );
-                              await loadData();
-                            }}
-                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                          >
-                            {busyId === `mtest-${m.id}` ? "تست..." : "تست پرامپت"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await autoApi(`/models/${encodeURIComponent(m.id)}`, {
-                                method: "PUT",
-                                body: { isEnabled: !Boolean(m.is_enabled) },
-                              });
-                              await loadData();
-                            }}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap ${
-                              m.is_enabled
-                                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-                                : "bg-slate-100 text-slate-500 dark:bg-slate-800"
+                  {filteredModels.map((m) => {
+                    const hStatus = m.detailedHealthStatus || m.health_status || "unknown";
+                    const hMeta = HEALTH_STATUS_META[hStatus] || { label: hStatus, tone: "slate" };
+                    const aClass = m.auditClassification || "UNKNOWN";
+                    const aMeta = AUDIT_CLASSIFICATION_META[aClass] || { label: aClass, tone: "slate" };
+                    const qMeta = QUOTA_STATE_META[m.quotaState || "UNKNOWN"] || { label: m.quotaState || "نامشخص", tone: "slate" };
+                    return (
+                      <tr key={m.id} className={m.isArchived ? "opacity-60" : ""}>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-1.5">
+                            {Boolean(m.isPreferred) && (
+                              <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500 shrink-0" />
+                            )}
+                            <p className="font-mono font-bold text-slate-900 dark:text-white" dir="ltr">
+                              {m.model_id}
+                            </p>
+                          </div>
+                          <p className="text-[11px] text-slate-500">{m.display_name}</p>
+                        </td>
+                        <td className="py-3 px-3 font-bold">{m.providerName}</td>
+                        <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span className="tabular-nums block font-bold">
+                            {m.context_window ? Number(m.context_window).toLocaleString("fa-IR") : "نامشخص"} توکن
+                          </span>
+                          <span className="text-slate-500">
+                            {[
+                              m.supports_json ? "JSON" : null,
+                              m.supports_tools ? "Tools" : null,
+                              m.supports_reasoning ? "Reasoning" : null,
+                              m.supports_vision ? "Vision" : null,
+                              m.supports_embeddings ? "Embeddings" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || "متن استاندارد"}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              m.is_free_tier
+                                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                             }`}
                           >
-                            {m.is_enabled ? "فعال" : "غیرفعال"}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {m.is_free_tier ? "رایگان" : m.pricing_summary || "پولی / نامشخص"}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-[11px] space-y-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                hMeta.tone === "emerald"
+                                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                  : hMeta.tone === "amber"
+                                  ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                                  : hMeta.tone === "rose"
+                                  ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                                  : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                              }`}
+                            >
+                              {hMeta.label}
+                            </span>
+                            {m.healthScore !== undefined && (
+                              <span className="tabular-nums font-bold text-slate-500">({Math.round(Number(m.healthScore))})</span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-slate-400">
+                            {aMeta.label}
+                            {m.last_test_latency_ms ? ` · ${m.last_test_latency_ms}ms` : ""}
+                          </p>
+                        </td>
+                        <td className="py-3 px-3 text-[11px] space-y-1">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold inline-block ${
+                              qMeta.tone === "emerald"
+                                ? "bg-emerald-50 text-emerald-700"
+                                : qMeta.tone === "amber"
+                                ? "bg-amber-50 text-amber-700"
+                                : qMeta.tone === "rose"
+                                ? "bg-rose-50 text-rose-700"
+                                : "bg-slate-100 text-slate-600 dark:bg-slate-800"
+                            }`}
+                          >
+                            {qMeta.label}
+                          </span>
+                          <p className="text-[10px] text-slate-500 tabular-nums">
+                            سازگاری:{" "}
+                            {Number(m.compatTotalCount || 0) > 0
+                              ? `${m.compatPassedCount || 0}/${m.compatTotalCount}`
+                              : "تست‌نشده"}
+                          </p>
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyId === `mtest-${m.id}`}
+                              onClick={async () => {
+                                setBusyId(`mtest-${m.id}`);
+                                const r = await autoApi(`/models/${encodeURIComponent(m.id)}/test`, { method: "POST" });
+                                setBusyId("");
+                                showToast(
+                                  r.ok ? `پاسخ دریافت شد (${r.data?.latencyMs}ms): ${r.data?.output}` : r.error || "خطا",
+                                  r.ok ? "success" : "error"
+                                );
+                                await loadData();
+                              }}
+                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap"
+                            >
+                              {busyId === `mtest-${m.id}` ? "تست..." : "تست"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenDiagnostics(m.id)}
+                              title="جزئیات تشخیصی و ماتریس وظایف"
+                              className="px-2 py-1 border border-slate-200 dark:border-slate-700 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Stethoscope className="w-3 h-3" />
+                              تشخیص
+                            </button>
+                            <button
+                              type="button"
+                              title="مدل برگزیده"
+                              onClick={async () => {
+                                await autoApi(`/models/${encodeURIComponent(m.id)}`, {
+                                  method: "PUT",
+                                  body: { isPreferred: !Boolean(m.isPreferred) },
+                                });
+                                await loadData();
+                              }}
+                              className={`p-1.5 rounded-lg border cursor-pointer ${
+                                m.isPreferred
+                                  ? "border-amber-300 bg-amber-50 text-amber-600"
+                                  : "border-slate-200 dark:border-slate-700 text-slate-400"
+                              }`}
+                            >
+                              <Star className="w-3 h-3" />
+                            </button>
+                            {(m.circuitState === "open" || hStatus === "rate_limited" || hStatus === "cooldown") && (
+                              <button
+                                type="button"
+                                title="رفع دوره انتظار و مدار شکن"
+                                onClick={async () => {
+                                  await autoApi(`/models/${encodeURIComponent(m.id)}`, {
+                                    method: "PUT",
+                                    body: { resetCooldown: true },
+                                  });
+                                  showToast("مدار شکن و دوره انتظار مدل بازنشانی شد.", "success");
+                                  await loadData();
+                                }}
+                                className="p-1.5 rounded-lg border border-amber-200 text-amber-700 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              title={m.isArchived ? "خروج از بایگانی" : "بایگانی مدل"}
+                              onClick={async () => {
+                                await autoApi(`/models/${encodeURIComponent(m.id)}`, {
+                                  method: "PUT",
+                                  body: { isArchived: !Boolean(m.isArchived) },
+                                });
+                                await loadData();
+                              }}
+                              className={`p-1.5 rounded-lg border cursor-pointer ${
+                                m.isArchived
+                                  ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                                  : "border-slate-200 dark:border-slate-700 text-slate-400"
+                              }`}
+                            >
+                              <Archive className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await autoApi(`/models/${encodeURIComponent(m.id)}`, {
+                                  method: "PUT",
+                                  body: { isEnabled: !Boolean(m.is_enabled) },
+                                });
+                                await loadData();
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer whitespace-nowrap ${
+                                m.is_enabled
+                                  ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                  : "bg-slate-100 text-slate-500 dark:bg-slate-800"
+                              }`}
+                            >
+                              {m.is_enabled ? "فعال" : "غیرفعال"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </section>
+
+        {/* Model Diagnostics Modal */}
+        {modelDiagnostics && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full max-h-[85vh] overflow-y-auto p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black flex items-center gap-2">
+                    <Stethoscope className="w-4 h-4 text-indigo-600" />
+                    تشخیص دقیق مدل: <span dir="ltr" className="font-mono">{modelDiagnostics.model?.model_id}</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    ارائه‌دهنده: {modelDiagnostics.model?.providerName} · امتیاز سلامت:{" "}
+                    {Math.round(Number(modelDiagnostics.health?.health_score ?? 50))}/100 · وضعیت مدار شکن:{" "}
+                    <span dir="ltr" className="font-mono">{modelDiagnostics.health?.circuit_state || "closed"}</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="بستن جزئیات مدل"
+                  onClick={() => setModelDiagnostics(null)}
+                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                <label className="font-bold flex items-center gap-2">
+                  اولویت دستی (کمتر = اولویت بالاتر):
+                  <input
+                    type="number"
+                    min={1}
+                    max={999}
+                    defaultValue={Number(modelDiagnostics.health?.priority_override ?? 100)}
+                    onBlur={async (e) => {
+                      await autoApi(`/models/${encodeURIComponent(modelDiagnostics.model.id)}`, {
+                        method: "PUT",
+                        body: { priorityOverride: Number(e.target.value) },
+                      });
+                      showToast("اولویت دستی مدل ذخیره شد.", "success");
+                      await loadData();
+                    }}
+                    className="w-20 px-2 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg tabular-nums"
+                  />
+                </label>
+                {modelDiagnostics.health?.last_error_message && (
+                  <span className="text-rose-600 dark:text-rose-400 text-[11px]">
+                    آخرین خطا: {modelDiagnostics.health.last_error_message}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-black">ماتریس سازگاری وظایف ({(modelDiagnostics.compatibility || []).length})</h4>
+                {(modelDiagnostics.compatibility || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">هنوز تست سطح ۳ برای این مدل اجرا نشده است.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {modelDiagnostics.compatibility.map((c: any) => {
+                      const tMeta = TEST_STATUS_META[c.compatibility_status] || { label: c.compatibility_status, tone: "slate" };
+                      return (
+                        <div key={c.task_key} className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold truncate">{TASK_TYPE_LABELS[c.task_key]?.label || c.task_key}</span>
+                          <span className="text-[10px] font-bold shrink-0">{tMeta.label} ({Math.round(Number(c.score || 0))})</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-black">سابقه خطاهای مدل ({(modelDiagnostics.failureHistory || []).length})</h4>
+                {(modelDiagnostics.failureHistory || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">خطایی برای این مدل ثبت نشده است.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto text-[11px]">
+                    {modelDiagnostics.failureHistory.map((fh: any) => (
+                      <div key={fh.id} className="p-2 rounded-lg bg-rose-50/50 dark:bg-rose-950/20 border border-rose-200/70 dark:border-rose-900">
+                        <span className="font-bold text-rose-700 dark:text-rose-300">
+                          [{fh.failure_category}{fh.http_status ? ` · HTTP ${fh.http_status}` : ""}]
+                        </span>{" "}
+                        <span>{fh.error_message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

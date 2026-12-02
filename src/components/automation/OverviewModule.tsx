@@ -9,16 +9,18 @@ import {
   ClipboardList,
   Coins,
   FileCheck2,
+  FlaskConical,
   PauseCircle,
   PlayCircle,
   RefreshCw,
+  ScanSearch,
   ShieldCheck,
   Sparkles,
   UserCheck,
   Zap,
 } from "lucide-react";
 import { StatCard } from "../ui/UiPrimitives";
-import { autoApi, type AutomationSubTab } from "./automationApi";
+import { HEALTH_STATUS_META, autoApi, type AutomationSubTab } from "./automationApi";
 
 export interface OverviewModuleProps {
   overview: any;
@@ -87,6 +89,21 @@ export function OverviewModule({
   const handleMarkRead = async () => {
     await autoApi("/notifications/read-all", { method: "POST" });
     await onRefresh();
+  };
+
+  const handleRunMaintenance = async () => {
+    setBusyAction("maint");
+    const res = await autoApi("/ai/maintenance/run", { method: "POST", body: { force: true } });
+    setBusyAction("");
+    if (res.ok) {
+      showToast(
+        `نگهداری AI انجام شد: ${res.data?.maintenance?.recoveredHealthyCount || 0} مدل بازیابی و ${res.data?.recovery?.waitingJobsResumed || 0} کار از سر گرفته شد.`,
+        "success"
+      );
+      await onRefresh();
+    } else {
+      showToast(res.error || "خطا در اجرای نگهداری خودکار", "error");
+    }
   };
 
   const providers: any[] = overview?.providers || [];
@@ -165,6 +182,16 @@ export function OverviewModule({
           >
             <CalendarClock className="w-3.5 h-3.5" />
             تیک زمان‌بندی
+          </button>
+
+          <button
+            type="button"
+            disabled={busyAction !== ""}
+            onClick={handleRunMaintenance}
+            className="px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Zap className={`w-3.5 h-3.5 text-amber-500 ${busyAction === "maint" ? "animate-pulse" : ""}`} />
+            بازیابی AI
           </button>
         </div>
       </div>
@@ -307,6 +334,54 @@ export function OverviewModule({
           tone={overview?.failedOrWaitingCount > 0 ? "rose" : "slate"}
           onClick={() => onNavigateTab("monitoring")}
         />
+      </div>
+
+      {/* AI Orchestration Health Summary Strip */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Zap className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              سلامت خودکار موتور AI و ارکستراسیون مدل‌ها:
+            </span>
+            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 font-bold tabular-nums">
+              سالم: {Number(overview?.aiSummary?.healthyModels || 0).toLocaleString("fa-IR")}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300 font-bold tabular-nums">
+              محدود/ناپایدار: {(Number(overview?.aiSummary?.degradedModels || 0) + Number(overview?.aiSummary?.rateLimitedModels || 0)).toLocaleString("fa-IR")}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 font-bold tabular-nums">
+              اتمام سهمیه/خارج از دسترس: {(Number(overview?.aiSummary?.quotaExhaustedModels || 0) + Number(overview?.aiSummary?.unavailableModels || 0)).toLocaleString("fa-IR")}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 font-bold tabular-nums">
+              Failover ۲۴ ساعت: {Number(overview?.aiSummary?.failovers24h || 0).toLocaleString("fa-IR")}
+            </span>
+          </div>
+          {overview?.aiSummary?.latestAudit && (
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              آخرین ممیزی جامع: {new Date(overview.aiSummary.latestAudit.completedAt).toLocaleString("fa-IR")} · موارد نیازمند پاکسازی:{" "}
+              {Number(overview.aiSummary.latestAudit.removals || 0).toLocaleString("fa-IR")}
+            </p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigateTab("model_audit")}
+            className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <ScanSearch className="w-3.5 h-3.5" />
+            ممیزی و پاکسازی مدل‌ها
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigateTab("test_center")}
+            className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            مرکز تست ۳سطحی
+          </button>
+        </div>
       </div>
 
       {/* Activity Logs & Weekly Report Quick Strip */}
@@ -468,19 +543,15 @@ export function OverviewModule({
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold shrink-0 ${
                       p.healthStatus === "healthy"
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        : p.healthStatus === "rate_limited" || p.healthStatus === "cooldown"
+                        : p.healthStatus === "rate_limited" || p.healthStatus === "cooldown" || p.healthStatus === "degraded"
                         ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                        : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
+                        ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
                         : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                     }`}
                   >
                     {p.healthStatus === "healthy" ? <CheckCircle2 className="w-3 h-3" /> : <Activity className="w-3 h-3" />}
-                    {p.healthStatus === "healthy"
-                      ? "سالم"
-                      : p.healthStatus === "rate_limited"
-                      ? "محدودیت نرخ"
-                      : p.healthStatus === "cooldown"
-                      ? "دوره انتظار"
-                      : "تست‌نشده"}
+                    {HEALTH_STATUS_META[p.healthStatus]?.label || p.healthStatus || "تست‌نشده"}
                   </span>
                 </div>
               ))}

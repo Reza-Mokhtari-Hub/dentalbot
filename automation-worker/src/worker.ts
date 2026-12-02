@@ -46,7 +46,7 @@ export default {
     ctx.waitUntil(runScheduledCronTick(env, new Date()));
   },
 
-  async queue(batch: CfMessageBatch<{ jobId?: string }>, env: WorkerEnv): Promise<void> {
+  async queue(batch: CfMessageBatch<{ jobId?: string; continuationOfStep?: string }>, env: WorkerEnv): Promise<void> {
     for (const msg of batch.messages) {
       const jobId = msg.body?.jobId;
       if (!jobId) {
@@ -54,7 +54,12 @@ export default {
         continue;
       }
       try {
-        await runArticleJobPipeline({ env, jobId });
+        await runArticleJobPipeline({
+          env,
+          jobId,
+          maxStepsPerInvocation: 3,
+          maxInvocationDurationMs: 45_000,
+        });
         msg.ack();
       } catch {
         msg.retry();

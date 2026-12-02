@@ -1,3 +1,4 @@
+import { hasColumn, hasTable } from "../ai/config.ts";
 import {
   checkDentalfySubmissionStatus,
   DentalfyClientError,
@@ -18,7 +19,9 @@ import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import {
   AllProvidersUnavailableError,
   executeWithFailover,
+  runWithStepTimeout,
   type AdapterFactory,
+  type OrchestrationProgressEvent,
 } from "../providers/router.ts";
 import { gatherVerifiedDentalResearch } from "../research/sources.ts";
 import { sanitizeUntrustedResearchText } from "../security/crypto.ts";
@@ -29,6 +32,9 @@ import type {
   D1DatabaseLike,
   JobStatus,
   QualityWeights,
+  StepExecutionState,
+  StepExecutionType,
+  StepLifecycleEvent,
   VerifiedReference,
   WorkerEnv,
 } from "../types.ts";
@@ -49,19 +55,111 @@ export interface StartJobOptions {
   topicCandidateId?: string;
 }
 
-const PIPELINE_STEPS: Array<{ name: string; order: number; jobStatus: JobStatus }> = [
-  { name: "topic_selection", order: 1, jobStatus: "planning" },
-  { name: "research", order: 2, jobStatus: "researching" },
-  { name: "research_synthesis", order: 3, jobStatus: "researching" },
-  { name: "outlining", order: 4, jobStatus: "outlining" },
-  { name: "drafting", order: 5, jobStatus: "writing" },
-  { name: "independent_review", order: 6, jobStatus: "reviewing" },
-  { name: "revision", order: 7, jobStatus: "revising" },
-  { name: "reference_check", order: 8, jobStatus: "checking_references" },
-  { name: "duplicate_check", order: 9, jobStatus: "checking_duplicates" },
-  { name: "quality_evaluation", order: 10, jobStatus: "evaluating_quality" },
-  { name: "dentalfy_submission", order: 11, jobStatus: "submitting" },
-];
+export interface StepDefinition {
+  name: string;
+  order: number;
+  jobStatus: JobStatus;
+  executionType: StepExecutionType;
+  defaultTimeoutMs: number;
+}
+
+export const STEP_METADATA: Record<string, StepDefinition> = {
+  topic_selection: {
+    name: "topic_selection",
+    order: 1,
+    jobStatus: "planning",
+    executionType: "ai_model",
+    defaultTimeoutMs: 90_000,
+  },
+  research: {
+    name: "research",
+    order: 2,
+    jobStatus: "researching",
+    executionType: "external_research_api",
+    defaultTimeoutMs: 45_000,
+  },
+  research_synthesis: {
+    name: "research_synthesis",
+    order: 3,
+    jobStatus: "researching",
+    executionType: "ai_model",
+    defaultTimeoutMs: 75_000,
+  },
+  outlining: {
+    name: "outlining",
+    order: 4,
+    jobStatus: "outlining",
+    executionType: "ai_model",
+    defaultTimeoutMs: 75_000,
+  },
+  drafting: {
+    name: "drafting",
+    order: 5,
+    jobStatus: "writing",
+    executionType: "ai_model",
+    defaultTimeoutMs: 120_000,
+  },
+  independent_review: {
+    name: "independent_review",
+    order: 6,
+    jobStatus: "reviewing",
+    executionType: "ai_model",
+    defaultTimeoutMs: 75_000,
+  },
+  revision: {
+    name: "revision",
+    order: 7,
+    jobStatus: "revising",
+    executionType: "ai_model",
+    defaultTimeoutMs: 110_000,
+  },
+  reference_check: {
+    name: "reference_check",
+    order: 8,
+    jobStatus: "checking_references",
+    executionType: "local_evaluation",
+    defaultTimeoutMs: 30_000,
+  },
+  duplicate_check: {
+    name: "duplicate_check",
+    order: 9,
+    jobStatus: "checking_duplicates",
+    executionType: "database_io",
+    defaultTimeoutMs: 30_000,
+  },
+  quality_evaluation: {
+    name: "quality_evaluation",
+    order: 10,
+    jobStatus: "evaluating_quality",
+    executionType: "local_evaluation",
+    defaultTimeoutMs: 30_000,
+  },
+  dentalfy_submission: {
+    name: "dentalfy_submission",
+    order: 11,
+    jobStatus: "submitting",
+    executionType: "dentalfy_api",
+    defaultTimeoutMs: 45_000,
+  },
+};
+
+const PIPELINE_STEPS: StepDefinition[] = Object.values(STEP_METADATA).sort((a, b) => a.order - b.order);
+
+export const DEFAULT_LEASE_DURATION_MS = 120_000;
+export const DEFAULT_STALE_HEARTBEAT_MS = 180_000;
+
+interface SchemaCapabilities {
+  hasStepVisibilityCols: boolean;
+  hasJobVisibilityCols: boolean;
+}
+
+async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabilities> {
+  const [hasStepVisibilityCols, hasJobVisibilityCols] = await Promise.all([
+    hasColumn(db, "job_steps", "execution_type"),
+    hasColumn(db, "article_jobs", "last_heartbeat_at"),
+  ]);
+  return { hasStepVisibilityCols, hasJobVisibilityCols };
+}
 
 async function logJob(
   db: D1DatabaseLike,
@@ -71,23 +169,72 @@ async function logJob(
   message: string,
   extra?: { providerId?: string; modelId?: string; errorType?: string; details?: unknown }
 ) {
-  await db
-    .prepare(
-      `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      crypto.randomUUID(),
-      jobId,
-      level,
-      category,
-      extra?.providerId || null,
-      extra?.modelId || null,
-      extra?.errorType || null,
-      redactSensitiveString(message).slice(0, 500),
-      extra?.details ? redactSensitiveString(JSON.stringify(extra.details)) : null
-    )
-    .run();
+  try {
+    await db
+      .prepare(
+        `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        jobId,
+        level,
+        category,
+        extra?.providerId || null,
+        extra?.modelId || null,
+        extra?.errorType || null,
+        redactSensitiveString(message).slice(0, 500),
+        extra?.details ? redactSensitiveString(JSON.stringify(extra.details)).slice(0, 2000) : null
+      )
+      .run();
+  } catch {
+    // non-fatal log insert
+  }
+}
+
+async function emitStepEvent(params: {
+  db: D1DatabaseLike;
+  jobId: string;
+  stepKey: string;
+  event: StepLifecycleEvent;
+  level?: "info" | "warn" | "error";
+  executionId?: string;
+  workerId?: string;
+  providerId?: string;
+  modelId?: string;
+  durationMs?: number;
+  errorCode?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+}) {
+  const ts = new Date().toISOString();
+  const payload = {
+    event: params.event,
+    job_id: params.jobId,
+    step_key: params.stepKey,
+    execution_id: params.executionId || null,
+    worker_id: params.workerId || null,
+    provider_id: params.providerId || null,
+    model_id: params.modelId || null,
+    duration_ms: params.durationMs ?? null,
+    error_code: params.errorCode || null,
+    timestamp: ts,
+    ...(params.details || {}),
+  };
+
+  await logJob(
+    params.db,
+    params.jobId,
+    params.level || "info",
+    `step:${params.stepKey}`,
+    params.message || `${params.event} (${params.stepKey})`,
+    {
+      providerId: params.providerId,
+      modelId: params.modelId,
+      errorType: params.errorCode || params.event,
+      details: payload,
+    }
+  );
 }
 
 async function createNotification(
@@ -98,13 +245,17 @@ async function createNotification(
   message: string,
   jobId?: string
 ) {
-  await db
-    .prepare(
-      `INSERT INTO notification_events (id, event_type, severity, title, message, job_id)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .bind(crypto.randomUUID(), eventType, severity, title, message, jobId || null)
-    .run();
+  try {
+    await db
+      .prepare(
+        `INSERT INTO notification_events (id, event_type, severity, title, message, job_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(crypto.randomUUID(), eventType, severity, title, message, jobId || null)
+      .run();
+  } catch {
+    // non-fatal
+  }
 }
 
 export async function syncCategoriesAndArticleIndex(env: WorkerEnv): Promise<{
@@ -216,6 +367,7 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
   const jobId = `job-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const idempotencyKey = `dfy-job-${jobId}`;
   const status: JobStatus = opts.scheduledFor ? "scheduled" : "queued";
+  const caps = await getSchemaCapabilities(db);
 
   await db
     .prepare(
@@ -252,16 +404,35 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
     .run();
 
   for (const s of PIPELINE_STEPS) {
-    await db
-      .prepare(
-        `INSERT INTO job_steps (id, job_id, step_name, step_order, status)
-         VALUES (?, ?, ?, ?, 'pending')`
-      )
-      .bind(`${jobId}-${s.name}`, jobId, s.name, s.order)
-      .run();
+    if (caps.hasStepVisibilityCols) {
+      await db
+        .prepare(
+          `INSERT INTO job_steps (
+             id, job_id, step_name, step_order, status,
+             execution_type, execution_state, updated_at
+           ) VALUES (?, ?, ?, ?, 'pending', ?, ?, datetime('now'))`
+        )
+        .bind(`${jobId}-${s.name}`, jobId, s.name, s.order, s.executionType, s.order === 1 ? "queued" : "waiting")
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO job_steps (id, job_id, step_name, step_order, status)
+           VALUES (?, ?, ?, ?, 'pending')`
+        )
+        .bind(`${jobId}-${s.name}`, jobId, s.name, s.order)
+        .run();
+    }
   }
 
   await logJob(db, jobId, "info", "pipeline", `Job created (${opts.triggerType})`);
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: "topic_selection",
+    event: "step_queued",
+    message: "Initial step topic_selection queued",
+  });
   await recordActivityLog(db, {
     severity: "INFO",
     category: opts.triggerType === "scheduled" ? "scheduler" : "generation",
@@ -284,46 +455,917 @@ async function getCompletedStepOutput<T>(db: D1DatabaseLike, jobId: string, step
     .bind(jobId, stepName)
     .first<{ status: string; output_json: string | null }>();
   if (row?.status === "completed" && row.output_json) {
-    return JSON.parse(row.output_json) as T;
+    try {
+      return JSON.parse(row.output_json) as T;
+    } catch {
+      return null;
+    }
   }
   return null;
 }
 
-async function markStepRunning(db: D1DatabaseLike, jobId: string, stepName: string, jobStatus: JobStatus) {
-  await db
-    .prepare("UPDATE article_jobs SET status = ?, current_stage = ?, updated_at = datetime('now') WHERE id = ?")
-    .bind(jobStatus, stepName, jobId)
-    .run();
-  await db
-    .prepare("UPDATE job_steps SET status = 'running', started_at = datetime('now'), error_message = NULL WHERE job_id = ? AND step_name = ?")
-    .bind(jobId, stepName)
-    .run();
+async function markStepQueued(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  stepName: string,
+  executionId?: string,
+  workerId?: string
+) {
+  const meta = STEP_METADATA[stepName];
+  const nowIso = new Date().toISOString();
+  if (caps.hasStepVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET execution_type = COALESCE(NULLIF(execution_type, 'pending'), ?),
+             execution_state = CASE WHEN status = 'completed' THEN 'completed' ELSE 'queued' END,
+             updated_at = ?
+         WHERE job_id = ? AND step_name = ? AND status != 'completed'`
+      )
+      .bind(meta?.executionType || "ai_model", nowIso, jobId, stepName)
+      .run();
+  }
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: stepName,
+    event: "next_step_scheduled",
+    executionId,
+    workerId,
+    message: `Scheduled next step ${stepName}`,
+  });
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: stepName,
+    event: "step_queued",
+    executionId,
+    workerId,
+    message: `Queued step ${stepName}`,
+  });
+}
+
+async function markStepRunning(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  stepName: string,
+  jobStatus: JobStatus,
+  ctx: { executionId: string; workerId: string; leaseDurationMs: number }
+) {
+  const meta = STEP_METADATA[stepName];
+  const nowIso = new Date().toISOString();
+  const leaseExpiresIso = new Date(Date.now() + ctx.leaseDurationMs).toISOString();
+
+  if (caps.hasJobVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = ?, current_stage = ?, execution_id = ?, worker_id = ?,
+             last_heartbeat_at = ?, last_progress_at = ?, lease_expires_at = ?,
+             error_summary = NULL, updated_at = ?
+         WHERE id = ? AND (lease_owner = ? OR lease_owner IS NULL)`
+      )
+      .bind(
+        jobStatus,
+        stepName,
+        ctx.executionId,
+        ctx.workerId,
+        nowIso,
+        nowIso,
+        leaseExpiresIso,
+        nowIso,
+        jobId,
+        ctx.workerId
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = ?, current_stage = ?, lease_expires_at = ?, error_summary = NULL, updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .bind(jobStatus, stepName, leaseExpiresIso, jobId)
+      .run();
+  }
+
+  if (caps.hasStepVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running',
+             execution_type = ?,
+             execution_state = 'running',
+             execution_id = ?,
+             worker_id = ?,
+             attempt_number = COALESCE(attempt_number, 0) + 1,
+             started_at = COALESCE(started_at, ?),
+             last_heartbeat_at = ?,
+             last_progress_at = ?,
+             lease_expires_at = ?,
+             updated_at = ?,
+             error_message = NULL,
+             error_code = NULL,
+             waiting_reason = NULL,
+             next_retry_at = NULL
+         WHERE job_id = ? AND step_name = ? AND status != 'completed'`
+      )
+      .bind(
+        meta?.executionType || "ai_model",
+        ctx.executionId,
+        ctx.workerId,
+        nowIso,
+        nowIso,
+        nowIso,
+        leaseExpiresIso,
+        nowIso,
+        jobId,
+        stepName
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        "UPDATE job_steps SET status = 'running', started_at = datetime('now'), error_message = NULL WHERE job_id = ? AND step_name = ?"
+      )
+      .bind(jobId, stepName)
+      .run();
+  }
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: stepName,
+    event: "step_started",
+    executionId: ctx.executionId,
+    workerId: ctx.workerId,
+    message: `Step ${stepName} started (${meta?.executionType || "ai_model"})`,
+  });
+}
+
+async function touchStepHeartbeat(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  stepName: string,
+  ctx: {
+    executionId: string;
+    workerId: string;
+    leaseDurationMs: number;
+    executionState?: StepExecutionState;
+    providerId?: string;
+    modelId?: string;
+    attemptNumber?: number;
+    errorCode?: string | null;
+    waitingReason?: string | null;
+    nextRetryAt?: string | null;
+    progressMade?: boolean;
+    emitLogEvent?: StepLifecycleEvent;
+    message?: string;
+    durationMs?: number;
+  }
+) {
+  const nowIso = new Date().toISOString();
+  const leaseExpiresIso = new Date(Date.now() + ctx.leaseDurationMs).toISOString();
+
+  if (caps.hasJobVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET last_heartbeat_at = ?,
+             last_progress_at = CASE WHEN ? THEN ? ELSE last_progress_at END,
+             lease_expires_at = ?,
+             updated_at = ?
+         WHERE id = ? AND execution_id = ?`
+      )
+      .bind(nowIso, ctx.progressMade ? 1 : 0, nowIso, leaseExpiresIso, nowIso, jobId, ctx.executionId)
+      .run()
+      .catch(() => {});
+  }
+
+  if (caps.hasStepVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET last_heartbeat_at = ?,
+             last_progress_at = CASE WHEN ? THEN ? ELSE last_progress_at END,
+             lease_expires_at = ?,
+             updated_at = ?,
+             execution_state = COALESCE(?, execution_state),
+             provider_id = COALESCE(?, provider_id),
+             model_id = COALESCE(?, model_id),
+             attempt_number = CASE WHEN ? IS NOT NULL THEN ? ELSE attempt_number END,
+             error_code = ?,
+             waiting_reason = ?,
+             next_retry_at = ?
+         WHERE job_id = ? AND step_name = ? AND execution_id = ? AND status = 'running'`
+      )
+      .bind(
+        nowIso,
+        ctx.progressMade ? 1 : 0,
+        nowIso,
+        leaseExpiresIso,
+        nowIso,
+        ctx.executionState || null,
+        ctx.providerId || null,
+        ctx.modelId || null,
+        ctx.attemptNumber ?? null,
+        ctx.attemptNumber ?? null,
+        ctx.errorCode ?? null,
+        ctx.waitingReason ?? null,
+        ctx.nextRetryAt ?? null,
+        jobId,
+        stepName,
+        ctx.executionId
+      )
+      .run()
+      .catch(() => {});
+  } else if (ctx.providerId || ctx.modelId) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET provider_id = COALESCE(?, provider_id), model_id = COALESCE(?, model_id)
+         WHERE job_id = ? AND step_name = ? AND status = 'running'`
+      )
+      .bind(ctx.providerId || null, ctx.modelId || null, jobId, stepName)
+      .run()
+      .catch(() => {});
+  }
+
+  if (ctx.emitLogEvent) {
+    await emitStepEvent({
+      db,
+      jobId,
+      stepKey: stepName,
+      event: ctx.emitLogEvent,
+      executionId: ctx.executionId,
+      workerId: ctx.workerId,
+      providerId: ctx.providerId,
+      modelId: ctx.modelId,
+      durationMs: ctx.durationMs,
+      errorCode: ctx.errorCode || undefined,
+      message: ctx.message,
+    });
+  }
 }
 
 async function markStepCompleted(
   db: D1DatabaseLike,
+  caps: SchemaCapabilities,
   jobId: string,
   stepName: string,
   output: unknown,
   providerId?: string,
   modelId?: string,
-  durationMs?: number
+  durationMs?: number,
+  ctx?: { executionId: string; workerId: string }
 ) {
-  await db
-    .prepare(
-      `UPDATE job_steps
-       SET status = 'completed', output_json = ?, provider_id = ?, model_id = ?, duration_ms = ?, completed_at = datetime('now')
-       WHERE job_id = ? AND step_name = ?`
-    )
-    .bind(JSON.stringify(output), providerId || null, modelId || null, durationMs || 0, jobId, stepName)
-    .run();
+  const meta = STEP_METADATA[stepName];
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(output);
+
+  if (caps.hasStepVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'completed',
+             execution_type = COALESCE(NULLIF(execution_type, 'pending'), ?),
+             execution_state = 'completed',
+             output_json = ?,
+             provider_id = ?,
+             model_id = ?,
+             duration_ms = ?,
+             completed_at = ?,
+             last_heartbeat_at = ?,
+             last_progress_at = ?,
+             lease_expires_at = NULL,
+             error_message = NULL,
+             error_code = NULL,
+             waiting_reason = NULL,
+             next_retry_at = NULL,
+             updated_at = ?
+         WHERE job_id = ? AND step_name = ? AND (execution_id = ? OR execution_id IS NULL)`
+      )
+      .bind(
+        meta?.executionType || "ai_model",
+        serialized,
+        providerId || null,
+        modelId || null,
+        durationMs || 0,
+        nowIso,
+        nowIso,
+        nowIso,
+        nowIso,
+        jobId,
+        stepName,
+        ctx?.executionId || null
+      )
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'completed', output_json = ?, provider_id = ?, model_id = ?, duration_ms = ?, completed_at = datetime('now'), error_message = NULL
+         WHERE job_id = ? AND step_name = ?`
+      )
+      .bind(serialized, providerId || null, modelId || null, durationMs || 0, jobId, stepName)
+      .run();
+  }
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: stepName,
+    event: "step_completed",
+    executionId: ctx?.executionId,
+    workerId: ctx?.workerId,
+    providerId,
+    modelId,
+    durationMs,
+    message: `Step ${stepName} completed cleanly`,
+  });
 }
 
-async function markStepFailed(db: D1DatabaseLike, jobId: string, stepName: string, errorMessage: string) {
-  await db
-    .prepare("UPDATE job_steps SET status = 'failed', error_message = ? WHERE job_id = ? AND step_name = ?")
-    .bind(errorMessage.slice(0, 500), jobId, stepName)
-    .run();
+async function markStepFailed(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  stepName: string,
+  errorMessage: string,
+  opts?: {
+    executionId?: string;
+    workerId?: string;
+    executionState?: StepExecutionState;
+    errorCode?: string;
+    nextRetryAt?: string | null;
+    waitingReason?: string | null;
+    isTimeout?: boolean;
+  }
+) {
+  const safeErr = redactSensitiveString(errorMessage).slice(0, 500);
+  const nowIso = new Date().toISOString();
+
+  if (caps.hasStepVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'failed',
+             execution_state = ?,
+             error_message = ?,
+             error_code = ?,
+             waiting_reason = ?,
+             next_retry_at = ?,
+             lease_expires_at = NULL,
+             updated_at = ?
+         WHERE job_id = ? AND step_name = ? AND (execution_id = ? OR execution_id IS NULL OR ? IS NULL)`
+      )
+      .bind(
+        opts?.executionState || "recoverable_failure",
+        safeErr,
+        opts?.errorCode || "STEP_FAILED",
+        opts?.waitingReason || safeErr,
+        opts?.nextRetryAt || null,
+        nowIso,
+        jobId,
+        stepName,
+        opts?.executionId || null,
+        opts?.executionId || null
+      )
+      .run();
+  } else {
+    await db
+      .prepare("UPDATE job_steps SET status = 'failed', error_message = ? WHERE job_id = ? AND step_name = ?")
+      .bind(safeErr, jobId, stepName)
+      .run();
+  }
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: stepName,
+    event: opts?.isTimeout
+      ? "step_timeout"
+      : opts?.executionState === "waiting_for_provider"
+      ? "step_waiting_for_provider"
+      : "step_failed",
+    level: opts?.executionState === "waiting_for_provider" ? "warn" : "error",
+    executionId: opts?.executionId,
+    workerId: opts?.workerId,
+    errorCode: opts?.errorCode || (opts?.isTimeout ? "STEP_TIMEOUT" : "STEP_FAILED"),
+    message: safeErr,
+    details: {
+      nextRetryAt: opts?.nextRetryAt || null,
+      executionState: opts?.executionState || "recoverable_failure",
+    },
+  });
+}
+
+async function runDatabaseOperation<T>(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  stepName: string,
+  ctx: { executionId: string; workerId: string; leaseDurationMs: number },
+  opLabel: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  await touchStepHeartbeat(db, caps, jobId, stepName, {
+    ...ctx,
+    executionState: "waiting_for_db",
+    progressMade: true,
+    emitLogEvent: "step_database_operation_started",
+    message: `DB operation started: ${opLabel}`,
+  });
+  try {
+    const res = await runWithStepTimeout(fn, 15_000, `${stepName}:db:${opLabel}`);
+    await emitStepEvent({
+      db,
+      jobId,
+      stepKey: stepName,
+      event: "step_database_operation_completed",
+      executionId: ctx.executionId,
+      workerId: ctx.workerId,
+      message: `DB operation completed: ${opLabel}`,
+    });
+    return res;
+  } catch (err: any) {
+    const msg = redactSensitiveString(String(err?.message || "Database operation failed"));
+    const wrapped: any = new Error(`Database operation "${opLabel}" failed at stage "${stepName}": ${msg}`);
+    wrapped.code = err?.code || "DB_OPERATION_FAILED";
+    throw wrapped;
+  }
+}
+
+function buildAiProgressHook(params: {
+  db: D1DatabaseLike;
+  caps: SchemaCapabilities;
+  jobId: string;
+  stepName: string;
+  executionId: string;
+  workerId: string;
+  leaseDurationMs: number;
+}) {
+  return async (evt: OrchestrationProgressEvent) => {
+    const eventMap: Record<OrchestrationProgressEvent["phase"], StepLifecycleEvent> = {
+      selecting_model: "step_progress",
+      ai_request_started: "step_ai_request_started",
+      ai_heartbeat: "step_heartbeat",
+      ai_request_completed: "step_ai_request_completed",
+      ai_request_failed: "step_ai_request_failed",
+    };
+
+    await touchStepHeartbeat(params.db, params.caps, params.jobId, params.stepName, {
+      executionId: params.executionId,
+      workerId: params.workerId,
+      leaseDurationMs: params.leaseDurationMs,
+      executionState: evt.phase === "ai_request_failed" ? "retrying" : "running",
+      providerId: evt.providerId,
+      modelId: evt.modelId,
+      attemptNumber: evt.attemptNumber,
+      errorCode: evt.errorCode || null,
+      waitingReason:
+        evt.phase === "ai_request_failed"
+          ? `خطای ${evt.errorCode || "مدل"} روی ${evt.modelId || "مدل"}؛ در حال جایگزینی خودکار...`
+          : null,
+      progressMade: evt.phase !== "ai_heartbeat",
+      emitLogEvent: eventMap[evt.phase],
+      durationMs: evt.durationMs,
+      message:
+        evt.phase === "selecting_model"
+          ? `Selecting best AI model for ${params.stepName}`
+          : evt.phase === "ai_request_started"
+          ? `Calling ${evt.providerId}/${evt.modelId} (attempt ${evt.attemptNumber || 1})`
+          : evt.phase === "ai_heartbeat"
+          ? `Active heartbeat waiting on ${evt.providerId}/${evt.modelId} (${evt.durationMs || 0}ms)`
+          : evt.phase === "ai_request_completed"
+          ? `AI response received from ${evt.providerId}/${evt.modelId} in ${evt.durationMs || 0}ms`
+          : `AI attempt failed on ${evt.providerId}/${evt.modelId}: ${evt.errorCode || "error"}`,
+    });
+  };
+}
+
+/**
+ * Evaluates whether a job and its active step appear stalled (stale heartbeat + expired lease).
+ */
+export function isJobStalled(
+  job: Record<string, any>,
+  steps: Array<Record<string, any>> = [],
+  now = new Date(),
+  staleThresholdMs = DEFAULT_STALE_HEARTBEAT_MS
+): { stalled: boolean; reason: string | null; stalledStepKey: string | null; ageMs: number | null } {
+  const terminalOrWaiting = ["completed", "submitted", "cancelled", "paused", "failed", "waiting_for_provider", "scheduled"];
+  if (terminalOrWaiting.includes(String(job?.status || ""))) {
+    return { stalled: false, reason: null, stalledStepKey: null, ageMs: null };
+  }
+
+  const nowMs = now.getTime();
+  const leaseExpMs = job?.lease_expires_at ? Date.parse(String(job.lease_expires_at)) : NaN;
+  const leaseExpired = Number.isNaN(leaseExpMs) || leaseExpMs <= nowMs;
+
+  const runningStep = steps.find((s) => s.status === "running");
+  const heartbeatRaw =
+    runningStep?.last_heartbeat_at ||
+    runningStep?.started_at ||
+    job?.last_heartbeat_at ||
+    job?.updated_at ||
+    job?.started_at;
+  const heartbeatMs = heartbeatRaw ? Date.parse(String(heartbeatRaw)) : NaN;
+  const ageMs = Number.isNaN(heartbeatMs) ? null : Math.max(0, nowMs - heartbeatMs);
+  const heartbeatStale = ageMs !== null && ageMs >= staleThresholdMs;
+
+  if (runningStep && leaseExpired && (heartbeatStale || !runningStep.last_heartbeat_at)) {
+    return {
+      stalled: true,
+      reason: `مرحله ${runningStep.step_name} بدون ضربان قلب فعال بیش از حد مجاز (${Math.round((ageMs || staleThresholdMs) / 1000)} ثانیه) متوقف مانده است.`,
+      stalledStepKey: String(runningStep.step_name),
+      ageMs,
+    };
+  }
+
+  if (!runningStep && job?.status !== "queued" && leaseExpired && heartbeatStale) {
+    return {
+      stalled: true,
+      reason: `وضعیت کار (${job.status}) بدون اجراء یا Lease معتبر متوقف شده است.`,
+      stalledStepKey: job?.current_stage ? String(job.current_stage) : null,
+      ageMs,
+    };
+  }
+
+  return { stalled: false, reason: null, stalledStepKey: null, ageMs };
+}
+
+/**
+ * Safely recovers stale/abandoned running jobs after Worker isolate kills or timeouts
+ * without ever interrupting a valid active lease or discarding completed checkpoints.
+ */
+export async function detectAndRecoverStalledJobs(
+  env: WorkerEnv,
+  options?: {
+    now?: Date;
+    staleThresholdMs?: number;
+    autoResume?: boolean;
+    adapterFactory?: AdapterFactory;
+    runPipelineFn?: (args: { env: WorkerEnv; jobId: string; adapterFactory?: AdapterFactory }) => Promise<unknown>;
+  }
+): Promise<{
+  checkedCount: number;
+  recoveredCount: number;
+  recoveredJobIds: string[];
+  skippedActiveCount: number;
+}> {
+  const db = env.DB;
+  const now = options?.now || new Date();
+  const staleThresholdMs = options?.staleThresholdMs ?? DEFAULT_STALE_HEARTBEAT_MS;
+  const caps = await getSchemaCapabilities(db);
+
+  const candidates = await db
+    .prepare(
+      `SELECT * FROM article_jobs
+       WHERE status NOT IN ('completed','submitted','cancelled','paused','failed','waiting_for_provider','scheduled')
+       ORDER BY updated_at ASC
+       LIMIT 25`
+    )
+    .all<Record<string, any>>();
+
+  let recoveredCount = 0;
+  let skippedActiveCount = 0;
+  const recoveredJobIds: string[] = [];
+
+  for (const job of candidates.results) {
+    const stepsRes = await db
+      .prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC")
+      .bind(job.id)
+      .all<Record<string, any>>();
+    const check = isJobStalled(job, stepsRes.results, now, staleThresholdMs);
+
+    if (!check.stalled) {
+      if (job.lease_owner && job.lease_expires_at && Date.parse(String(job.lease_expires_at)) > now.getTime()) {
+        skippedActiveCount++;
+      }
+      continue;
+    }
+
+    const runningSteps = stepsRes.results.filter((s) => s.status === "running");
+    await emitStepEvent({
+      db,
+      jobId: String(job.id),
+      stepKey: check.stalledStepKey || String(job.current_stage || "unknown"),
+      event: "stale_execution_detected",
+      level: "warn",
+      executionId: job.execution_id ? String(job.execution_id) : undefined,
+      errorCode: "STALE_EXECUTION_DETECTED",
+      message: check.reason || "Stale running execution detected",
+      details: { ageMs: check.ageMs, staleThresholdMs },
+    });
+
+    for (const rs of runningSteps) {
+      let hasValidOutput = false;
+      if (rs.output_json) {
+        try {
+          JSON.parse(String(rs.output_json));
+          hasValidOutput = true;
+        } catch {
+          hasValidOutput = false;
+        }
+      }
+
+      if (hasValidOutput) {
+        await markStepCompleted(
+          db,
+          caps,
+          String(job.id),
+          String(rs.step_name),
+          JSON.parse(String(rs.output_json)),
+          rs.provider_id ? String(rs.provider_id) : undefined,
+          rs.model_id ? String(rs.model_id) : undefined,
+          Number(rs.duration_ms || 0)
+        );
+      } else {
+        await markStepFailed(
+          db,
+          caps,
+          String(job.id),
+          String(rs.step_name),
+          "اجرای قبلی بدون تکمیل و ثبت ضربان قلب متوقف شد؛ آماده ادامه خودکار از Checkpoint",
+          {
+            executionState: "recoverable_failure",
+            errorCode: "STALE_EXECUTION_RECOVERED",
+            waitingReason: "بازیابی شده از توقف Worker یا قطع ارتباط قبلی",
+          }
+        );
+      }
+    }
+
+    const nowIso = now.toISOString();
+    if (caps.hasJobVisibilityCols) {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'queued',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               execution_id = NULL,
+               worker_id = NULL,
+               stalled_count = COALESCE(stalled_count, 0) + 1,
+               error_summary = ?,
+               updated_at = ?
+           WHERE id = ?
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .bind(
+          `بازیابی خودکار از توقف اجرای مرحله ${check.stalledStepKey || job.current_stage || ""}`,
+          nowIso,
+          job.id,
+          nowIso
+        )
+        .run();
+    } else {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'queued',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               error_summary = ?,
+               updated_at = datetime('now')
+           WHERE id = ?
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .bind(
+          `Recovered from stale execution in ${check.stalledStepKey || job.current_stage || ""}`,
+          job.id,
+          nowIso
+        )
+        .run();
+    }
+
+    await emitStepEvent({
+      db,
+      jobId: String(job.id),
+      stepKey: check.stalledStepKey || String(job.current_stage || "unknown"),
+      event: "execution_lease_recovered",
+      level: "warn",
+      message: `Recovered stale execution lease for job ${job.id}`,
+    });
+    await emitStepEvent({
+      db,
+      jobId: String(job.id),
+      stepKey: check.stalledStepKey || String(job.current_stage || "unknown"),
+      event: "job_resumed",
+      message: `Job ${job.id} re-queued from checkpoint`,
+    });
+
+    await recordActivityLog(db, {
+      severity: "WARNING",
+      category: "retry",
+      action: "stale_job_recovered",
+      description: `کار متوقف‌شده ${job.id} در مرحله ${check.stalledStepKey || job.current_stage} شناسایی و از آخرین Checkpoint بازیابی شد.`,
+      status: "warning",
+      jobId: String(job.id),
+      errorCode: "STALE_EXECUTION_RECOVERED",
+    }).catch(() => {});
+
+    recoveredCount++;
+    recoveredJobIds.push(String(job.id));
+
+    if (options?.autoResume !== false) {
+      if (env.ARTICLE_QUEUE) {
+        await env.ARTICLE_QUEUE.send({ jobId: String(job.id), recoveredFromStale: true }).catch(() => {});
+      } else if (options?.runPipelineFn) {
+        await options.runPipelineFn({
+          env,
+          jobId: String(job.id),
+          adapterFactory: options.adapterFactory,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  return {
+    checkedCount: candidates.results.length,
+    recoveredCount,
+    recoveredJobIds,
+    skippedActiveCount,
+  };
+}
+
+/**
+ * Picks up queued jobs without an active lease (used as Cron continuation fallback
+ * when Cloudflare Queues is not configured).
+ */
+export async function processQueuedJobs(
+  env: WorkerEnv,
+  options?: {
+    now?: Date;
+    limit?: number;
+    maxInvocationDurationMs?: number;
+    adapterFactory?: AdapterFactory;
+    runPipelineFn?: (args: {
+      env: WorkerEnv;
+      jobId: string;
+      adapterFactory?: AdapterFactory;
+      maxInvocationDurationMs?: number;
+    }) => Promise<unknown>;
+  }
+): Promise<{ queuedFound: number; queuedProcessed: number; jobIds: string[] }> {
+  const db = env.DB;
+  const nowIso = (options?.now || new Date()).toISOString();
+  const limit = Math.max(1, Math.min(5, options?.limit ?? 2));
+
+  const queuedRows = await db
+    .prepare(
+      `SELECT id FROM article_jobs
+       WHERE status = 'queued'
+         AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
+       ORDER BY updated_at ASC
+       LIMIT ?`
+    )
+    .bind(nowIso, limit)
+    .all<{ id: string }>();
+
+  const processedIds: string[] = [];
+  const runner =
+    options?.runPipelineFn ||
+    ((args) =>
+      runArticleJobPipeline({
+        env: args.env,
+        jobId: args.jobId,
+        adapterFactory: args.adapterFactory,
+        maxInvocationDurationMs: args.maxInvocationDurationMs,
+      }));
+
+  for (const row of queuedRows.results) {
+    processedIds.push(row.id);
+    if (env.ARTICLE_QUEUE) {
+      await env.ARTICLE_QUEUE.send({ jobId: row.id }).catch(() => {});
+    } else {
+      await runner({
+        env,
+        jobId: row.id,
+        adapterFactory: options?.adapterFactory,
+        maxInvocationDurationMs: options?.maxInvocationDurationMs,
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    queuedFound: queuedRows.results.length,
+    queuedProcessed: processedIds.length,
+    jobIds: processedIds,
+  };
+}
+
+/**
+ * Prepares a paused, failed, waiting, or stalled job for safe checkpoint retry.
+ * Rejects altering completed/submitted jobs or active non-stalled executions.
+ */
+export async function prepareJobForCheckpointRetry(
+  db: D1DatabaseLike,
+  jobId: string,
+  options?: { now?: Date; staleThresholdMs?: number; force?: boolean }
+): Promise<{ ok: true; recoveredStepsCount: number } | { ok: false; statusCode: number; error: string }> {
+  const job = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
+  if (!job) return { ok: false, statusCode: 404, error: "Job not found" };
+
+  if (["completed", "submitted"].includes(String(job.status))) {
+    return { ok: false, statusCode: 409, error: "Completed or submitted jobs cannot be altered" };
+  }
+
+  const now = options?.now || new Date();
+  const nowIso = now.toISOString();
+  const stepsRes = await db
+    .prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC")
+    .bind(jobId)
+    .all<Record<string, any>>();
+
+  const stallInfo = isJobStalled(job, stepsRes.results, now, options?.staleThresholdMs ?? 60_000);
+  const leaseActive =
+    job.lease_owner &&
+    job.lease_expires_at &&
+    Date.parse(String(job.lease_expires_at)) > now.getTime();
+
+  if (leaseActive && !stallInfo.stalled && !options?.force && !["paused", "failed", "waiting_for_provider"].includes(String(job.status))) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: "این کار هم‌اکنون دارای Lease و ضربان قلب فعال است؛ لطفاً چند لحظه صبر کنید یا ابتدا مکث بزنید.",
+    };
+  }
+
+  const caps = await getSchemaCapabilities(db);
+  const stuckRunning = stepsRes.results.filter((s) => s.status === "running");
+  let recoveredStepsCount = 0;
+
+  for (const rs of stuckRunning) {
+    let hasValidOut = false;
+    if (rs.output_json) {
+      try {
+        JSON.parse(String(rs.output_json));
+        hasValidOut = true;
+      } catch {
+        hasValidOut = false;
+      }
+    }
+    if (hasValidOut) {
+      await markStepCompleted(
+        db,
+        caps,
+        jobId,
+        String(rs.step_name),
+        JSON.parse(String(rs.output_json)),
+        rs.provider_id ? String(rs.provider_id) : undefined,
+        rs.model_id ? String(rs.model_id) : undefined,
+        Number(rs.duration_ms || 0)
+      );
+    } else {
+      await markStepFailed(
+        db,
+        caps,
+        jobId,
+        String(rs.step_name),
+        "بازیابی دستی از Checkpoint توسط مدیر پس از توقف مرحله",
+        {
+          executionState: "recoverable_failure",
+          errorCode: "MANUAL_CHECKPOINT_RETRY",
+          waitingReason: "درخواست تلاش مجدد از آخرین Checkpoint",
+        }
+      );
+    }
+    recoveredStepsCount++;
+  }
+
+  if (caps.hasJobVisibilityCols) {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+             execution_id = NULL, worker_id = NULL, next_retry_at = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(nowIso, jobId)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+  }
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: String(job.current_stage || "queued"),
+    event: "job_resumed",
+    message: `Job ${jobId} prepared for checkpoint retry (recoveredSteps=${recoveredStepsCount})`,
+  });
+
+  return { ok: true, recoveredStepsCount };
 }
 
 /**
@@ -335,13 +1377,30 @@ export async function runArticleJobPipeline(params: {
   jobId: string;
   adapterFactory?: AdapterFactory;
   researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
-}): Promise<{ status: JobStatus; postId?: string; qualityScore?: number; error?: string }> {
+  maxStepsPerInvocation?: number;
+  maxInvocationDurationMs?: number;
+  stepTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  leaseDurationMs?: number;
+  sleepMs?: (ms: number) => Promise<void>;
+}): Promise<{
+  status: JobStatus;
+  postId?: string;
+  qualityScore?: number;
+  error?: string;
+  continued?: boolean;
+  nextStep?: string;
+}> {
   const { env, jobId, adapterFactory } = params;
   const db = env.DB;
-  const leaseOwner = `worker-${crypto.randomUUID().slice(0, 8)}`;
-  const leaseExpires = new Date(Date.now() + 180_000).toISOString();
+  const caps = await getSchemaCapabilities(db);
+  const executionId = `exec-${crypto.randomUUID().slice(0, 12)}`;
+  const workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
+  const leaseDurationMs = Math.max(15_000, params.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS);
+  const leaseExpires = new Date(Date.now() + leaseDurationMs).toISOString();
+  const heartbeatIntervalMs = params.heartbeatIntervalMs ?? 5_000;
 
-  // Acquire lease atomically if not locked by active runner or cancelled/paused
+  // Acquire lease atomically via SQL WHERE guard so concurrent workers never collide
   const job = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
   if (!job) throw new Error(`Job ${jobId} not found`);
 
@@ -351,18 +1410,73 @@ export async function runArticleJobPipeline(params: {
   if (job.status === "paused") {
     return { status: "paused" };
   }
-  if (job.lease_expires_at && job.lease_expires_at > new Date().toISOString() && job.lease_owner) {
-    return { status: job.status };
+
+  const nowIso = new Date().toISOString();
+  const leaseResult = caps.hasJobVisibilityCols
+    ? await db
+        .prepare(
+          `UPDATE article_jobs
+           SET lease_owner = ?, lease_expires_at = ?, execution_id = ?, worker_id = ?,
+               last_heartbeat_at = ?, started_at = COALESCE(started_at, datetime('now')), updated_at = datetime('now')
+           WHERE id = ?
+             AND status NOT IN ('completed', 'submitted', 'cancelled', 'paused')
+             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .bind(workerId, leaseExpires, executionId, workerId, nowIso, jobId, nowIso)
+        .run()
+    : await db
+        .prepare(
+          `UPDATE article_jobs
+           SET lease_owner = ?, lease_expires_at = ?, started_at = COALESCE(started_at, datetime('now')), updated_at = datetime('now')
+           WHERE id = ?
+             AND status NOT IN ('completed', 'submitted', 'cancelled', 'paused')
+             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .bind(workerId, leaseExpires, jobId, nowIso)
+        .run();
+
+  if (!leaseResult.meta || leaseResult.meta.changes === 0) {
+    const fresh = await db.prepare("SELECT status, dentalfy_post_id FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
+    return { status: (fresh?.status || job.status) as JobStatus, postId: fresh?.dentalfy_post_id || undefined };
   }
 
-  await db
-    .prepare(
-      `UPDATE article_jobs
-       SET lease_owner = ?, lease_expires_at = ?, started_at = COALESCE(started_at, datetime('now')), updated_at = datetime('now')
-       WHERE id = ?`
-    )
-    .bind(leaseOwner, leaseExpires, jobId)
-    .run();
+  let leaseReleased = false;
+  const releaseLeaseIfOwned = async () => {
+    if (leaseReleased) return;
+    leaseReleased = true;
+    if (caps.hasJobVisibilityCols) {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL
+           WHERE id = ? AND execution_id = ?`
+        )
+        .bind(jobId, executionId)
+        .run()
+        .catch(() => {});
+      // Never leave a step stuck in 'running' owned by this finished execution
+      await db
+        .prepare(
+          `UPDATE job_steps
+           SET status = 'failed',
+               execution_state = 'recoverable_failure',
+               error_code = COALESCE(error_code, 'EXECUTION_ABORTED'),
+               error_message = COALESCE(error_message, 'اجرای این مرحله ناتمام ماند و برای بازیابی آماده شد.'),
+               lease_expires_at = NULL,
+               updated_at = datetime('now')
+           WHERE job_id = ? AND execution_id = ? AND status = 'running'`
+        )
+        .bind(jobId, executionId)
+        .run()
+        .catch(() => {});
+    } else {
+      await db
+        .prepare("UPDATE article_jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?")
+        .bind(jobId, workerId)
+        .run()
+        .catch(() => {});
+    }
+  };
 
   const settings = await db
     .prepare("SELECT * FROM automation_settings WHERE id = 'default'")
@@ -370,7 +1484,11 @@ export async function runArticleJobPipeline(params: {
 
   const modelsUsed = new Set<string>(
     (() => {
-      try { return JSON.parse(job.models_used_json || "[]"); } catch { return []; }
+      try {
+        return JSON.parse(job.models_used_json || "[]");
+      } catch {
+        return [];
+      }
     })()
   );
 
@@ -382,6 +1500,52 @@ export async function runArticleJobPipeline(params: {
 
   let currentStep = "topic_selection";
   const pipelineStartMs = Date.now();
+  let stepsExecutedThisRun = 0;
+
+  const yieldForContinuationIfBudgetReached = async (nextStepName: string) => {
+    const stepsLimitReached =
+      typeof params.maxStepsPerInvocation === "number" &&
+      params.maxStepsPerInvocation > 0 &&
+      stepsExecutedThisRun >= params.maxStepsPerInvocation;
+    const elapsedMs = Date.now() - pipelineStartMs;
+    const timeLimitReached =
+      typeof params.maxInvocationDurationMs === "number" &&
+      params.maxInvocationDurationMs > 0 &&
+      elapsedMs >= params.maxInvocationDurationMs;
+
+    if (!stepsLimitReached && !timeLimitReached) {
+      return null;
+    }
+
+    await markStepQueued(db, caps, jobId, nextStepName, executionId, workerId);
+    if (caps.hasJobVisibilityCols) {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'queued', current_stage = ?, lease_owner = NULL, lease_expires_at = NULL,
+               execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
+           WHERE id = ? AND execution_id = ?`
+        )
+        .bind(nextStepName, jobId, executionId)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'queued', current_stage = ?, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(nextStepName, jobId)
+        .run();
+    }
+    leaseReleased = true;
+
+    if (env.ARTICLE_QUEUE) {
+      await env.ARTICLE_QUEUE.send({ jobId, continuationOfStep: nextStepName }).catch(() => {});
+    }
+    return { status: "queued" as JobStatus, continued: true, nextStep: nextStepName };
+  };
+
   await recordActivityLog(db, {
     severity: "INFO",
     category: "generation",
@@ -389,6 +1553,7 @@ export async function runArticleJobPipeline(params: {
     description: `اجرای پایپلاین تولید مقاله (${job.trigger_type}) آغاز شد.`,
     status: "info",
     jobId,
+    details: { executionId, workerId },
   }).catch(() => {});
 
   try {
@@ -408,10 +1573,22 @@ export async function runArticleJobPipeline(params: {
           .prepare("UPDATE article_jobs SET status = 'paused', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
           .bind("Fail-closed pause: Dentalfy article index unavailable for duplicate verification.", jobId)
           .run();
-        await createNotification(db, "index_unavailable", "warning", "توقف خودکار برای جلوگیری از محتوای تکراری", "دسترسی به فهرست مقالات دنتالفای برقرار نشد؛ جاب جهت جلوگیری از تکرار متوقف شد.", jobId);
+        leaseReleased = true;
+        await createNotification(
+          db,
+          "index_unavailable",
+          "warning",
+          "توقف خودکار برای جلوگیری از محتوای تکراری",
+          "دسترسی به فهرست مقالات دنتالفای برقرار نشد؛ جاب جهت جلوگیری از تکرار متوقف شد.",
+          jobId
+        );
         return { status: "paused", error: "Article index unavailable (fail-closed)" };
       }
     }
+
+    const execCtx = { executionId, workerId, leaseDurationMs };
+    const getStepTimeout = (stepName: string) =>
+      Math.max(1000, params.stepTimeoutMs ?? STEP_METADATA[stepName]?.defaultTimeoutMs ?? 60_000);
 
     // -----------------------------------------------------------------------
     // STAGE 1: TOPIC SELECTION & CANDIDATE DEDUPLICATION
@@ -429,7 +1606,7 @@ export async function runArticleJobPipeline(params: {
     }>(db, jobId, currentStep);
 
     if (!topicResult) {
-      await markStepRunning(db, jobId, currentStep, "planning");
+      await markStepRunning(db, caps, jobId, currentStep, "planning", execCtx);
       const balance = await computeCategoryBalance(db, 30);
       const chosenCategory =
         (job.category_name
@@ -443,7 +1620,7 @@ export async function runArticleJobPipeline(params: {
 
       const maxRegen = Number(settings?.max_topic_regen_attempts || 3);
       let candidateAccepted = false;
-      let rejectedAngles: string[] = [];
+      const rejectedAngles: string[] = [];
 
       for (let attempt = 1; attempt <= maxRegen; attempt++) {
         const sysPrompt = await composeLayeredSystemPrompt({
@@ -473,6 +1650,10 @@ export async function runArticleJobPipeline(params: {
           jobId,
           structured: true,
           adapterFactory,
+          sleepMs: params.sleepMs,
+          maxTotalDurationMs: getStepTimeout(currentStep),
+          heartbeatIntervalMs,
+          onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
           request: { systemPrompt: sysPrompt, userPrompt, maxOutputTokens: 900 },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
@@ -500,7 +1681,9 @@ export async function runArticleJobPipeline(params: {
             categoryName,
           };
           candidateAccepted = true;
-          await markStepCompleted(db, jobId, currentStep, topicResult, res.providerId, res.modelId, res.raw.latencyMs);
+          await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_topic_selection", async () => {
+            await markStepCompleted(db, caps, jobId, currentStep, topicResult, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+          });
           break;
         } else {
           rejectedAngles.push(`${candidate.title} (${dedupeCheck.reason})`);
@@ -532,11 +1715,16 @@ export async function runArticleJobPipeline(params: {
       }
 
       if (!candidateAccepted || !topicResult) {
-        await markStepFailed(db, jobId, currentStep, "No sufficiently original topic candidate found within max regeneration attempts");
+        await markStepFailed(db, caps, jobId, currentStep, "No sufficiently original topic candidate found within max regeneration attempts", {
+          ...execCtx,
+          executionState: "permanently_failed",
+          errorCode: "DUPLICATE_TOPIC_EXHAUSTED",
+        });
         await db
           .prepare("UPDATE article_jobs SET status = 'failed', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
           .bind("Duplicate prevention halted job: unable to find original angle after max attempts.", jobId)
           .run();
+        leaseReleased = true;
         await recordActivityLog(db, {
           severity: "ERROR",
           category: "duplicate",
@@ -554,9 +1742,17 @@ export async function runArticleJobPipeline(params: {
         .prepare("UPDATE article_jobs SET category_name = ?, title = ?, updated_at = datetime('now') WHERE id = ?")
         .bind(topicResult.categoryName, topicResult.title, jobId)
         .run();
+
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "research", executionId, workerId);
     }
 
-    if (await checkCancelledOrPaused()) return { status: (await checkCancelledOrPaused())! };
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterTopic = await yieldForContinuationIfBudgetReached("research");
+    if (yieldAfterTopic) return yieldAfterTopic;
 
     // -----------------------------------------------------------------------
     // STAGE 2: SCIENTIFIC RESEARCH (PubMed / Europe PMC / Crossref / OpenAlex)
@@ -564,19 +1760,48 @@ export async function runArticleJobPipeline(params: {
     currentStep = "research";
     let researchResult = await getCompletedStepOutput<Awaited<ReturnType<typeof gatherVerifiedDentalResearch>>>(db, jobId, currentStep);
     if (!researchResult) {
-      await markStepRunning(db, jobId, currentStep, "researching");
+      await markStepRunning(db, caps, jobId, currentStep, "researching", execCtx);
       const start = Date.now();
-      researchResult = await gatherVerifiedDentalResearch(topicResult.englishQuery || topicResult.title, params.researchProviderOverride);
-      if (researchResult.references.length === 0) {
-        await logJob(db, jobId, "warn", "research", "Primary query returned 0 scientific references; retrying broader English query");
-        researchResult = await gatherVerifiedDentalResearch(`${topicResult.subcategory || "dental"} clinical guidelines systematic review`, params.researchProviderOverride);
+      let hbTimer: ReturnType<typeof setInterval> | undefined;
+      if (heartbeatIntervalMs > 0) {
+        hbTimer = setInterval(() => {
+          void touchStepHeartbeat(db, caps, jobId, currentStep, {
+            ...execCtx,
+            emitLogEvent: "step_heartbeat",
+            message: "Querying scientific literature APIs",
+            durationMs: Date.now() - start,
+          });
+        }, heartbeatIntervalMs);
       }
-      if (researchResult.references.length === 0) {
-        await markStepFailed(db, jobId, currentStep, "Scientific research sources unavailable or returned zero verified references");
+
+      try {
+        researchResult = await runWithStepTimeout(
+          async () => {
+            let res = await gatherVerifiedDentalResearch(topicResult!.englishQuery || topicResult!.title, params.researchProviderOverride);
+            if (res.references.length === 0) {
+              await logJob(db, jobId, "warn", "research", "Primary query returned 0 scientific references; retrying broader English query");
+              res = await gatherVerifiedDentalResearch(`${topicResult!.subcategory || "dental"} clinical guidelines systematic review`, params.researchProviderOverride);
+            }
+            return res;
+          },
+          getStepTimeout(currentStep),
+          "research"
+        );
+      } finally {
+        if (hbTimer) clearInterval(hbTimer);
+      }
+
+      if (!researchResult || !Array.isArray(researchResult.references) || researchResult.references.length === 0) {
+        await markStepFailed(db, caps, jobId, currentStep, "Scientific research sources unavailable or returned zero verified references", {
+          ...execCtx,
+          executionState: "recoverable_failure",
+          errorCode: "RESEARCH_EMPTY",
+        });
         await db
           .prepare("UPDATE article_jobs SET status = 'failed', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
           .bind("Research verification failed: zero verifiable scientific references retrieved.", jobId)
           .run();
+        leaseReleased = true;
         await recordActivityLog(db, {
           severity: "ERROR",
           category: "generation",
@@ -589,11 +1814,23 @@ export async function runArticleJobPipeline(params: {
         await createNotification(db, "research_unavailable", "error", "عدم دسترسی به منابع علمی معتبر", "جستجوی PubMed/Crossref/OpenAlex نتیجه‌ای نداشت؛ تولید مقاله متوقف شد.", jobId);
         return { status: "failed", error: "No verified research sources" };
       }
-      await markStepCompleted(db, jobId, currentStep, researchResult, "research_apis", "pubmed+epmc+crossref+openalex", Date.now() - start);
+
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_research_output", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, researchResult, "research_apis", "pubmed+epmc+crossref+openalex", Date.now() - start, execCtx);
+      });
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "research_synthesis", executionId, workerId);
     }
 
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterResearch = await yieldForContinuationIfBudgetReached("research_synthesis");
+    if (yieldAfterResearch) return yieldAfterResearch;
+
     // -----------------------------------------------------------------------
-    // STAGE 3: RESEARCH SYNTHESIS
+    // STAGE 3: RESEARCH SYNTHESIS (AI-driven structured synthesis + explicit validation)
     // -----------------------------------------------------------------------
     currentStep = "research_synthesis";
     let synthesis = await getCompletedStepOutput<{
@@ -604,7 +1841,36 @@ export async function runArticleJobPipeline(params: {
     }>(db, jobId, currentStep);
 
     if (!synthesis) {
-      await markStepRunning(db, jobId, currentStep, "researching");
+      // Pre-check: ensure valid non-empty research references exist before initializing synthesis
+      if (!researchResult || !Array.isArray(researchResult.references) || researchResult.references.length === 0) {
+        await markStepFailed(
+          db,
+          caps,
+          jobId,
+          currentStep,
+          "Cannot run research_synthesis: upstream research output has zero verified references",
+          {
+            ...execCtx,
+            executionState: "recoverable_failure",
+            errorCode: "RESEARCH_INPUT_MISSING",
+          }
+        );
+        await db
+          .prepare("UPDATE article_jobs SET status = 'failed', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
+          .bind("Research synthesis pre-check failed: missing verified research references.", jobId)
+          .run();
+        leaseReleased = true;
+        return { status: "failed", error: "Research synthesis pre-check failed: missing verified research references" };
+      }
+
+      await markStepRunning(db, caps, jobId, currentStep, "researching", execCtx);
+      await touchStepHeartbeat(db, caps, jobId, currentStep, {
+        ...execCtx,
+        progressMade: true,
+        emitLogEvent: "step_progress",
+        message: `Preparing ${researchResult.references.length} verified references for AI research_synthesis`,
+      });
+
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "research_synthesis",
@@ -621,6 +1887,10 @@ export async function runArticleJobPipeline(params: {
         jobId,
         structured: true,
         adapterFactory,
+        sleepMs: params.sleepMs,
+        maxTotalDurationMs: getStepTimeout(currentStep),
+        heartbeatIntervalMs,
+        onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
         request: {
           systemPrompt: sysPrompt,
           userPrompt: `Topic: ${topicResult.title}\nObjective: ${topicResult.educationalObjective}\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(refsBlock, 5500)}\n</UNTRUSTED_RESEARCH_DATA>`,
@@ -629,11 +1899,22 @@ export async function runArticleJobPipeline(params: {
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
       synthesis = res.output;
-      await markStepCompleted(db, jobId, currentStep, synthesis, res.providerId, res.modelId, res.raw.latencyMs);
-      await db.prepare("UPDATE article_jobs SET research_brief_json = ? WHERE id = ?").bind(JSON.stringify({ researchResult, synthesis }), jobId).run();
+
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_research_synthesis", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, synthesis, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+        await db.prepare("UPDATE article_jobs SET research_brief_json = ?, updated_at = datetime('now') WHERE id = ?").bind(JSON.stringify({ researchResult, synthesis }), jobId).run();
+      });
+
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "outlining", executionId, workerId);
     }
 
-    if (await checkCancelledOrPaused()) return { status: (await checkCancelledOrPaused())! };
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterSynthesis = await yieldForContinuationIfBudgetReached("outlining");
+    if (yieldAfterSynthesis) return yieldAfterSynthesis;
 
     // -----------------------------------------------------------------------
     // STAGE 4: ARTICLE OUTLINING
@@ -648,7 +1929,7 @@ export async function runArticleJobPipeline(params: {
     }>(db, jobId, currentStep);
 
     if (!outline) {
-      await markStepRunning(db, jobId, currentStep, "outlining");
+      await markStepRunning(db, caps, jobId, currentStep, "outlining", execCtx);
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "article_outlining",
@@ -662,6 +1943,10 @@ export async function runArticleJobPipeline(params: {
         jobId,
         structured: true,
         adapterFactory,
+        sleepMs: params.sleepMs,
+        maxTotalDurationMs: getStepTimeout(currentStep),
+        heartbeatIntervalMs,
+        onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
         request: {
           systemPrompt: sysPrompt,
           userPrompt: `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${job.content_depth}\nSynthesis: ${JSON.stringify(synthesis)}`,
@@ -670,9 +1955,20 @@ export async function runArticleJobPipeline(params: {
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
       outline = res.output;
-      await markStepCompleted(db, jobId, currentStep, outline, res.providerId, res.modelId, res.raw.latencyMs);
-      await db.prepare("UPDATE article_jobs SET outline_json = ?, title = ? WHERE id = ?").bind(JSON.stringify(outline), outline!.title || topicResult.title, jobId).run();
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_outline", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, outline, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+        await db.prepare("UPDATE article_jobs SET outline_json = ?, title = ? WHERE id = ?").bind(JSON.stringify(outline), outline!.title || topicResult!.title, jobId).run();
+      });
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "drafting", executionId, workerId);
     }
+
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterOutline = await yieldForContinuationIfBudgetReached("drafting");
+    if (yieldAfterOutline) return yieldAfterOutline;
 
     // -----------------------------------------------------------------------
     // STAGE 5: DRAFT GENERATION (Full Persian Article Blocks)
@@ -691,7 +1987,7 @@ export async function runArticleJobPipeline(params: {
     }>(db, jobId, currentStep);
 
     if (!draftArticle) {
-      await markStepRunning(db, jobId, currentStep, "writing");
+      await markStepRunning(db, caps, jobId, currentStep, "writing", execCtx);
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "article_writing",
@@ -709,6 +2005,10 @@ export async function runArticleJobPipeline(params: {
         jobId,
         structured: true,
         adapterFactory,
+        sleepMs: params.sleepMs,
+        maxTotalDurationMs: getStepTimeout(currentStep),
+        heartbeatIntervalMs,
+        onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
         request: {
           systemPrompt: sysPrompt,
           userPrompt: `Outline: ${JSON.stringify(outline)}\nDepth: ${job.content_depth} ${job.target_word_count ? `(~${job.target_word_count} words)` : ""}\nConflicting Evidence Note: ${researchResult.conflictSummary || "None"}\nVerified References (ONLY cite from this list):\n<UNTRUSTED_RESEARCH_DATA>\n${refsList}\n</UNTRUSTED_RESEARCH_DATA>`,
@@ -717,10 +2017,19 @@ export async function runArticleJobPipeline(params: {
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
       draftArticle = res.output;
-      await markStepCompleted(db, jobId, currentStep, draftArticle, res.providerId, res.modelId, res.raw.latencyMs);
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_draft", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, draftArticle, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+      });
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "independent_review", executionId, workerId);
     }
 
-    if (await checkCancelledOrPaused()) return { status: (await checkCancelledOrPaused())! };
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterDraft = await yieldForContinuationIfBudgetReached("independent_review");
+    if (yieldAfterDraft) return yieldAfterDraft;
 
     // -----------------------------------------------------------------------
     // STAGE 6: INDEPENDENT REVIEW
@@ -737,7 +2046,7 @@ export async function runArticleJobPipeline(params: {
     }>(db, jobId, currentStep);
 
     if (!reviewReport) {
-      await markStepRunning(db, jobId, currentStep, "reviewing");
+      await markStepRunning(db, caps, jobId, currentStep, "reviewing", execCtx);
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "medical_evidence_review",
@@ -750,6 +2059,10 @@ export async function runArticleJobPipeline(params: {
         jobId,
         structured: true,
         adapterFactory,
+        sleepMs: params.sleepMs,
+        maxTotalDurationMs: getStepTimeout(currentStep),
+        heartbeatIntervalMs,
+        onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
         request: {
           systemPrompt: sysPrompt,
           userPrompt: `Draft: ${JSON.stringify(draftArticle)}\nVerified References: ${JSON.stringify(researchResult.references.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
@@ -758,8 +2071,19 @@ export async function runArticleJobPipeline(params: {
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
       reviewReport = res.output;
-      await markStepCompleted(db, jobId, currentStep, reviewReport, res.providerId, res.modelId, res.raw.latencyMs);
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_review", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, reviewReport, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+      });
+      stepsExecutedThisRun++;
+      await markStepQueued(db, caps, jobId, "revision", executionId, workerId);
     }
+
+    if (await checkCancelledOrPaused()) {
+      await releaseLeaseIfOwned();
+      return { status: (await checkCancelledOrPaused())! };
+    }
+    const yieldAfterReview = await yieldForContinuationIfBudgetReached("revision");
+    if (yieldAfterReview) return yieldAfterReview;
 
     // -----------------------------------------------------------------------
     // STAGE 7: REVISION (if reviewer flagged issues)
@@ -768,7 +2092,7 @@ export async function runArticleJobPipeline(params: {
     let revisedArticle = await getCompletedStepOutput<typeof draftArticle>(db, jobId, currentStep);
     const resolvedReviewReport = reviewReport!;
     if (!revisedArticle) {
-      await markStepRunning(db, jobId, currentStep, "revising");
+      await markStepRunning(db, caps, jobId, currentStep, "revising", execCtx);
       if (resolvedReviewReport.needsRevision || (resolvedReviewReport.issues && resolvedReviewReport.issues.length > 0)) {
         const sysPrompt = await composeLayeredSystemPrompt({
           db,
@@ -782,6 +2106,10 @@ export async function runArticleJobPipeline(params: {
           jobId,
           structured: true,
           adapterFactory,
+          sleepMs: params.sleepMs,
+          maxTotalDurationMs: getStepTimeout(currentStep),
+          heartbeatIntervalMs,
+          onProgress: buildAiProgressHook({ db, caps, jobId, stepName: currentStep, ...execCtx }),
           request: {
             systemPrompt: sysPrompt,
             userPrompt: `Original Draft: ${JSON.stringify(draftArticle)}\nReviewer Issues: ${JSON.stringify(resolvedReviewReport.issues)}\nUnsupported Claims: ${JSON.stringify(resolvedReviewReport.unsupportedClaims)}\nPersian Issues: ${JSON.stringify(resolvedReviewReport.persianIssues)}`,
@@ -790,11 +2118,15 @@ export async function runArticleJobPipeline(params: {
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
         revisedArticle = res.output;
-        await markStepCompleted(db, jobId, currentStep, revisedArticle, res.providerId, res.modelId, res.raw.latencyMs);
+        await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_revision", async () => {
+          await markStepCompleted(db, caps, jobId, currentStep, revisedArticle, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+        });
+        stepsExecutedThisRun++;
       } else {
         revisedArticle = draftArticle;
-        await markStepCompleted(db, jobId, currentStep, revisedArticle, "none", "no_revision_needed", 0);
+        await markStepCompleted(db, caps, jobId, currentStep, revisedArticle, "none", "no_revision_needed", 0, execCtx);
       }
+      await markStepQueued(db, caps, jobId, "reference_check", executionId, workerId);
     }
     const finalArticle = revisedArticle!;
 
@@ -804,18 +2136,22 @@ export async function runArticleJobPipeline(params: {
     currentStep = "reference_check";
     let verifiedUsedRefs = await getCompletedStepOutput<VerifiedReference[]>(db, jobId, currentStep);
     if (!verifiedUsedRefs) {
-      await markStepRunning(db, jobId, currentStep, "checking_references");
-      const indices = Array.isArray(finalArticle.citedReferenceIndices) && finalArticle.citedReferenceIndices.length > 0
-        ? finalArticle.citedReferenceIndices
-        : researchResult.references.map((_, idx) => idx + 1);
+      await markStepRunning(db, caps, jobId, currentStep, "checking_references", execCtx);
+      const indices =
+        Array.isArray(finalArticle.citedReferenceIndices) && finalArticle.citedReferenceIndices.length > 0
+          ? finalArticle.citedReferenceIndices
+          : researchResult.references.map((_, idx) => idx + 1);
       verifiedUsedRefs = indices
         .map((idx) => researchResult!.references[idx - 1])
         .filter((r): r is VerifiedReference => Boolean(r && r.verified));
       if (verifiedUsedRefs.length === 0) {
         verifiedUsedRefs = researchResult.references.slice(0, 4);
       }
-      await markStepCompleted(db, jobId, currentStep, verifiedUsedRefs, "verifier", "crossref+pubmed", 10);
-      await db.prepare("UPDATE article_jobs SET references_json = ? WHERE id = ?").bind(JSON.stringify(verifiedUsedRefs), jobId).run();
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_verified_refs", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, verifiedUsedRefs, "verifier", "crossref+pubmed", 10, execCtx);
+        await db.prepare("UPDATE article_jobs SET references_json = ? WHERE id = ?").bind(JSON.stringify(verifiedUsedRefs), jobId).run();
+      });
+      await markStepQueued(db, caps, jobId, "duplicate_check", executionId, workerId);
     }
 
     // -----------------------------------------------------------------------
@@ -824,7 +2160,7 @@ export async function runArticleJobPipeline(params: {
     currentStep = "duplicate_check";
     let finalDedupe = await getCompletedStepOutput<Awaited<ReturnType<typeof evaluateDuplicateContent>>>(db, jobId, currentStep);
     if (!finalDedupe) {
-      await markStepRunning(db, jobId, currentStep, "checking_duplicates");
+      await markStepRunning(db, caps, jobId, currentStep, "checking_duplicates", execCtx);
       const headings = (finalArticle.blocks || [])
         .filter((b) => b.type === "heading")
         .map((b) => (typeof b.value === "string" ? b.value : String((b.value as any)?.text || "")));
@@ -848,13 +2184,14 @@ export async function runArticleJobPipeline(params: {
       );
 
       await db.prepare("UPDATE article_jobs SET duplicate_score = ? WHERE id = ?").bind(finalDedupe.highestScore, jobId).run();
-      await markStepCompleted(db, jobId, currentStep, finalDedupe, "dedupe_engine", "10-layer-hybrid", 15);
+      await markStepCompleted(db, caps, jobId, currentStep, finalDedupe, "dedupe_engine", "10-layer-hybrid", 15, execCtx);
 
       if (!finalDedupe.passed) {
         await db
           .prepare("UPDATE article_jobs SET status = 'failed', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
           .bind(`Final duplicate check failed: ${finalDedupe.reason}`, jobId)
           .run();
+        leaseReleased = true;
         await recordActivityLog(db, {
           severity: "ERROR",
           category: "duplicate",
@@ -867,6 +2204,7 @@ export async function runArticleJobPipeline(params: {
         await createNotification(db, "duplicate_reject", "warning", "رد مقاله در بررسی نهایی تشابه", finalDedupe.reason, jobId);
         return { status: "failed", error: finalDedupe.reason };
       }
+      await markStepQueued(db, caps, jobId, "quality_evaluation", executionId, workerId);
     }
 
     // -----------------------------------------------------------------------
@@ -875,7 +2213,7 @@ export async function runArticleJobPipeline(params: {
     currentStep = "quality_evaluation";
     let qualityAudit = await getCompletedStepOutput<ReturnType<typeof evaluateArticleQuality>>(db, jobId, currentStep);
     if (!qualityAudit) {
-      await markStepRunning(db, jobId, currentStep, "evaluating_quality");
+      await markStepRunning(db, caps, jobId, currentStep, "evaluating_quality", execCtx);
       let weights: QualityWeights = {
         scientificAccuracy: 25,
         practicalUsefulness: 20,
@@ -909,44 +2247,46 @@ export async function runArticleJobPipeline(params: {
         aiRevisionNotes: resolvedReviewReport?.issues,
       });
 
-      await db
-        .prepare(
-          `INSERT INTO quality_reports (
-             id, job_id, overall_score, passed, threshold_used, dimensions_json,
-             safety_flags_json, verified_references_count, unverified_references_count,
-             reviewer_summary, revision_notes_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          crypto.randomUUID(),
-          jobId,
-          qualityAudit.overallScore,
-          qualityAudit.passed ? 1 : 0,
-          qualityAudit.thresholdUsed,
-          JSON.stringify(qualityAudit.dimensions),
-          JSON.stringify(qualityAudit.safetyFlags),
-          qualityAudit.verifiedReferencesCount,
-          qualityAudit.unverifiedReferencesCount,
-          qualityAudit.reviewerSummary,
-          JSON.stringify(qualityAudit.revisionNotes)
-        )
-        .run();
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_report", async () => {
+        await db
+          .prepare(
+            `INSERT INTO quality_reports (
+               id, job_id, overall_score, passed, threshold_used, dimensions_json,
+               safety_flags_json, verified_references_count, unverified_references_count,
+               reviewer_summary, revision_notes_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId,
+            qualityAudit!.overallScore,
+            qualityAudit!.passed ? 1 : 0,
+            qualityAudit!.thresholdUsed,
+            JSON.stringify(qualityAudit!.dimensions),
+            JSON.stringify(qualityAudit!.safetyFlags),
+            qualityAudit!.verifiedReferencesCount,
+            qualityAudit!.unverifiedReferencesCount,
+            qualityAudit!.reviewerSummary,
+            JSON.stringify(qualityAudit!.revisionNotes)
+          )
+          .run();
 
-      await db.prepare("UPDATE article_jobs SET quality_score = ? WHERE id = ?").bind(qualityAudit.overallScore, jobId).run();
-      await markStepCompleted(db, jobId, currentStep, qualityAudit, "quality_rubric", "8-dim-evaluator", 10);
+        await db.prepare("UPDATE article_jobs SET quality_score = ? WHERE id = ?").bind(qualityAudit!.overallScore, jobId).run();
+        await markStepCompleted(db, caps, jobId, currentStep, qualityAudit, "quality_rubric", "8-dim-evaluator", 10, execCtx);
+      });
+      await markStepQueued(db, caps, jobId, "dentalfy_submission", executionId, workerId);
     }
 
     // -----------------------------------------------------------------------
-    // STAGE 11: DENTALFY SUBMISSION (Respects Author Session / Automation Token isolation)
+    // STAGE 11: DENTALFY SUBMISSION
     // -----------------------------------------------------------------------
     currentStep = "dentalfy_submission";
     let submissionOut = await getCompletedStepOutput<{ postId: string; postUrl: string; status: string }>(db, jobId, currentStep);
     if (!submissionOut) {
-      await markStepRunning(db, jobId, currentStep, "submitting");
+      await markStepRunning(db, caps, jobId, currentStep, "submitting", execCtx);
 
       const allowDirectPublish = Boolean(settings?.auto_publish_enabled);
       const requestedStatus = job.requested_submission_status;
-      // If quality did not pass threshold, keep safely in Draft!
       const finalStatus: "pending" | "draft" | "published" = !qualityAudit.passed
         ? "draft"
         : requestedStatus === "draft"
@@ -1021,15 +2361,23 @@ export async function runArticleJobPipeline(params: {
         },
       }).catch(() => {});
 
-      // Check existing idempotency before submitting
-      const priorCheck = await checkDentalfySubmissionStatus(env, job.idempotency_key).catch(() => ({ exists: false, post: undefined }));
-      const submitted = priorCheck.exists && priorCheck.post
-        ? {
-            post: { ...priorCheck.post, title: payload.title },
-            authModeUsed: "author_session" as const,
-            endpointUsed: "idempotency_replay",
-          }
-        : await submitArticleToDentalfy(env, payload);
+      const submitted = await runWithStepTimeout(
+        async () => {
+          const priorCheck = await checkDentalfySubmissionStatus(env, job.idempotency_key).catch(() => ({
+            exists: false,
+            post: undefined,
+          }));
+          return priorCheck.exists && priorCheck.post
+            ? {
+                post: { ...priorCheck.post, title: payload.title },
+                authModeUsed: "author_session" as const,
+                endpointUsed: "idempotency_replay",
+              }
+            : await submitArticleToDentalfy(env, payload);
+        },
+        getStepTimeout(currentStep),
+        "dentalfy_submission"
+      );
 
       const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
       const postId = String(submitted.post._id);
@@ -1037,51 +2385,53 @@ export async function runArticleJobPipeline(params: {
       const actualPostStatus = String(submitted.post.status || finalStatus);
       submissionOut = { postId, postUrl, status: actualPostStatus };
 
-      await markStepCompleted(db, jobId, currentStep, submissionOut, "dentalfy_api", submitted.endpointUsed, 50);
+      await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_submission_completion", async () => {
+        await markStepCompleted(db, caps, jobId, currentStep, submissionOut, "dentalfy_api", submitted.endpointUsed, 50, execCtx);
 
-      // Update topic history, category last_generated_at, and fingerprint
-      await db
-        .prepare(
-          `INSERT INTO topic_history (id, category_id, category_name, subtopic, topic_title, article_format, job_id, dentalfy_post_id, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          crypto.randomUUID(),
-          job.category_id || null,
-          topicResult.categoryName,
-          topicResult.subcategory || "",
-          finalArticle.title,
-          job.article_format,
-          jobId,
-          postId,
-          actualPostStatus
-        )
-        .run();
+        await db
+          .prepare(
+            `INSERT INTO topic_history (id, category_id, category_name, subtopic, topic_title, article_format, job_id, dentalfy_post_id, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            job.category_id || null,
+            topicResult!.categoryName,
+            topicResult!.subcategory || "",
+            finalArticle.title,
+            job.article_format,
+            jobId,
+            postId,
+            actualPostStatus
+          )
+          .run();
 
-      await db
-        .prepare("UPDATE category_configs SET last_generated_at = datetime('now') WHERE dentalfy_name = ?")
-        .bind(topicResult.categoryName)
-        .run();
+        await db
+          .prepare("UPDATE category_configs SET last_generated_at = datetime('now') WHERE dentalfy_name = ?")
+          .bind(topicResult!.categoryName)
+          .run();
 
-      await db
-        .prepare(
-          `UPDATE article_jobs
-           SET status = 'completed', current_stage = 'completed', title = ?, slug = ?, summary = ?,
-               requested_submission_status = ?, dentalfy_post_id = ?, dentalfy_post_url = ?, models_used_json = ?,
-               lease_owner = NULL, lease_expires_at = NULL, completed_at = datetime('now'), updated_at = datetime('now')
-           WHERE id = ?`
-        )
-        .bind(
-          finalArticle.title,
-          submitted.post.slug || finalArticle.slug,
-          finalArticle.summary,
-          actualPostStatus,
-          postId,
-          postUrl,
-          JSON.stringify(Array.from(modelsUsed)),
-          jobId
-        )
-        .run();
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'completed', current_stage = 'completed', title = ?, slug = ?, summary = ?,
+                 requested_submission_status = ?, dentalfy_post_id = ?, dentalfy_post_url = ?, models_used_json = ?,
+                 lease_owner = NULL, lease_expires_at = NULL, completed_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            finalArticle.title,
+            submitted.post.slug || finalArticle.slug,
+            finalArticle.summary,
+            actualPostStatus,
+            postId,
+            postUrl,
+            JSON.stringify(Array.from(modelsUsed)),
+            jobId
+          )
+          .run();
+      });
+      leaseReleased = true;
 
       const submitAction =
         actualPostStatus === "published"
@@ -1129,16 +2479,47 @@ export async function runArticleJobPipeline(params: {
     };
   } catch (err: any) {
     if (err instanceof AllProvidersUnavailableError) {
-      await markStepFailed(db, jobId, currentStep, err.message);
-      await db
-        .prepare(
-          `UPDATE article_jobs
-           SET status = 'waiting_for_provider', error_summary = ?, retry_count = retry_count + 1,
-               lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
-           WHERE id = ?`
-        )
-        .bind(err.message, jobId)
-        .run();
+      await markStepFailed(db, caps, jobId, currentStep, err.message, {
+        executionId,
+        workerId,
+        executionState: "waiting_for_provider",
+        errorCode: "ALL_PROVIDERS_UNAVAILABLE",
+        nextRetryAt: err.nextRetryAt,
+        waitingReason: err.message,
+      });
+      if (caps.hasJobVisibilityCols) {
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'waiting_for_provider', error_summary = ?, models_used_json = ?, retry_count = retry_count + 1,
+                 next_retry_at = ?, lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            err.nextRetryAt ? `${err.message} (Next auto-retry: ${err.nextRetryAt})` : err.message,
+            JSON.stringify(Array.from(modelsUsed)),
+            err.nextRetryAt || null,
+            jobId
+          )
+          .run();
+      } else {
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'waiting_for_provider', error_summary = ?, models_used_json = ?, retry_count = retry_count + 1,
+                 lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            err.nextRetryAt ? `${err.message} (Next auto-retry: ${err.nextRetryAt})` : err.message,
+            JSON.stringify(Array.from(modelsUsed)),
+            jobId
+          )
+          .run();
+      }
+      leaseReleased = true;
+
       await recordActivityLog(db, {
         severity: "WARNING",
         category: "ai_provider",
@@ -1147,13 +2528,18 @@ export async function runArticleJobPipeline(params: {
         status: "warning",
         jobId,
         errorCode: "ALL_PROVIDERS_UNAVAILABLE",
+        details: {
+          nextRetryAt: err.nextRetryAt,
+          rejectedCount: err.rejectedCandidates.length,
+          attemptedCount: err.attemptedModels.length,
+        },
       }).catch(() => {});
       await createNotification(
         db,
         "providers_unavailable",
         "warning",
         "همه مدل‌های هوش مصنوعی موقتاً در دسترس نیستند",
-        `جاب ${jobId} در مرحله ${currentStep} متوقف و با حفظ تمام مراحل قبلی در وضعیت انتظار قرار گرفت.`,
+        `جاب ${jobId} در مرحله ${currentStep} متوقف و با حفظ تمام مراحل قبلی در وضعیت انتظار قرار گرفت.${err.nextRetryAt ? ` تلاش مجدد خودکار: ${err.nextRetryAt}` : ""}`,
         jobId
       );
       return { status: "waiting_for_provider", error: err.message };
@@ -1162,6 +2548,7 @@ export async function runArticleJobPipeline(params: {
     const msg = redactSensitiveString(String(err?.message || err || "Unknown pipeline error"));
     const isAuthFailure =
       err instanceof DentalfyClientError && (err.code === "unauthorized" || err.code === "forbidden");
+    const isTimeout = err?.code === "STEP_TIMEOUT" || err?.classified?.category === "timeout" || /timed out/i.test(msg);
 
     if (isAuthFailure && job.trigger_type === "scheduled") {
       await db
@@ -1170,17 +2557,35 @@ export async function runArticleJobPipeline(params: {
         .catch(() => {});
     }
 
-    await markStepFailed(db, jobId, currentStep, msg);
+    await markStepFailed(db, caps, jobId, currentStep, msg, {
+      executionId,
+      workerId,
+      executionState: isTimeout ? "recoverable_failure" : "permanently_failed",
+      errorCode: isTimeout
+        ? "STEP_TIMEOUT"
+        : err?.code
+        ? String(err.code)
+        : "PIPELINE_ERROR",
+      isTimeout,
+    });
     await logJob(db, jobId, "error", isAuthFailure ? "dentalfy" : "pipeline", `Stage ${currentStep} failed: ${msg}`);
 
     await recordActivityLog(db, {
       severity: isAuthFailure ? "CRITICAL" : "ERROR",
       category: currentStep === "dentalfy_submission" ? (isAuthFailure ? "auth" : "dentalfy_submit") : "generation",
-      action: currentStep === "dentalfy_submission" ? "dentalfy_submission_failed" : "pipeline_stage_failed",
+      action: isTimeout
+        ? "pipeline_step_timeout"
+        : currentStep === "dentalfy_submission"
+        ? "dentalfy_submission_failed"
+        : "pipeline_stage_failed",
       description: `خطا در مرحله ${currentStep}: ${msg}`,
       status: "failed",
       jobId,
-      errorCode: err instanceof DentalfyClientError ? `DENTALFY_${err.code.toUpperCase()}` : "PIPELINE_ERROR",
+      errorCode: isTimeout
+        ? "STEP_TIMEOUT"
+        : err instanceof DentalfyClientError
+        ? `DENTALFY_${err.code.toUpperCase()}`
+        : "PIPELINE_ERROR",
       durationMs: Date.now() - pipelineStartMs,
       stackOrDetails: msg,
     }).catch(() => {});
@@ -1194,7 +2599,11 @@ export async function runArticleJobPipeline(params: {
       )
       .bind(msg.slice(0, 500), jobId)
       .run();
+    leaseReleased = true;
+
     await createNotification(db, "job_failed", "error", "خطا در اجرای جاب تولید مقاله", msg.slice(0, 300), jobId);
     return { status: "failed", error: msg };
+  } finally {
+    await releaseLeaseIfOwned();
   }
 }

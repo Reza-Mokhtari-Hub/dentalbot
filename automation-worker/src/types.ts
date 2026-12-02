@@ -23,19 +23,61 @@ export type ProviderHealthStatus =
   | "disabled"
   | "unknown";
 
-export type TaskType =
+export type CanonicalTaskType =
+  | "topic_selection"
   | "topic_planning"
+  | "research"
   | "research_synthesis"
+  | "article_outline"
+  | "article_drafting"
+  | "article_expansion"
+  | "article_rewriting"
+  | "seo_optimization"
+  | "title_generation"
+  | "meta_description"
+  | "faq_generation"
+  | "content_review"
+  | "fact_checking"
+  | "medical_accuracy_review"
+  | "persian_language_review"
+  | "final_article_validation"
+  | "category_classification"
+  | "duplicate_detection";
+
+export type LegacyTaskType =
   | "article_outlining"
   | "article_writing"
   | "article_editing"
   | "quality_evaluation"
   | "medical_evidence_review"
   | "seo_metadata"
-  | "category_classification"
-  | "duplicate_detection"
   | "reference_validation";
 
+export type TaskType = CanonicalTaskType | LegacyTaskType;
+
+export const CANONICAL_TASK_TYPES: CanonicalTaskType[] = [
+  "topic_selection",
+  "topic_planning",
+  "research",
+  "research_synthesis",
+  "article_outline",
+  "article_drafting",
+  "article_expansion",
+  "article_rewriting",
+  "seo_optimization",
+  "title_generation",
+  "meta_description",
+  "faq_generation",
+  "content_review",
+  "fact_checking",
+  "medical_accuracy_review",
+  "persian_language_review",
+  "final_article_validation",
+  "category_classification",
+  "duplicate_detection",
+];
+
+/** Backward-compatible list preserving original 11 legacy keys for existing API consumers */
 export const ALL_TASK_TYPES: TaskType[] = [
   "topic_planning",
   "research_synthesis",
@@ -49,6 +91,39 @@ export const ALL_TASK_TYPES: TaskType[] = [
   "duplicate_detection",
   "reference_validation",
 ];
+
+export type AuditClassification =
+  | "VERIFIED_HEALTHY"
+  | "HEALTHY_BUT_UNTESTED_FOR_SOME_TASKS"
+  | "DEGRADED"
+  | "TEMPORARILY_UNAVAILABLE"
+  | "RATE_LIMITED"
+  | "QUOTA_EXHAUSTED"
+  | "AUTHENTICATION_FAILED"
+  | "MODEL_NOT_FOUND"
+  | "MODEL_DEPRECATED"
+  | "MODEL_UNSUPPORTED"
+  | "MODEL_INCOMPATIBLE"
+  | "MODEL_DUPLICATE"
+  | "INVALID_CONFIGURATION"
+  | "UNKNOWN";
+
+export type TestStatus =
+  | "PASSED"
+  | "FAILED"
+  | "PARTIALLY_PASSED"
+  | "UNSUPPORTED"
+  | "SKIPPED"
+  | "RATE_LIMITED"
+  | "QUOTA_EXHAUSTED"
+  | "NOT_TESTED";
+
+export type QuotaState =
+  | "AVAILABLE"
+  | "RATE_LIMITED"
+  | "QUOTA_EXHAUSTED"
+  | "UNKNOWN"
+  | "RESET_PENDING";
 
 export type JobStatus =
   | "scheduled"
@@ -71,6 +146,44 @@ export type JobStatus =
   | "failed"
   | "cancelled"
   | "paused";
+
+export type StepExecutionType =
+  | "ai_model"
+  | "external_research_api"
+  | "local_evaluation"
+  | "dentalfy_api"
+  | "database_io"
+  | "pending";
+
+export type StepExecutionState =
+  | "waiting"
+  | "queued"
+  | "running"
+  | "waiting_for_provider"
+  | "waiting_for_db"
+  | "retrying"
+  | "recoverable_failure"
+  | "permanently_failed"
+  | "completed";
+
+export type StepLifecycleEvent =
+  | "step_queued"
+  | "step_started"
+  | "step_heartbeat"
+  | "step_progress"
+  | "step_waiting_for_provider"
+  | "step_ai_request_started"
+  | "step_ai_request_completed"
+  | "step_ai_request_failed"
+  | "step_database_operation_started"
+  | "step_database_operation_completed"
+  | "step_completed"
+  | "step_failed"
+  | "step_timeout"
+  | "stale_execution_detected"
+  | "execution_lease_recovered"
+  | "job_resumed"
+  | "next_step_scheduled";
 
 export type ScheduleMode = "daily" | "interval" | "weekly" | "custom";
 
@@ -189,12 +302,18 @@ export type FailureCategory =
   | "rate_limit"
   | "daily_quota"
   | "monthly_quota"
+  | "quota_exhausted"
   | "credits_exhausted"
   | "auth_invalid"
   | "server_error"
   | "timeout"
   | "network_error"
   | "model_unavailable"
+  | "model_deprecated"
+  | "invalid_request"
+  | "unsupported_parameter"
+  | "empty_response"
+  | "malformed_json"
   | "invalid_response"
   | "unknown";
 
@@ -205,6 +324,7 @@ export interface ClassifiedProviderError {
   skipModelImmediately: boolean;
   retryAfterSeconds: number | null;
   message: string;
+  unsupportedParameter?: string | null;
 }
 
 export interface GenerateTextRequest {

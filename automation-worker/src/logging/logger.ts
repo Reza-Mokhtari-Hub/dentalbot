@@ -14,7 +14,7 @@ export function redactSensitiveString(input: string): string {
   if (!input) return "";
   return input
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]")
-    .replace(/\b(dfy_live_|dfybot_|sk-[a-zA-Z0-9-]*|AIza|gsk_|nvapi-)[A-Za-z0-9._-]{4,}\b/g, "$1[REDACTED]")
+    .replace(/\b(dfy_live_|dfybot_|sk-(?:proj-|or-v1-|ant-|live-|test-)?|AIza|gsk_|nvapi-)[A-Za-z0-9._-]{4,}\b/g, "$1[REDACTED]")
     .replace(/(dentalfy_sid=)[^;\s]+/gi, "$1[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g, "[REDACTED_JWT]")
     .replace(/\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g, "[REDACTED_TOKEN]");

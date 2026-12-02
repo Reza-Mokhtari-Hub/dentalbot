@@ -27,7 +27,13 @@ import {
 import type { BotUser } from "../BotLoginView";
 import { EmptyState } from "../ui/UiPrimitives";
 import { ARTICLE_FORMAT_OPTIONS, ARTICLE_LENGTH_OPTIONS } from "./EditorialStrategyModule";
-import { autoApi, JOB_STATUS_LABELS, type AutomationSubTab } from "./automationApi";
+import {
+  autoApi,
+  JOB_STATUS_LABELS,
+  STEP_EXECUTION_STATE_META,
+  STEP_EXECUTION_TYPE_LABELS,
+  type AutomationSubTab,
+} from "./automationApi";
 
 export interface JobsAndReportsModuleProps {
   mode:
@@ -179,10 +185,30 @@ export function JobsAndReportsModule({
     setCredUsername(currentUser.username);
   }, [currentUser]);
 
-  const openJobInspector = async (jobId: string) => {
+  const openJobInspector = React.useCallback(async (jobId: string) => {
     const res = await autoApi(`/jobs/${encodeURIComponent(jobId)}`);
     if (res.ok) setSelectedJobDetail(res.data);
-  };
+  }, []);
+
+  React.useEffect(() => {
+    if (mode !== "queue") return;
+    const hasActiveJob = jobs.some(
+      (j) => !["completed", "submitted", "cancelled", "failed", "paused"].includes(j.status)
+    );
+    const openDetailId = selectedJobDetail?.job?.id;
+    const openDetailActive =
+      openDetailId &&
+      !["completed", "submitted", "cancelled", "failed"].includes(selectedJobDetail?.job?.status || "");
+    if (!hasActiveJob && !openDetailActive) return;
+
+    const timer = setInterval(() => {
+      void loadData();
+      if (openDetailActive && openDetailId) {
+        void openJobInspector(openDetailId);
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [mode, jobs, selectedJobDetail, loadData, openJobInspector]);
 
   // =========================================================================
   // SECTION 9: MANUAL ARTICLE GENERATION
@@ -883,7 +909,7 @@ export function JobsAndReportsModule({
   if (mode === "queue") {
     const filteredJobs = jobs.filter((j) => {
       if (queueFilter === "failed") {
-        return ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status);
+        return ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status) || Boolean(j.isStalled);
       }
       if (queueFilter === "active") {
         return ![
@@ -911,17 +937,47 @@ export function JobsAndReportsModule({
               مدیریت صف، کارهای ناموفق و بازیابی خودکار ({filteredJobs.length.toLocaleString("fa-IR")})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              هر کار دارای Checkpoint پایدار در D1 است و با دکمه تلاش مجدد دقیقاً از آخرین مرحله موفق ادامه می‌یابد.
+              هر کار دارای Checkpoint پایدار و Heartbeat زنده در D1 است و در صورت توقف بدون تکرار مراحل قبلی از سر گرفته می‌شود.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={loadData}
-            className="px-3.5 py-2 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className="w-4 h-4" />
-            بروزرسانی صف
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busy === "recover-waiting"}
+              onClick={async () => {
+                setBusy("recover-waiting");
+                const [stalledRes, maintRes] = await Promise.all([
+                  autoApi("/jobs/recover-stalled", { method: "POST", body: { autoResume: true } }),
+                  autoApi("/ai/maintenance/run", { method: "POST", body: { force: true } }),
+                ]);
+                setBusy("");
+                if (stalledRes.ok || maintRes.ok) {
+                  const stalledCount = stalledRes.data?.stalled?.recoveredCount || 0;
+                  const waitingCount = maintRes.data?.recovery?.waitingJobsResumed || 0;
+                  showToast(
+                    `بررسی بازیابی انجام شد: ${stalledCount} کار متوقف و ${waitingCount} کار منتظر از Checkpoint از سر گرفته شد.`,
+                    "success"
+                  );
+                  await loadData();
+                  await onRefreshOverview();
+                } else {
+                  showToast(stalledRes.error || maintRes.error || "خطا در بازیابی کارها", "error");
+                }
+              }}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {busy === "recover-waiting" ? "در حال بازیابی..." : "بازیابی کارهای منتظر و متوقف"}
+            </button>
+            <button
+              type="button"
+              onClick={loadData}
+              className="px-3.5 py-2 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="w-4 h-4" />
+              بروزرسانی صف
+            </button>
+          </div>
         </div>
 
         {/* Status Filter Bar */}
@@ -931,8 +987,10 @@ export function JobsAndReportsModule({
             {
               id: "failed",
               label: `ناموفق / متوقف / منتظر مدل (${
-                jobs.filter((j) =>
-                  ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status)
+                jobs.filter(
+                  (j) =>
+                    ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status) ||
+                    Boolean(j.isStalled)
                 ).length
               })`,
             },
@@ -974,6 +1032,14 @@ export function JobsAndReportsModule({
               {filteredJobs.map((j) => {
                 const st = JOB_STATUS_LABELS[j.status] || { label: j.status, tone: "slate" };
                 const canControl = !["completed", "submitted", "cancelled"].includes(j.status);
+                const canRetryCheckpoint =
+                  ["paused", "failed", "waiting_for_provider", "failed_quality_threshold", "queued"].includes(j.status) ||
+                  Boolean(j.isStalled);
+                const activeExecLabel = j.activeStep
+                  ? j.activeStep.provider_id
+                    ? `${j.activeStep.provider_id} / ${j.activeStep.model_id}`
+                    : STEP_EXECUTION_TYPE_LABELS[j.activeStep.execution_type] || j.activeStep.execution_type
+                  : null;
                 return (
                   <div key={j.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
                     <div className="space-y-1 min-w-0">
@@ -996,12 +1062,24 @@ export function JobsAndReportsModule({
                         >
                           {st.label}
                         </span>
+                        {j.isStalled && (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            متوقف‌شده (Stalled)
+                          </span>
+                        )}
                       </div>
                       <p className="text-[11px] text-slate-500 tabular-nums">
-                        دسته: {j.category_name || "خودکار"} · مرحله فعلی: {j.current_stage || "—"} · کیفیت:{" "}
+                        دسته: {j.category_name || "خودکار"} · مرحله فعلی: {j.current_stage || "—"}
+                        {activeExecLabel ? ` · اجرا: ${activeExecLabel}` : ""} · کیفیت:{" "}
                         {j.quality_score !== null && j.quality_score !== undefined ? `${j.quality_score}/100` : "—"} ·{" "}
                         {j.created_at ? new Date(j.created_at).toLocaleString("fa-IR") : ""}
                       </p>
+                      {j.isStalled && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          به نظر می‌رسد اجرا متوقف (Stalled) شده است؛ بازیابی خودکار در حال بررسی است. ({j.stalledReason})
+                        </p>
+                      )}
                       {j.error_summary && (
                         <p className="text-[11px] text-rose-600 dark:text-rose-400">{j.error_summary}</p>
                       )}
@@ -1029,15 +1107,19 @@ export function JobsAndReportsModule({
                           مکث
                         </button>
                       )}
-                      {["paused", "failed", "waiting_for_provider", "failed_quality_threshold"].includes(j.status) && (
+                      {canRetryCheckpoint && (
                         <button
                           type="button"
                           onClick={async () => {
-                            await autoApi(`/jobs/${encodeURIComponent(j.id)}/retry`, {
+                            const r = await autoApi(`/jobs/${encodeURIComponent(j.id)}/retry`, {
                               method: "POST",
-                              body: { waitForCompletion: false },
+                              body: { waitForCompletion: false, force: Boolean(j.isStalled) },
                             });
-                            showToast("اجرا از آخرین Checkpoint از سر گرفته شد.", "info");
+                            if (r.ok) {
+                              showToast("اجرا از آخرین Checkpoint از سر گرفته شد.", "info");
+                            } else {
+                              showToast(r.error || "امکان تلاش مجدد وجود نداشت", "error");
+                            }
                             await loadData();
                           }}
                           className="px-2.5 py-1.5 bg-indigo-600 text-white rounded-lg text-[11px] font-bold cursor-pointer"
@@ -1072,47 +1154,207 @@ export function JobsAndReportsModule({
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full max-h-[85vh] overflow-y-auto p-6 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-black">گزارش ۱۱ مرحله کار: {selectedJobDetail.job?.id}</h3>
-                <button
-                  type="button"
-                  aria-label="بستن جزئیات کار"
-                  onClick={() => setSelectedJobDetail(null)}
-                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <div className="space-y-2">
-                {(selectedJobDetail.steps || []).map((step: any) => (
-                  <div
-                    key={step.id}
-                    className="p-3 border border-slate-200 dark:border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs"
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openJobInspector(selectedJobDetail.job?.id)}
+                    className="p-1 text-slate-400 hover:text-indigo-600 cursor-pointer"
+                    title="بروزرسانی وضعیت زنده"
                   >
-                    <div>
-                      <p className="font-bold">
-                        {step.step_order}. {step.step_name}
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        {step.provider_id ? `${step.provider_id} / ${step.model_id}` : "پردازش منطقی / دیتابیس"}
-                        {step.error_message ? ` · خطا: ${step.error_message}` : ""}
-                      </p>
-                    </div>
-                    <div className="text-left shrink-0 tabular-nums">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          step.status === "completed"
-                            ? "bg-emerald-50 text-emerald-700"
-                            : step.status === "failed"
-                            ? "bg-rose-50 text-rose-700"
-                            : "bg-slate-100 text-slate-600"
-                        }`}
-                      >
-                        {step.status}
-                      </span>
-                      {step.duration_ms ? <p className="text-[10px] text-slate-400 mt-1">{step.duration_ms}ms</p> : null}
-                    </div>
-                  </div>
-                ))}
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="بستن جزئیات کار"
+                    onClick={() => setSelectedJobDetail(null)}
+                    className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
+
+              {selectedJobDetail.job?.isStalled && (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1 text-amber-900 dark:text-amber-200">
+                    <p className="font-black flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600" />
+                      به نظر می‌رسد اجرا متوقف (Stalled) شده است؛ بازیابی خودکار در حال بررسی است.
+                    </p>
+                    <p className="text-[11px]">{selectedJobDetail.job.stalledReason}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await autoApi(`/jobs/${encodeURIComponent(selectedJobDetail.job.id)}/retry`, {
+                        method: "POST",
+                        body: { waitForCompletion: false, force: true },
+                      });
+                      if (r.ok) {
+                        showToast("اجرا از آخرین Checkpoint از سر گرفته شد.", "info");
+                        await openJobInspector(selectedJobDetail.job.id);
+                        await loadData();
+                      } else {
+                        showToast(r.error || "خطا در بازیابی کار", "error");
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-[11px] font-bold shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 inline ml-1" />
+                    تلاش مجدد از Checkpoint
+                  </button>
+                </div>
+              )}
+
+              {selectedJobDetail.orchestrationState && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 text-xs space-y-1.5">
+                  <p className="font-black text-indigo-900 dark:text-indigo-200">
+                    وضعیت زنده موتور ارکستراسیون AI:
+                  </p>
+                  <p className="text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
+                    وظیفه فعلی:{" "}
+                    <span dir="ltr" className="font-mono">
+                      {selectedJobDetail.orchestrationState.current_task_key || "—"}
+                    </span>
+                    {" · "}مدل فعلی:{" "}
+                    <span dir="ltr" className="font-mono">
+                      {selectedJobDetail.orchestrationState.current_provider_id || "—"} /{" "}
+                      {selectedJobDetail.orchestrationState.current_model_id || "—"}
+                    </span>
+                    {" · "}تلاش: {selectedJobDetail.orchestrationState.attempt_number || 0} · جایگزینی:{" "}
+                    {selectedJobDetail.orchestrationState.fallback_number || 0}
+                  </p>
+                  {selectedJobDetail.orchestrationState.next_retry_at && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300 tabular-nums">
+                      زمان تلاش خودکار بعدی:{" "}
+                      {new Date(selectedJobDetail.orchestrationState.next_retry_at).toLocaleString("fa-IR")}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                {(selectedJobDetail.steps || []).map((step: any) => {
+                  const execTypeLabel =
+                    STEP_EXECUTION_TYPE_LABELS[step.execution_type] || "پردازش خودکار";
+                  const execStateMeta =
+                    STEP_EXECUTION_STATE_META[step.execution_state] ||
+                    STEP_EXECUTION_STATE_META[step.status] || { label: step.status, tone: "slate" };
+                  return (
+                    <div
+                      key={step.id}
+                      className={`p-3 border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                        step.isStalled
+                          ? "border-amber-300 bg-amber-50/40 dark:border-amber-800 dark:bg-amber-950/20"
+                          : "border-slate-200 dark:border-slate-800"
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-bold">
+                            {step.step_order}. {step.step_name}
+                          </p>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                            {execTypeLabel}
+                          </span>
+                          {step.isStalled && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
+                              بدون Heartbeat (Stalled)
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500">
+                          {step.provider_id
+                            ? `${step.provider_id} / ${step.model_id}`
+                            : step.execution_type === "ai_model"
+                            ? "در انتظار/انتخاب ارائه‌دهنده هوش مصنوعی"
+                            : execTypeLabel}
+                          {step.attempt_number ? ` · تلاش ${step.attempt_number}` : ""}
+                          {step.error_code ? ` · کد خطا: ${step.error_code}` : ""}
+                        </p>
+                        {(step.last_heartbeat_at || step.execution_id || step.next_retry_at) && (
+                          <p className="text-[10px] text-slate-400 tabular-nums" dir="ltr">
+                            {step.execution_id ? `exec=${step.execution_id} ` : ""}
+                            {step.last_heartbeat_at
+                              ? `· heartbeat=${new Date(step.last_heartbeat_at).toLocaleTimeString("fa-IR")} `
+                              : ""}
+                            {step.next_retry_at
+                              ? `· next_retry=${new Date(step.next_retry_at).toLocaleTimeString("fa-IR")}`
+                              : ""}
+                          </p>
+                        )}
+                        {(step.error_message || step.waiting_reason) && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {step.error_message || step.waiting_reason}
+                          </p>
+                        )}
+                      </div>
+                      <div className="text-left shrink-0 tabular-nums">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            execStateMeta.tone === "emerald"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : execStateMeta.tone === "rose"
+                              ? "bg-rose-50 text-rose-700"
+                              : execStateMeta.tone === "amber"
+                              ? "bg-amber-50 text-amber-700"
+                              : execStateMeta.tone === "indigo"
+                              ? "bg-indigo-50 text-indigo-700"
+                              : "bg-slate-100 text-slate-600"
+                          }`}
+                        >
+                          {execStateMeta.label} ({step.status})
+                        </span>
+                        {step.duration_ms ? <p className="text-[10px] text-slate-400 mt-1">{step.duration_ms}ms</p> : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {(selectedJobDetail.logs || []).length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <p className="text-xs font-black text-slate-700 dark:text-slate-200">
+                    رویدادهای ثبت‌شده مراحل ({selectedJobDetail.logs.slice(0, 15).length.toLocaleString("fa-IR")})
+                  </p>
+                  <div className="space-y-1 max-h-40 overflow-y-auto text-[11px]">
+                    {selectedJobDetail.logs.slice(0, 15).map((lg: any) => (
+                      <div
+                        key={lg.id}
+                        className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">
+                          <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400">
+                            [{lg.category}]
+                          </span>{" "}
+                          {lg.message}
+                        </span>
+                        <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                          {lg.created_at ? new Date(lg.created_at).toLocaleTimeString("fa-IR") : ""}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(selectedJobDetail.failureHistory || []).length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <p className="text-xs font-black text-slate-700 dark:text-slate-200">
+                    تاریخچه خطا و Failover مدل‌ها ({selectedJobDetail.failureHistory.length.toLocaleString("fa-IR")})
+                  </p>
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto text-[11px]">
+                    {selectedJobDetail.failureHistory.map((fh: any) => (
+                      <div key={fh.id} className="p-2.5 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900">
+                        <span className="font-bold text-amber-800 dark:text-amber-300">
+                          [{fh.task_key} · {fh.failure_category}] <span dir="ltr" className="font-mono">{fh.provider_id}/{fh.model_id}</span>:
+                        </span>{" "}
+                        <span>{fh.error_message}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -24,13 +24,19 @@ function resolveLocalDevKey(): string {
 export async function startBotHost() {
   const app = express();
   app.disable("x-powered-by");
+  app.set("trust proxy", 1);
 
-  const mig1 = fs.readFileSync(path.resolve(process.cwd(), "automation-worker/migrations/0001_init.sql"), "utf8");
-  const mig2 = fs.readFileSync(path.resolve(process.cwd(), "automation-worker/migrations/0002_bot_auth.sql"), "utf8");
-  const mig3 = fs.readFileSync(path.resolve(process.cwd(), "automation-worker/migrations/0003_author_logs_weekly.sql"), "utf8");
+  const migrationsDir = path.resolve(process.cwd(), "automation-worker/migrations");
+  const migrationFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const combinedMigrations = migrationFiles
+    .map((f) => fs.readFileSync(path.join(migrationsDir, f), "utf8"))
+    .join("\n");
   const dbPath = process.env.LOCAL_AUTOMATION_D1_PATH || "/tmp/dentalfy-bot-d1.sqlite";
 
-  const db = await createLocalNodeD1Database(dbPath, `${mig1}\n${mig2}\n${mig3}`);
+  const db = await createLocalNodeD1Database(dbPath, combinedMigrations);
   await ensureAutomationSeedData(db, {
     dentalfyBaseUrl: process.env.DENTALFY_BASE_URL || "https://dentalfy.ir",
     defaultLanguage: process.env.DEFAULT_LANGUAGE || "fa-IR",

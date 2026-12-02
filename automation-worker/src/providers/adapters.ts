@@ -26,10 +26,39 @@ export interface ProviderCapabilities {
   supportsUsageHeaders: boolean;
 }
 
+export interface CredentialValidationResult {
+  valid: boolean;
+  httpStatus: number | null;
+  category?: ClassifiedProviderError["category"];
+  message: string;
+  latencyMs: number;
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  modelId: string;
+  latencyMs: number;
+  httpStatus: number | null;
+  category?: ClassifiedProviderError["category"];
+  message: string;
+  sampleOutput?: string;
+}
+
+export interface RateLimitStatus {
+  state: "AVAILABLE" | "RATE_LIMITED" | "QUOTA_EXHAUSTED" | "UNKNOWN";
+  remainingRequests: number | null;
+  remainingTokens: number | null;
+  resetAt: string | null;
+}
+
 export interface AIProviderAdapter {
   getCapabilities(): ProviderCapabilities;
+  discoverModels?(): Promise<NormalizedModelInfo[]>;
+  validateCredentials?(): Promise<CredentialValidationResult>;
   listModels(): Promise<NormalizedModelInfo[]>;
   testConnection(modelId?: string): Promise<{ ok: boolean; latencyMs: number; message: string; sampleModel?: string }>;
+  testModel?(modelId: string): Promise<ModelTestResult>;
+  generate?(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse>;
   generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse>;
   generateStructuredOutput<T = Record<string, unknown>>(modelId: string, req: GenerateTextRequest): Promise<{
     data: T;
@@ -37,6 +66,7 @@ export interface AIProviderAdapter {
   }>;
   embedText?(modelId: string, texts: string[]): Promise<number[][]>;
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError;
+  getRateLimitStatus?(): RateLimitStatus;
 }
 
 function parseRetryAfterSeconds(headers?: Headers): number | null {
@@ -72,7 +102,14 @@ export function classifyHttpError(
   const lower = (message || "").toLowerCase();
   const retryAfterSeconds = parseRetryAfterSeconds(headers);
 
-  if (httpStatus === 401 || lower.includes("invalid api key") || lower.includes("api_key_invalid") || lower.includes("unauthorized") || lower.includes("incorrect api key")) {
+  if (
+    httpStatus === 401 ||
+    lower.includes("invalid api key") ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("unauthorized") ||
+    lower.includes("incorrect api key") ||
+    lower.includes("authentication_error")
+  ) {
     return {
       category: "auth_invalid",
       httpStatus,
@@ -94,7 +131,14 @@ export function classifyHttpError(
     };
   }
 
-  if (httpStatus === 402 || lower.includes("insufficient_quota") || lower.includes("insufficient credits") || lower.includes("credit balance") || lower.includes("payment required") || lower.includes("billing")) {
+  if (
+    httpStatus === 402 ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("insufficient credits") ||
+    lower.includes("credit balance") ||
+    lower.includes("payment required") ||
+    lower.includes("billing")
+  ) {
     return {
       category: "credits_exhausted",
       httpStatus,
@@ -131,7 +175,6 @@ export function classifyHttpError(
   }
 
   if (httpStatus === 429 || lower.includes("rate limit") || lower.includes("too many requests") || lower.includes("resource_exhausted")) {
-    // Distinguish short RPM limit vs daily quota when Retry-After > 600s
     const isLongCooldown = retryAfterSeconds !== null && retryAfterSeconds > 600;
     return {
       category: isLongCooldown ? "daily_quota" : "rate_limit",
@@ -143,7 +186,30 @@ export function classifyHttpError(
     };
   }
 
-  if (httpStatus === 404 || lower.includes("model not found") || lower.includes("does not exist") || lower.includes("model_not_found") || lower.includes("unsupported model")) {
+  if (
+    lower.includes("deprecated") ||
+    lower.includes("decommissioned") ||
+    lower.includes("retired") ||
+    lower.includes("end of life") ||
+    lower.includes("no longer supported")
+  ) {
+    return {
+      category: "model_deprecated",
+      httpStatus,
+      retryable: false,
+      skipModelImmediately: true,
+      retryAfterSeconds: null,
+      message: message || "Model is deprecated or retired",
+    };
+  }
+
+  if (
+    httpStatus === 404 ||
+    lower.includes("model not found") ||
+    lower.includes("does not exist") ||
+    lower.includes("model_not_found") ||
+    lower.includes("unsupported model")
+  ) {
     return {
       category: "model_unavailable",
       httpStatus,
@@ -151,6 +217,46 @@ export function classifyHttpError(
       skipModelImmediately: true,
       retryAfterSeconds: null,
       message: message || "Requested model unavailable",
+    };
+  }
+
+  // Unsupported parameter / JSON mode error (400) -> allow 1 request adaptation
+  if (
+    (httpStatus === 400 || httpStatus === 422) &&
+    (lower.includes("response_format") ||
+      lower.includes("json_object") ||
+      lower.includes("responsemimetype") ||
+      lower.includes("unsupported parameter") ||
+      lower.includes("unknown parameter") ||
+      lower.includes("max_tokens") ||
+      lower.includes("system instruction is not enabled"))
+  ) {
+    const param = lower.includes("response_format") || lower.includes("json_object")
+      ? "response_format"
+      : lower.includes("responsemimetype")
+      ? "responseMimeType"
+      : lower.includes("system")
+      ? "systemPrompt"
+      : "parameter";
+    return {
+      category: "unsupported_parameter",
+      httpStatus,
+      retryable: true,
+      skipModelImmediately: false,
+      retryAfterSeconds: 0,
+      message: message || `Unsupported request parameter (${param})`,
+      unsupportedParameter: param,
+    };
+  }
+
+  if (httpStatus === 400 || httpStatus === 422) {
+    return {
+      category: "invalid_request",
+      httpStatus,
+      retryable: false,
+      skipModelImmediately: true,
+      retryAfterSeconds: null,
+      message: message || `Invalid request (${httpStatus})`,
     };
   }
 
@@ -210,7 +316,7 @@ async function fetchWithTimeoutAndSsrfCheck(
   rawUrl: string,
   init: RequestInit,
   timeoutMs = 45000
-): Promise<Response> {
+): Promise<{ res: Response; rawText: string }> {
   const checked = validateHttpsEndpointUrl(rawUrl);
   if (!checked.ok) {
     throw new ProviderApiError({
@@ -222,22 +328,41 @@ async function fetchWithTimeoutAndSsrfCheck(
       message: checked.error,
     });
   }
+  const effectiveTimeoutMs = Math.max(100, timeoutMs);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  const abortTimer = setTimeout(() => controller.abort("timeout"), effectiveTimeoutMs);
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    hardTimer = setTimeout(() => {
+      reject(
+        new ProviderApiError(
+          classifyHttpError(408, `Provider request timed out after ${effectiveTimeoutMs}ms`)
+        )
+      );
+    }, effectiveTimeoutMs + 100);
+  });
+
   try {
-    // Disallow untrusted redirects to internal addresses
-    const res = await fetch(checked.url, {
-      ...init,
-      redirect: "error",
-      signal: controller.signal,
-    });
-    return res;
+    // Disallow untrusted redirects to internal addresses and keep timeout active until body is fully read
+    const execFetchAndRead = async () => {
+      const res = await fetch(checked.url, {
+        ...init,
+        redirect: "error",
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      return { res, rawText };
+    };
+    return await Promise.race([execFetchAndRead(), timeoutPromise]);
   } catch (err: any) {
+    if (err instanceof ProviderApiError) throw err;
     const msg = String(err?.message || err || "Network error");
     const isTimeout = msg.toLowerCase().includes("abort") || msg.toLowerCase().includes("timeout");
     throw new ProviderApiError(classifyHttpError(isTimeout ? 408 : null, msg));
   } finally {
-    clearTimeout(timer);
+    clearTimeout(abortTimer);
+    if (hardTimer) clearTimeout(hardTimer);
   }
 }
 
@@ -255,6 +380,7 @@ function parseJsonSafely<T>(rawText: string): T {
 // 1. GOOGLE GEMINI NATIVE ADAPTER
 // ---------------------------------------------------------------------------
 export class GeminiAdapter implements AIProviderAdapter {
+  private lastRateLimit: RateLimitStatus = { state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null };
   constructor(private readonly config: ProviderRuntimeConfig) {}
 
   getCapabilities(): ProviderCapabilities {
@@ -266,20 +392,49 @@ export class GeminiAdapter implements AIProviderAdapter {
     };
   }
 
+  getRateLimitStatus(): RateLimitStatus {
+    return this.lastRateLimit;
+  }
+
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError {
     return classifyHttpError(httpStatus, message, headers);
   }
 
+  async discoverModels(): Promise<NormalizedModelInfo[]> {
+    return this.listModels();
+  }
+
+  async validateCredentials(): Promise<CredentialValidationResult> {
+    const start = Date.now();
+    try {
+      const models = await this.listModels();
+      return {
+        valid: true,
+        httpStatus: 200,
+        message: `Credentials verified (${models.length} models discovered)`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        valid: false,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
   async listModels(): Promise<NormalizedModelInfo[]> {
     const base = this.config.baseUrl.replace(/\/+$/, "");
-    const res = await fetchWithTimeoutAndSsrfCheck(`${base}/models?pageSize=100`, {
+    const { res, rawText: text } = await fetchWithTimeoutAndSsrfCheck(`${base}/models?pageSize=100`, {
       method: "GET",
       headers: {
         "x-goog-api-key": this.config.apiKey,
       },
     }, 20000);
 
-    const text = await res.text();
     if (!res.ok) {
       throw new ProviderApiError(this.classifyError(res.status, text, res.headers));
     }
@@ -315,11 +470,51 @@ export class GeminiAdapter implements AIProviderAdapter {
     return normalized;
   }
 
-  async testConnection(modelId = "gemini-4-hydrogen") {
+  async testModel(modelId: string): Promise<ModelTestResult> {
+    const start = Date.now();
+    try {
+      const out = await this.generateText(modelId, {
+        systemPrompt: "Respond briefly.",
+        userPrompt: "Reply with OK.",
+        maxOutputTokens: 16,
+        timeoutMs: 15000,
+      });
+      return {
+        ok: Boolean(out.text),
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: 200,
+        message: "Model responded cleanly",
+        sampleOutput: out.text.slice(0, 80),
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        ok: false,
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+      };
+    }
+  }
+
+  async testConnection(modelId?: string) {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const targetModel = models.find((m) => m.modelId === modelId)?.modelId || models.find((m) => !m.supportsEmbeddings)?.modelId || modelId;
+      const targetModel =
+        (modelId && models.find((m) => m.modelId === modelId)?.modelId) ||
+        models.find((m) => !m.supportsEmbeddings)?.modelId ||
+        modelId;
+      if (!targetModel) {
+        return {
+          ok: true,
+          latencyMs: Date.now() - start,
+          message: "Authenticated, but no generative models discovered",
+        };
+      }
       const out = await this.generateText(targetModel, {
         systemPrompt: "Respond briefly.",
         userPrompt: "Reply with OK.",
@@ -339,6 +534,10 @@ export class GeminiAdapter implements AIProviderAdapter {
         message: err?.message || "Connection test failed",
       };
     }
+  }
+
+  async generate(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
+    return this.generateText(modelId, req);
   }
 
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
@@ -362,7 +561,7 @@ export class GeminiAdapter implements AIProviderAdapter {
       body.systemInstruction = { parts: [{ text: req.systemPrompt }] };
     }
 
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/models/${encodeURIComponent(cleanModel)}:generateContent`,
       {
         method: "POST",
@@ -375,7 +574,6 @@ export class GeminiAdapter implements AIProviderAdapter {
       req.timeoutMs || 45000
     );
 
-    const rawText = await res.text();
     if (!res.ok) {
       throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     }
@@ -388,7 +586,7 @@ export class GeminiAdapter implements AIProviderAdapter {
 
     if (!candidateText.trim()) {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "empty_response",
         httpStatus: res.status,
         retryable: true,
         skipModelImmediately: false,
@@ -414,13 +612,27 @@ export class GeminiAdapter implements AIProviderAdapter {
   }
 
   async generateStructuredOutput<T = Record<string, unknown>>(modelId: string, req: GenerateTextRequest) {
-    const raw = await this.generateText(modelId, { ...req, jsonMode: true });
+    let raw: GenerateTextResponse;
+    try {
+      raw = await this.generateText(modelId, { ...req, jsonMode: true });
+    } catch (err: any) {
+      if (err instanceof ProviderApiError && err.classified.category === "unsupported_parameter") {
+        // Adapt request once by removing strict responseMimeType and instructing JSON explicitly
+        raw = await this.generateText(modelId, {
+          ...req,
+          jsonMode: false,
+          userPrompt: `${req.userPrompt}\n\nRespond ONLY with valid raw JSON (no markdown fences).`,
+        });
+      } else {
+        throw err;
+      }
+    }
     try {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
     } catch {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "malformed_json",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,
@@ -435,7 +647,7 @@ export class GeminiAdapter implements AIProviderAdapter {
     const cleanModel = modelId.replace(/^models\//, "");
     const vectors: number[][] = [];
     for (const t of texts) {
-      const res = await fetchWithTimeoutAndSsrfCheck(
+      const { res, rawText: raw } = await fetchWithTimeoutAndSsrfCheck(
         `${base}/models/${encodeURIComponent(cleanModel)}:embedContent`,
         {
           method: "POST",
@@ -450,7 +662,6 @@ export class GeminiAdapter implements AIProviderAdapter {
         },
         20000
       );
-      const raw = await res.text();
       if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, raw, res.headers));
       const data = JSON.parse(raw) as { embedding?: { values?: number[] } };
       vectors.push(Array.isArray(data.embedding?.values) ? data.embedding!.values! : []);
@@ -463,6 +674,7 @@ export class GeminiAdapter implements AIProviderAdapter {
 // 2. OPENAI-COMPATIBLE ADAPTER (Groq, OpenRouter, NVIDIA NIM, Cerebras, Mistral, OpenAI, DeepSeek, etc.)
 // ---------------------------------------------------------------------------
 export class OpenAICompatibleAdapter implements AIProviderAdapter {
+  private lastRateLimit: RateLimitStatus = { state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null };
   constructor(private readonly config: ProviderRuntimeConfig) {}
 
   getCapabilities(): ProviderCapabilities {
@@ -474,8 +686,72 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     };
   }
 
+  getRateLimitStatus(): RateLimitStatus {
+    return this.lastRateLimit;
+  }
+
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError {
     return classifyHttpError(httpStatus, message, headers);
+  }
+
+  async discoverModels(): Promise<NormalizedModelInfo[]> {
+    return this.listModels();
+  }
+
+  async validateCredentials(): Promise<CredentialValidationResult> {
+    const start = Date.now();
+    try {
+      const models = await this.listModels();
+      return {
+        valid: true,
+        httpStatus: 200,
+        message: `Credentials verified (${models.length} models discovered)`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        valid: false,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
+  async testModel(modelId: string): Promise<ModelTestResult> {
+    const start = Date.now();
+    try {
+      const res = await this.generateText(modelId, {
+        systemPrompt: "Respond briefly.",
+        userPrompt: "Reply with OK.",
+        maxOutputTokens: 16,
+        timeoutMs: 15000,
+      });
+      return {
+        ok: Boolean(res.text),
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: 200,
+        message: "Model responded cleanly",
+        sampleOutput: res.text.slice(0, 80),
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        ok: false,
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+      };
+    }
+  }
+
+  async generate(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
+    return this.generateText(modelId, req);
   }
 
   private buildHeaders(): Record<string, string> {
@@ -492,7 +768,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
 
   async listModels(): Promise<NormalizedModelInfo[]> {
     const base = this.config.baseUrl.replace(/\/+$/, "");
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/models`,
       {
         method: "GET",
@@ -500,7 +776,6 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       },
       20000
     );
-    const rawText = await res.text();
     if (!res.ok) {
       throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     }
@@ -624,7 +899,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     if (typeof req.maxOutputTokens === "number") body.max_tokens = req.maxOutputTokens;
     if (req.jsonMode) body.response_format = { type: "json_object" };
 
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/chat/completions`,
       {
         method: "POST",
@@ -634,7 +909,6 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       req.timeoutMs || 45000
     );
 
-    const rawText = await res.text();
     if (!res.ok) {
       throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     }
@@ -643,7 +917,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     const content = String(parsed.choices?.[0]?.message?.content || "");
     if (!content.trim()) {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "empty_response",
         httpStatus: res.status,
         retryable: true,
         skipModelImmediately: false,
@@ -657,6 +931,16 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     const completionTokens = Number(usage.completion_tokens || 0);
     const totalTokens = Number(usage.total_tokens || promptTokens + completionTokens);
 
+    const obsRemReq = parseIntHeader(res.headers, ["x-ratelimit-remaining-requests"]);
+    const obsRemTok = parseIntHeader(res.headers, ["x-ratelimit-remaining-tokens"]);
+    const obsReset = res.headers.get("x-ratelimit-reset-requests") || null;
+    this.lastRateLimit = {
+      state: obsRemReq === 0 || obsRemTok === 0 ? "RATE_LIMITED" : "AVAILABLE",
+      remainingRequests: obsRemReq,
+      remainingTokens: obsRemTok,
+      resetAt: obsReset,
+    };
+
     return {
       text: content,
       promptTokens,
@@ -665,20 +949,34 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       latencyMs: Date.now() - start,
       estimatedCostUsd: Number(usage.cost || 0),
       isCostEstimated: !usage.cost,
-      observedRemainingRequests: parseIntHeader(res.headers, ["x-ratelimit-remaining-requests"]),
-      observedRemainingTokens: parseIntHeader(res.headers, ["x-ratelimit-remaining-tokens"]),
-      observedResetAt: res.headers.get("x-ratelimit-reset-requests") || null,
+      observedRemainingRequests: obsRemReq,
+      observedRemainingTokens: obsRemTok,
+      observedResetAt: obsReset,
     };
   }
 
   async generateStructuredOutput<T = Record<string, unknown>>(modelId: string, req: GenerateTextRequest) {
-    const raw = await this.generateText(modelId, { ...req, jsonMode: true });
+    let raw: GenerateTextResponse;
+    try {
+      raw = await this.generateText(modelId, { ...req, jsonMode: true });
+    } catch (err: any) {
+      if (err instanceof ProviderApiError && err.classified.category === "unsupported_parameter") {
+        // Retry once without response_format if endpoint rejects json_object parameter
+        raw = await this.generateText(modelId, {
+          ...req,
+          jsonMode: false,
+          userPrompt: `${req.userPrompt}\n\nRespond ONLY with valid raw JSON (no markdown fences).`,
+        });
+      } else {
+        throw err;
+      }
+    }
     try {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
     } catch {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "malformed_json",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,
@@ -690,7 +988,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
 
   async embedText(modelId: string, texts: string[]): Promise<number[][]> {
     const base = this.config.baseUrl.replace(/\/+$/, "");
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText: raw } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/embeddings`,
       {
         method: "POST",
@@ -699,7 +997,6 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       },
       20000
     );
-    const raw = await res.text();
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, raw, res.headers));
     const data = JSON.parse(raw) as { data?: Array<{ embedding: number[] }> };
     return Array.isArray(data.data) ? data.data.map((d) => d.embedding) : [];
@@ -710,6 +1007,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
 // 3. ANTHROPIC MESSAGES API ADAPTER
 // ---------------------------------------------------------------------------
 export class AnthropicAdapter implements AIProviderAdapter {
+  private lastRateLimit: RateLimitStatus = { state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null };
   constructor(private readonly config: ProviderRuntimeConfig) {}
 
   getCapabilities(): ProviderCapabilities {
@@ -721,13 +1019,77 @@ export class AnthropicAdapter implements AIProviderAdapter {
     };
   }
 
+  getRateLimitStatus(): RateLimitStatus {
+    return this.lastRateLimit;
+  }
+
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError {
     return classifyHttpError(httpStatus, message, headers);
   }
 
+  async discoverModels(): Promise<NormalizedModelInfo[]> {
+    return this.listModels();
+  }
+
+  async validateCredentials(): Promise<CredentialValidationResult> {
+    const start = Date.now();
+    try {
+      const models = await this.listModels();
+      return {
+        valid: true,
+        httpStatus: 200,
+        message: `Anthropic credentials verified (${models.length} models discovered)`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        valid: false,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
+  async testModel(modelId: string): Promise<ModelTestResult> {
+    const start = Date.now();
+    try {
+      const res = await this.generateText(modelId, {
+        systemPrompt: "Respond briefly.",
+        userPrompt: "Reply with OK.",
+        maxOutputTokens: 16,
+        timeoutMs: 15000,
+      });
+      return {
+        ok: Boolean(res.text),
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: 200,
+        message: "Model responded cleanly",
+        sampleOutput: res.text.slice(0, 80),
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        ok: false,
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+      };
+    }
+  }
+
+  async generate(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
+    return this.generateText(modelId, req);
+  }
+
   async listModels(): Promise<NormalizedModelInfo[]> {
     const base = this.config.baseUrl.replace(/\/+$/, "");
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/models`,
       {
         method: "GET",
@@ -738,7 +1100,6 @@ export class AnthropicAdapter implements AIProviderAdapter {
       },
       20000
     );
-    const rawText = await res.text();
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     const payload = JSON.parse(rawText) as { data?: Array<Record<string, any>> };
     return (payload.data || []).map((m) => ({
@@ -762,7 +1123,10 @@ export class AnthropicAdapter implements AIProviderAdapter {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const target = modelId || models[0]?.modelId || "claude-sonnet-4-20250514";
+      const target = modelId || models[0]?.modelId;
+      if (!target) {
+        return { ok: true, latencyMs: Date.now() - start, message: "Authenticated, but no Anthropic models discovered" };
+      }
       const res = await this.generateText(target, {
         systemPrompt: "Respond briefly.",
         userPrompt: "Reply with OK.",
@@ -787,7 +1151,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
     const start = Date.now();
     const base = this.config.baseUrl.replace(/\/+$/, "");
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/messages`,
       {
         method: "POST",
@@ -806,7 +1170,6 @@ export class AnthropicAdapter implements AIProviderAdapter {
       req.timeoutMs || 45000
     );
 
-    const rawText = await res.text();
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     const parsed = JSON.parse(rawText) as Record<string, any>;
     const text = Array.isArray(parsed.content)
@@ -814,7 +1177,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
       : "";
     if (!text.trim()) {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "empty_response",
         httpStatus: res.status,
         retryable: true,
         skipModelImmediately: false,
@@ -848,7 +1211,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
       return { data, raw };
     } catch {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "malformed_json",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,
@@ -863,6 +1226,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
 // 4. CLOUDFLARE WORKERS AI ADAPTER (Binding + Catalog REST fallback)
 // ---------------------------------------------------------------------------
 export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
+  private lastRateLimit: RateLimitStatus = { state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null };
   constructor(private readonly config: ProviderRuntimeConfig) {}
 
   getCapabilities(): ProviderCapabilities {
@@ -874,15 +1238,78 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
     };
   }
 
+  getRateLimitStatus(): RateLimitStatus {
+    return this.lastRateLimit;
+  }
+
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError {
     return classifyHttpError(httpStatus, message, headers);
+  }
+
+  async discoverModels(): Promise<NormalizedModelInfo[]> {
+    return this.listModels();
+  }
+
+  async validateCredentials(): Promise<CredentialValidationResult> {
+    const start = Date.now();
+    try {
+      const models = await this.listModels();
+      return {
+        valid: true,
+        httpStatus: 200,
+        message: `Workers AI verified (${models.length} models available)`,
+        latencyMs: Date.now() - start,
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        valid: false,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+        latencyMs: Date.now() - start,
+      };
+    }
+  }
+
+  async testModel(modelId: string): Promise<ModelTestResult> {
+    const start = Date.now();
+    try {
+      const res = await this.generateText(modelId, {
+        systemPrompt: "Respond briefly.",
+        userPrompt: "Reply with OK.",
+        maxOutputTokens: 16,
+      });
+      return {
+        ok: Boolean(res.text),
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: 200,
+        message: "Workers AI model responded cleanly",
+        sampleOutput: res.text.slice(0, 80),
+      };
+    } catch (err: any) {
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        ok: false,
+        modelId,
+        latencyMs: Date.now() - start,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
+      };
+    }
+  }
+
+  async generate(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
+    return this.generateText(modelId, req);
   }
 
   async listModels(): Promise<NormalizedModelInfo[]> {
     // Cloudflare Workers AI catalog requires account ID or curated binding catalog when token not provided
     if (this.config.apiKey && this.config.apiKey.includes(":")) {
       const [accountId, token] = this.config.apiKey.split(":", 2);
-      const res = await fetchWithTimeoutAndSsrfCheck(
+      const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
         `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/models/search`,
         {
           method: "GET",
@@ -891,7 +1318,7 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
         20000
       );
       if (res.ok) {
-        const data = (await res.json()) as { result?: Array<Record<string, any>> };
+        const data = JSON.parse(rawText) as { result?: Array<Record<string, any>> };
         return (data.result || []).map((m) => ({
           modelId: String(m.name),
           displayName: String(m.name),
@@ -984,17 +1411,32 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
     const start = Date.now();
     if (this.config.workersAiBinding) {
-      const result = (await this.config.workersAiBinding.run(modelId, {
-        messages: [
-          ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
-          { role: "user", content: req.userPrompt },
-        ],
-        max_tokens: req.maxOutputTokens || 2048,
+      const bindingTimeoutMs = Math.max(100, req.timeoutMs || 45000);
+      let bindingTimer: ReturnType<typeof setTimeout> | undefined;
+      const result = (await Promise.race([
+        this.config.workersAiBinding.run(modelId, {
+          messages: [
+            ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
+            { role: "user", content: req.userPrompt },
+          ],
+          max_tokens: req.maxOutputTokens || 2048,
+        }),
+        new Promise<never>((_, reject) => {
+          bindingTimer = setTimeout(() => {
+            reject(
+              new ProviderApiError(
+                classifyHttpError(408, `Workers AI binding timed out after ${bindingTimeoutMs}ms`)
+              )
+            );
+          }, bindingTimeoutMs);
+        }),
+      ]).finally(() => {
+        if (bindingTimer) clearTimeout(bindingTimer);
       })) as { response?: string };
       const text = String(result?.response || "");
       if (!text.trim()) {
         throw new ProviderApiError({
-          category: "invalid_response",
+          category: "empty_response",
           httpStatus: 200,
           retryable: true,
           skipModelImmediately: false,
@@ -1025,7 +1467,7 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
     }
 
     const [accountId, token] = this.config.apiKey.split(":", 2);
-    const res = await fetchWithTimeoutAndSsrfCheck(
+    const { res, rawText: raw } = await fetchWithTimeoutAndSsrfCheck(
       `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${modelId}`,
       {
         method: "POST",
@@ -1042,7 +1484,6 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       },
       req.timeoutMs || 45000
     );
-    const raw = await res.text();
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, raw, res.headers));
     const parsed = JSON.parse(raw) as { result?: { response?: string } };
     const text = String(parsed.result?.response || "");
@@ -1066,7 +1507,7 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       return { data: parseJsonSafely<T>(raw.text), raw };
     } catch {
       throw new ProviderApiError({
-        category: "invalid_response",
+        category: "malformed_json",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,

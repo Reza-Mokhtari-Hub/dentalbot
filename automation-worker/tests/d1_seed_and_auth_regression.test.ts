@@ -17,11 +17,15 @@ const MIGRATION_0003 = fs.readFileSync(
   new URL("../migrations/0003_author_logs_weekly.sql", import.meta.url),
   "utf8"
 );
+const MIGRATION_0004 = fs.readFileSync(
+  new URL("../migrations/0004_ai_orchestration.sql", import.meta.url),
+  "utf8"
+);
 
 describe("D1 Seed and Operator Auth Regression Suite", () => {
-  it("applies all three SQL migrations, runs ensureAutomationSeedData without DDL errors, handles setup, login, 401 on invalid password, and preserves admin records", async () => {
-    // 1. Apply actual three SQL migrations to a test D1 database
-    const combinedMigrations = `${MIGRATION_0001}\n${MIGRATION_0002}\n${MIGRATION_0003}`;
+  it("applies all four SQL migrations, runs ensureAutomationSeedData without DDL errors, handles setup, login, 401 on invalid password, and preserves admin records", async () => {
+    // 1. Apply actual four SQL migrations to a test D1 database
+    const combinedMigrations = `${MIGRATION_0001}\n${MIGRATION_0002}\n${MIGRATION_0003}\n${MIGRATION_0004}`;
     const db = await createLocalNodeD1Database(":memory:", combinedMigrations);
 
     const env: WorkerEnv = {

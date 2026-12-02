@@ -1,0 +1,807 @@
+import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
+import { classifyHttpError, createProviderAdapter, ProviderApiError, type AIProviderAdapter } from "../providers/adapters.ts";
+import { decryptSecret } from "../security/crypto.ts";
+import type {
+  CanonicalTaskType,
+  ClassifiedProviderError,
+  D1DatabaseLike,
+  GenerateTextRequest,
+  GenerateTextResponse,
+  ProviderProtocol,
+  TaskType,
+  WorkerEnv,
+} from "../types.ts";
+import { hasTable } from "./config.ts";
+import { recordModelFailure, recordModelSuccess } from "./health.ts";
+import {
+  selectModelCandidatesForTask,
+  type RejectedCandidateInfo,
+  type ScoredModelCandidate,
+} from "./selection.ts";
+import { getTaskSpecification, normalizeTaskKey } from "./tasks.ts";
+
+export type AdapterFactory = (config: {
+  id: string;
+  slug: string;
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  apiKey: string;
+  billingTier: string;
+  workersAiBinding?: WorkerEnv["AI"];
+}) => AIProviderAdapter;
+
+export interface OrchestrationProgressEvent {
+  phase:
+    | "selecting_model"
+    | "ai_request_started"
+    | "ai_heartbeat"
+    | "ai_request_completed"
+    | "ai_request_failed";
+  providerId?: string;
+  providerName?: string;
+  modelId?: string;
+  attemptNumber?: number;
+  fallbackNumber?: number;
+  errorCode?: string;
+  errorMessage?: string;
+  durationMs?: number;
+  nextRetryAt?: string | null;
+}
+
+export interface OrchestratedExecutionResult<T = string> {
+  output: T;
+  canonicalTask: CanonicalTaskType;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  raw: GenerateTextResponse;
+  failoversCount: number;
+  attemptsCount: number;
+  selectionScore: number;
+  selectedCandidates: Array<{ providerId: string; modelId: string; score: number }>;
+  rejectedCandidates: RejectedCandidateInfo[];
+}
+
+export class AllProvidersUnavailableError extends Error {
+  public readonly nextRetryAt: string | null;
+  public readonly rejectedCandidates: RejectedCandidateInfo[];
+  public readonly attemptedModels: Array<{
+    providerId: string;
+    modelId: string;
+    category: string;
+    message: string;
+  }>;
+
+  constructor(
+    message: string,
+    public readonly taskType: TaskType,
+    details?: {
+      nextRetryAt?: string | null;
+      rejectedCandidates?: RejectedCandidateInfo[];
+      attemptedModels?: Array<{ providerId: string; modelId: string; category: string; message: string }>;
+    }
+  ) {
+    super(message);
+    this.name = "AllProvidersUnavailableError";
+    this.nextRetryAt = details?.nextRetryAt || null;
+    this.rejectedCandidates = details?.rejectedCandidates || [];
+    this.attemptedModels = details?.attemptedModels || [];
+  }
+}
+
+export interface OutputValidationResult {
+  ok: boolean;
+  reason?: string;
+}
+
+export function computePersianCharacterRatio(text: string): number {
+  const persianChars = (text.match(/[\u0600-\u06FF]/g) || []).length;
+  const latinChars = (text.match(/[A-Za-z]/g) || []).length;
+  const totalLetters = persianChars + latinChars;
+  if (totalLetters === 0) return 0;
+  return persianChars / totalLetters;
+}
+
+export function validateStructuredTaskOutput(
+  canonicalTask: CanonicalTaskType,
+  output: unknown
+): OutputValidationResult {
+  if (output === null || output === undefined) {
+    return { ok: false, reason: "Model returned null/undefined output" };
+  }
+  if (typeof output !== "object" || Array.isArray(output)) {
+    return { ok: false, reason: "Structured output must be a JSON object" };
+  }
+
+  const obj = output as Record<string, unknown>;
+  const spec = getTaskSpecification(canonicalTask);
+  if (spec.requiredJsonKeys && spec.requiredJsonKeys.length > 0) {
+    for (const key of spec.requiredJsonKeys) {
+      if (!(key in obj) || obj[key] === undefined || obj[key] === null) {
+        return { ok: false, reason: `Missing required JSON key "${key}" for task "${canonicalTask}"` };
+      }
+      if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length === 0 && (key === "blocks" || key === "sections" || key === "establishedFacts")) {
+        return { ok: false, reason: `Required array "${key}" cannot be empty for task "${canonicalTask}"` };
+      }
+    }
+  }
+
+  if (canonicalTask === "research_synthesis") {
+    const facts = Array.isArray(obj.establishedFacts) ? obj.establishedFacts : [];
+    const nonEmptyFacts = facts.filter((f) => typeof f === "string" && f.trim().length > 0);
+    if (nonEmptyFacts.length === 0) {
+      return { ok: false, reason: "Research synthesis must contain at least one non-empty establishedFact" };
+    }
+  }
+
+  if (canonicalTask === "article_drafting" || canonicalTask === "article_expansion" || canonicalTask === "article_rewriting") {
+    const blocks = Array.isArray(obj.blocks) ? obj.blocks : [];
+    const combinedText = `${String(obj.title || "")} ${String(obj.summary || "")} ${blocks
+      .map((b: any) => (typeof b?.value === "string" ? b.value : JSON.stringify(b?.value || "")))
+      .join(" ")}`;
+    if (combinedText.trim().length < 25) {
+      return { ok: false, reason: "Article blocks text is too short / empty" };
+    }
+    if (computePersianCharacterRatio(combinedText) < 0.15) {
+      return { ok: false, reason: "Article content failed Persian language verification check" };
+    }
+  }
+
+  return { ok: true };
+}
+
+async function logOrchestrationAttempt(params: {
+  db: D1DatabaseLike;
+  jobId?: string;
+  canonicalTask: CanonicalTaskType;
+  candidate: ScoredModelCandidate;
+  attemptNumber: number;
+  fallbackNumber: number;
+  succeeded: boolean;
+  durationMs: number;
+  failureCategory?: string | null;
+  httpStatus?: number | null;
+  errorMessage?: string | null;
+  retryAfterSeconds?: number | null;
+  nextRetryAt?: string | null;
+  nextCandidate?: ScoredModelCandidate | null;
+  rejectedCandidates: RejectedCandidateInfo[];
+}) {
+  if (!(await hasTable(params.db, "model_failure_history"))) return;
+  try {
+    await params.db
+      .prepare(
+        `INSERT INTO model_failure_history (
+           id, job_id, task_key, provider_id, model_id, attempt_number, fallback_number,
+           health_status, compatibility_status, selection_score, failure_category, error_code,
+           error_message, response_duration_ms, retry_after_seconds, next_retry_at,
+           selected_fallback_provider_id, selected_fallback_model_id, rejected_candidates_json, succeeded
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        params.jobId || null,
+        params.canonicalTask,
+        params.candidate.providerId,
+        params.candidate.modelId,
+        params.attemptNumber,
+        params.fallbackNumber,
+        params.candidate.modelHealthStatus,
+        params.candidate.compatibilityStatus,
+        params.candidate.selectionScore,
+        params.failureCategory || null,
+        params.httpStatus ?? null,
+        params.errorMessage ? redactSensitiveString(params.errorMessage).slice(0, 400) : null,
+        params.durationMs,
+        params.retryAfterSeconds ?? null,
+        params.nextRetryAt || null,
+        params.nextCandidate?.providerId || null,
+        params.nextCandidate?.modelId || null,
+        JSON.stringify(params.rejectedCandidates.slice(0, 20)),
+        params.succeeded ? 1 : 0
+      )
+      .run();
+  } catch {
+    // non-fatal audit trace
+  }
+}
+
+async function persistJobOrchestrationState(params: {
+  db: D1DatabaseLike;
+  jobId?: string;
+  canonicalTask: CanonicalTaskType;
+  currentProviderId: string | null;
+  currentModelId: string | null;
+  attemptNumber: number;
+  fallbackNumber: number;
+  nextRetryAt: string | null;
+  failedModels: Array<{ providerId: string; modelId: string; category: string; message: string }>;
+  selectedCandidates: Array<{ providerId: string; modelId: string; score: number }>;
+  rejectedCandidates: RejectedCandidateInfo[];
+}) {
+  if (!params.jobId || !(await hasTable(params.db, "job_orchestration_state"))) return;
+  try {
+    await params.db
+      .prepare(
+        `INSERT INTO job_orchestration_state (
+           job_id, current_task_key, current_provider_id, current_model_id,
+           attempt_number, fallback_number, next_retry_at,
+           failed_models_json, selected_models_json, rejected_candidates_json,
+           attempt_history_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(job_id) DO UPDATE SET
+           current_task_key = excluded.current_task_key,
+           current_provider_id = excluded.current_provider_id,
+           current_model_id = excluded.current_model_id,
+           attempt_number = excluded.attempt_number,
+           fallback_number = excluded.fallback_number,
+           next_retry_at = excluded.next_retry_at,
+           failed_models_json = excluded.failed_models_json,
+           selected_models_json = excluded.selected_models_json,
+           rejected_candidates_json = excluded.rejected_candidates_json,
+           attempt_history_json = excluded.attempt_history_json,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        params.jobId,
+        params.canonicalTask,
+        params.currentProviderId,
+        params.currentModelId,
+        params.attemptNumber,
+        params.fallbackNumber,
+        params.nextRetryAt,
+        JSON.stringify(params.failedModels),
+        JSON.stringify(params.selectedCandidates),
+        JSON.stringify(params.rejectedCandidates.slice(0, 25)),
+        JSON.stringify(params.failedModels.slice(-20))
+      )
+      .run();
+  } catch {
+    // non-fatal if job doesn't exist or test DB lacks FK parent
+  }
+}
+
+export async function orchestrateAiTask<T = string>(params: {
+  env: WorkerEnv;
+  taskType: TaskType | string;
+  jobId?: string;
+  request: GenerateTextRequest;
+  structured?: boolean;
+  skipOutputValidation?: boolean;
+  adapterFactory?: AdapterFactory;
+  sleepMs?: (ms: number) => Promise<void>;
+  maxTotalDurationMs?: number;
+  maxCandidatesToTry?: number;
+  heartbeatIntervalMs?: number;
+  onProgress?: (event: OrchestrationProgressEvent) => Promise<void> | void;
+}): Promise<OrchestratedExecutionResult<T>> {
+  const { env, taskType, jobId, request, structured } = params;
+  const db = env.DB;
+  const factory = params.adapterFactory || createProviderAdapter;
+  const sleep = params.sleepMs || ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const maxTotalDurationMs = Math.max(2000, params.maxTotalDurationMs ?? 60_000);
+  const maxCandidatesToTry = Math.max(1, params.maxCandidatesToTry ?? 6);
+  const heartbeatIntervalMs = params.heartbeatIntervalMs ?? 5_000;
+  const deadlineMs = Date.now() + maxTotalDurationMs;
+
+  const emitProgress = async (evt: OrchestrationProgressEvent) => {
+    if (!params.onProgress) return;
+    try {
+      await params.onProgress(evt);
+    } catch {
+      // non-fatal observability hook
+    }
+  };
+
+  // Task normalization MUST fail explicitly if unknown
+  const canonicalTask = normalizeTaskKey(taskType);
+  await emitProgress({ phase: "selecting_model" });
+  const plan = await selectModelCandidatesForTask(db, canonicalTask);
+
+  if (plan.candidates.length === 0) {
+    const reasonSummary = plan.rejectedCandidates
+      .slice(0, 4)
+      .map((r) => `${r.providerName}/${r.modelId}: ${r.reasonCode}`)
+      .join(" | ");
+    const msg = plan.freeOnlyMode
+      ? `No eligible free-tier models configured or healthy for task "${canonicalTask}".${reasonSummary ? ` (${reasonSummary})` : ""}`
+      : `No eligible models configured or healthy for task "${canonicalTask}".${reasonSummary ? ` (${reasonSummary})` : ""}`;
+
+    await persistJobOrchestrationState({
+      db,
+      jobId,
+      canonicalTask,
+      currentProviderId: null,
+      currentModelId: null,
+      attemptNumber: 0,
+      fallbackNumber: 0,
+      nextRetryAt: plan.earliestRetryAt,
+      failedModels: [],
+      selectedCandidates: [],
+      rejectedCandidates: plan.rejectedCandidates,
+    });
+
+    throw new AllProvidersUnavailableError(msg, canonicalTask, {
+      nextRetryAt: plan.earliestRetryAt,
+      rejectedCandidates: plan.rejectedCandidates,
+      attemptedModels: [],
+    });
+  }
+
+  let failoversCount = 0;
+  let totalAttempts = 0;
+  let lastQuotaEventId: string | null = null;
+  const triedKeys = new Set<string>();
+  const failedModels: Array<{ providerId: string; modelId: string; category: string; message: string }> = [];
+  const cooldownTimes: string[] = [];
+  if (plan.earliestRetryAt) cooldownTimes.push(plan.earliestRetryAt);
+
+  const selectedSummary = plan.candidates.map((c) => ({
+    providerId: c.providerId,
+    modelId: c.modelId,
+    score: c.selectionScore,
+  }));
+
+  const limitedCandidates = plan.candidates.slice(0, maxCandidatesToTry);
+  let budgetExceeded = false;
+
+  for (let i = 0; i < limitedCandidates.length; i++) {
+    if (Date.now() >= deadlineMs - 500) {
+      budgetExceeded = true;
+      break;
+    }
+    const candidate = limitedCandidates[i];
+    const candidateKey = `${candidate.providerId}::${candidate.modelId}`;
+    if (triedKeys.has(candidateKey)) continue;
+    triedKeys.add(candidateKey);
+
+    let decryptedKey = "";
+    if (candidate.protocol !== "cloudflare_ai") {
+      if (!candidate.encryptedApiKey || !candidate.keyIv) {
+        continue;
+      }
+      try {
+        decryptedKey = await decryptSecret(
+          candidate.encryptedApiKey,
+          candidate.keyIv,
+          env.ENCRYPTION_MASTER_KEY || ""
+        );
+      } catch (err: any) {
+        await db
+          .prepare(
+            `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message)
+             VALUES (?, ?, 'error', 'security', ?, ?, 'decrypt_failed', ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId || null,
+            candidate.providerId,
+            candidate.modelId,
+            String(err?.message || "Failed to decrypt key")
+          )
+          .run();
+        continue;
+      }
+    }
+
+    const adapter = factory({
+      id: candidate.providerId,
+      slug: candidate.providerSlug,
+      name: candidate.providerName,
+      protocol: candidate.protocol,
+      baseUrl: candidate.baseUrl,
+      apiKey: decryptedKey,
+      billingTier: candidate.billingTier,
+      workersAiBinding: env.AI,
+    });
+
+    await persistJobOrchestrationState({
+      db,
+      jobId,
+      canonicalTask,
+      currentProviderId: candidate.providerId,
+      currentModelId: candidate.modelId,
+      attemptNumber: totalAttempts + 1,
+      fallbackNumber: failoversCount,
+      nextRetryAt: null,
+      failedModels,
+      selectedCandidates: selectedSummary,
+      rejectedCandidates: plan.rejectedCandidates,
+    });
+
+    const maxAttempts = Math.max(1, Math.min(3, candidate.maxRetries || 1));
+    let validationCorrectionTried = false;
+    let disableJsonMode = false;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs < 500) {
+        budgetExceeded = true;
+        break;
+      }
+      totalAttempts += 1;
+      const attemptStart = Date.now();
+      const effectiveTimeoutMs = Math.max(
+        500,
+        Math.min(request.timeoutMs || candidate.timeoutMs || 45000, remainingMs)
+      );
+
+      await emitProgress({
+        phase: "ai_request_started",
+        providerId: candidate.providerId,
+        providerName: candidate.providerName,
+        modelId: candidate.modelId,
+        attemptNumber: totalAttempts,
+        fallbackNumber: failoversCount,
+      });
+
+      let hbTimer: ReturnType<typeof setInterval> | undefined;
+      if (heartbeatIntervalMs > 0) {
+        hbTimer = setInterval(() => {
+          void emitProgress({
+            phase: "ai_heartbeat",
+            providerId: candidate.providerId,
+            providerName: candidate.providerName,
+            modelId: candidate.modelId,
+            attemptNumber: totalAttempts,
+            durationMs: Date.now() - attemptStart,
+          });
+        }, heartbeatIntervalMs);
+      }
+
+      try {
+        let output: T;
+        let raw: GenerateTextResponse;
+        const effectiveRequest: GenerateTextRequest = validationCorrectionTried
+          ? {
+              ...request,
+              jsonMode: disableJsonMode ? false : request.jsonMode,
+              userPrompt: `${request.userPrompt}\n\nIMPORTANT: Respond strictly with complete, non-empty valid JSON matching all required keys in Persian where appropriate.`,
+              timeoutMs: effectiveTimeoutMs,
+            }
+          : {
+              ...request,
+              jsonMode: disableJsonMode ? false : request.jsonMode,
+              timeoutMs: effectiveTimeoutMs,
+            };
+
+        const runAdapterWithHardTimeout = async <R>(fn: () => Promise<R>): Promise<R> => {
+          let guardTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              fn(),
+              new Promise<never>((_, reject) => {
+                guardTimer = setTimeout(() => {
+                  reject(
+                    new ProviderApiError(
+                      classifyHttpError(408, `AI request timed out after ${effectiveTimeoutMs}ms`)
+                    )
+                  );
+                }, effectiveTimeoutMs + 150);
+              }),
+            ]);
+          } finally {
+            if (guardTimer) clearTimeout(guardTimer);
+          }
+        };
+
+        if (structured) {
+          const res = await runAdapterWithHardTimeout(() =>
+            adapter.generateStructuredOutput<T>(candidate.modelId, effectiveRequest)
+          );
+          output = res.data;
+          raw = res.raw;
+          if (!params.skipOutputValidation) {
+            const valCheck = validateStructuredTaskOutput(canonicalTask, output);
+            if (!valCheck.ok) {
+              throw new ProviderApiError({
+                category: "invalid_response",
+                httpStatus: 200,
+                retryable: !validationCorrectionTried,
+                skipModelImmediately: validationCorrectionTried,
+                retryAfterSeconds: 1,
+                message: valCheck.reason || "Output failed editorial validation",
+              });
+            }
+          }
+        } else {
+          raw = await runAdapterWithHardTimeout(() =>
+            adapter.generateText(candidate.modelId, effectiveRequest)
+          );
+          if (!raw.text || !raw.text.trim()) {
+            throw new ProviderApiError({
+              category: "empty_response",
+              httpStatus: 200,
+              retryable: true,
+              skipModelImmediately: false,
+              retryAfterSeconds: 1,
+              message: "Empty text returned",
+            });
+          }
+          output = raw.text as unknown as T;
+        }
+
+        await recordModelSuccess({
+          db,
+          providerId: candidate.providerId,
+          modelId: candidate.modelId,
+          response: raw,
+        });
+
+        await db
+          .prepare(
+            `INSERT INTO model_usage (
+               id, job_id, task_type, provider_id, model_id,
+               prompt_tokens, completion_tokens, total_tokens,
+               estimated_cost_usd, is_cost_estimated, is_free_tier, latency_ms, success
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId || null,
+            canonicalTask,
+            candidate.providerId,
+            candidate.modelId,
+            raw.promptTokens,
+            raw.completionTokens,
+            raw.totalTokens,
+            raw.estimatedCostUsd,
+            raw.isCostEstimated ? 1 : 0,
+            candidate.isFreeTier,
+            raw.latencyMs
+          )
+          .run();
+
+        if (lastQuotaEventId) {
+          await db
+            .prepare(
+              `UPDATE quota_events
+               SET fallback_provider_id = ?, fallback_model_id = ?, eventually_succeeded = 1
+               WHERE id = ?`
+            )
+            .bind(candidate.providerId, candidate.modelId, lastQuotaEventId)
+            .run();
+        }
+
+        await logOrchestrationAttempt({
+          db,
+          jobId,
+          canonicalTask,
+          candidate,
+          attemptNumber: totalAttempts,
+          fallbackNumber: failoversCount,
+          succeeded: true,
+          durationMs: raw.latencyMs,
+          rejectedCandidates: plan.rejectedCandidates,
+        });
+
+        await persistJobOrchestrationState({
+          db,
+          jobId,
+          canonicalTask,
+          currentProviderId: candidate.providerId,
+          currentModelId: candidate.modelId,
+          attemptNumber: totalAttempts,
+          fallbackNumber: failoversCount,
+          nextRetryAt: null,
+          failedModels,
+          selectedCandidates: selectedSummary,
+          rejectedCandidates: plan.rejectedCandidates,
+        });
+
+        if (hbTimer) clearInterval(hbTimer);
+
+        await emitProgress({
+          phase: "ai_request_completed",
+          providerId: candidate.providerId,
+          providerName: candidate.providerName,
+          modelId: candidate.modelId,
+          attemptNumber: totalAttempts,
+          fallbackNumber: failoversCount,
+          durationMs: raw.latencyMs,
+        });
+
+        return {
+          output,
+          canonicalTask,
+          providerId: candidate.providerId,
+          providerName: candidate.providerName,
+          modelId: candidate.modelId,
+          raw,
+          failoversCount,
+          attemptsCount: totalAttempts,
+          selectionScore: candidate.selectionScore,
+          selectedCandidates: selectedSummary,
+          rejectedCandidates: plan.rejectedCandidates,
+        };
+      } catch (err: any) {
+        if (hbTimer) clearInterval(hbTimer);
+        const classified: ClassifiedProviderError =
+          err instanceof ProviderApiError
+            ? err.classified
+            : adapter.classifyError(null, String(err?.message || "Unknown provider error"));
+
+        const durationMs = Date.now() - attemptStart;
+
+        await emitProgress({
+          phase: "ai_request_failed",
+          providerId: candidate.providerId,
+          providerName: candidate.providerName,
+          modelId: candidate.modelId,
+          attemptNumber: totalAttempts,
+          fallbackNumber: failoversCount,
+          errorCode: classified.category,
+          errorMessage: classified.message,
+          durationMs,
+        });
+
+        // Allow at most 1 controlled correction attempt on malformed JSON / invalid_response / unsupported_parameter
+        const isOutputAdaptable =
+          (classified.category === "malformed_json" ||
+            classified.category === "invalid_response" ||
+            classified.category === "empty_response" ||
+            classified.category === "unsupported_parameter") &&
+          !validationCorrectionTried &&
+          attempt < maxAttempts;
+
+        const canShortRetry =
+          (isOutputAdaptable ||
+            (classified.retryable &&
+              !classified.skipModelImmediately &&
+              (classified.retryAfterSeconds === null || classified.retryAfterSeconds <= 8))) &&
+          attempt < maxAttempts &&
+          Date.now() + (isOutputAdaptable ? 500 : (classified.retryAfterSeconds ?? 2) * 1000 + 500) < deadlineMs;
+
+        if (canShortRetry) {
+          if (isOutputAdaptable) {
+            validationCorrectionTried = true;
+            if (classified.category === "unsupported_parameter") {
+              disableJsonMode = true;
+            }
+          }
+          const waitSec = isOutputAdaptable ? 0 : Math.max(0, classified.retryAfterSeconds ?? Math.min(4, attempt * 2));
+          if (waitSec > 0) await sleep(waitSec * 1000);
+          continue;
+        }
+
+        // Update model_health & provider_health circuit breakers
+        const failureInfo = await recordModelFailure({
+          db,
+          providerId: candidate.providerId,
+          modelId: candidate.modelId,
+          category: classified.category,
+          httpStatus: classified.httpStatus,
+          message: classified.message,
+          retryAfterSeconds: classified.retryAfterSeconds,
+        });
+
+        if (classified.category !== "auth_invalid") {
+          cooldownTimes.push(failureInfo.nextRetryAt);
+        }
+
+        failedModels.push({
+          providerId: candidate.providerId,
+          modelId: candidate.modelId,
+          category: classified.category,
+          message: redactSensitiveString(classified.message).slice(0, 200),
+        });
+
+        const nextCandidate = limitedCandidates.slice(i + 1).find((c) => !triedKeys.has(`${c.providerId}::${c.modelId}`)) || null;
+        const eventId = crypto.randomUUID();
+        lastQuotaEventId = eventId;
+        failoversCount += 1;
+
+        await db
+          .prepare(
+            `INSERT INTO quota_events (
+               id, job_id, task_type, original_provider_id, original_model_id,
+               failure_category, http_status, error_summary,
+               fallback_provider_id, fallback_model_id, eventually_succeeded
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+          )
+          .bind(
+            eventId,
+            jobId || null,
+            canonicalTask,
+            candidate.providerId,
+            candidate.modelId,
+            classified.category,
+            classified.httpStatus,
+            redactSensitiveString(classified.message).slice(0, 400),
+            nextCandidate?.providerId || null,
+            nextCandidate?.modelId || null
+          )
+          .run();
+
+        await db
+          .prepare(
+            `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message)
+             VALUES (?, ?, 'warn', 'failover', ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId || null,
+            candidate.providerId,
+            candidate.modelId,
+            classified.category,
+            redactSensitiveString(
+              `Failover triggered (${classified.category}, HTTP ${classified.httpStatus ?? "N/A"}): ${classified.message.slice(0, 200)}`
+            )
+          )
+          .run();
+
+        await logOrchestrationAttempt({
+          db,
+          jobId,
+          canonicalTask,
+          candidate,
+          attemptNumber: totalAttempts,
+          fallbackNumber: failoversCount,
+          succeeded: false,
+          durationMs,
+          failureCategory: classified.category,
+          httpStatus: classified.httpStatus,
+          errorMessage: classified.message,
+          retryAfterSeconds: classified.retryAfterSeconds,
+          nextRetryAt: failureInfo.nextRetryAt,
+          nextCandidate,
+          rejectedCandidates: plan.rejectedCandidates,
+        });
+
+        await recordActivityLog(db, {
+          severity: nextCandidate ? "WARNING" : "ERROR",
+          category: "ai_provider",
+          action: nextCandidate ? "ai_provider_failover" : "ai_provider_failed",
+          description: nextCandidate
+            ? `خطای مدل ${candidate.providerName}/${candidate.modelId} (${classified.category})؛ انتقال خودکار به ${nextCandidate.providerName}/${nextCandidate.modelId}.`
+            : `خطای مدل ${candidate.providerName}/${candidate.modelId} (${classified.category}): ${redactSensitiveString(classified.message)}`,
+          status: nextCandidate ? "warning" : "failed",
+          jobId: jobId || null,
+          providerId: candidate.providerId,
+          modelId: candidate.modelId,
+          errorCode: `AI_${classified.category.toUpperCase()}`,
+          details: {
+            taskType: canonicalTask,
+            httpStatus: classified.httpStatus,
+            fallbackProvider: nextCandidate?.providerName || null,
+            fallbackModel: nextCandidate?.modelId || null,
+          },
+        }).catch(() => {});
+
+        break;
+      }
+    }
+    if (budgetExceeded) break;
+  }
+
+  const nowIso = new Date().toISOString();
+  const futureRetries = cooldownTimes.filter((t) => t > nowIso).sort();
+  const earliestRetry = futureRetries[0] || new Date(Date.now() + 120_000).toISOString();
+
+  await persistJobOrchestrationState({
+    db,
+    jobId,
+    canonicalTask,
+    currentProviderId: null,
+    currentModelId: null,
+    attemptNumber: totalAttempts,
+    fallbackNumber: failoversCount,
+    nextRetryAt: earliestRetry,
+    failedModels,
+    selectedCandidates: selectedSummary,
+    rejectedCandidates: plan.rejectedCandidates,
+  });
+
+  throw new AllProvidersUnavailableError(
+    budgetExceeded
+      ? `Execution time budget (${maxTotalDurationMs}ms) reached for task "${canonicalTask}" after ${totalAttempts} attempts.`
+      : `All ${limitedCandidates.length} eligible models failed for task "${canonicalTask}".`,
+    canonicalTask,
+    {
+      nextRetryAt: earliestRetry,
+      rejectedCandidates: plan.rejectedCandidates,
+      attemptedModels: failedModels,
+    }
+  );
+}

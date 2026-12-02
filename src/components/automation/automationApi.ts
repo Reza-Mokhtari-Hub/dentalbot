@@ -5,6 +5,9 @@ export type AutomationSubTab =
   | "author_connection"
   | "providers"
   | "models"
+  | "model_audit"
+  | "test_center"
+  | "task_routing"
   | "api_keys"
   | "generation_settings"
   | "prompts"
@@ -30,44 +33,115 @@ export const AUTOMATION_TABS: Array<{
   { id: "overview", number: 1, label: "داشبورد نمای کلی", group: "control" },
   { id: "author_connection", number: 2, label: "اتصال حساب نویسنده", group: "control" },
   { id: "providers", number: 3, label: "ارائه‌دهندگان AI", group: "ai" },
-  { id: "models", number: 4, label: "انتخاب مدل و زنجیره جایگزینی", group: "ai" },
-  { id: "api_keys", number: 5, label: "مدیریت کلیدهای API و توکن", group: "ai" },
-  { id: "generation_settings", number: 6, label: "تنظیمات تولید مقاله", group: "editorial" },
-  { id: "prompts", number: 7, label: "پرامپت جامع تحریریه", group: "editorial" },
-  { id: "topics", number: 8, label: "توزیع موضوعات و دسته‌ها", group: "editorial" },
-  { id: "schedule", number: 9, label: "زمان‌بندی انتشار و تقویم", group: "editorial" },
-  { id: "generate", number: 10, label: "تولید دستی مقاله", group: "pipeline" },
-  { id: "articles", number: 11, label: "تاریخچه مقالات", group: "pipeline" },
-  { id: "duplicates", number: 12, label: "تشخیص تکراری ۱۰لایه", group: "pipeline" },
-  { id: "quality", number: 13, label: "کنترل و ارزیابی کیفیت", group: "pipeline" },
-  { id: "research", number: 14, label: "پژوهش و منابع علمی", group: "pipeline" },
-  { id: "queue", number: 15, label: "مدیریت صف و خطاهای ناموفق", group: "reliability" },
-  { id: "activity_logs", number: 16, label: "گزارش فعالیت و لاگ سیستم", group: "reliability" },
-  { id: "weekly_reports", number: 17, label: "گزارش هفتگی عملکرد ربات", group: "reliability" },
-  { id: "monitoring", number: 18, label: "مصرف مدل و Failover", group: "reliability" },
-  { id: "security", number: 19, label: "احراز هویت و امنیت ربات", group: "reliability" },
+  { id: "models", number: 4, label: "مدل‌ها و زنجیره جایگزینی", group: "ai" },
+  { id: "model_audit", number: 5, label: "ممیزی و پاکسازی مدل‌ها", group: "ai" },
+  { id: "test_center", number: 6, label: "مرکز تست ۳سطحی AI", group: "ai" },
+  { id: "task_routing", number: 7, label: "مسیریابی وظایف و امتیازدهی", group: "ai" },
+  { id: "api_keys", number: 8, label: "مدیریت کلیدهای API و توکن", group: "ai" },
+  { id: "generation_settings", number: 9, label: "تنظیمات تولید مقاله", group: "editorial" },
+  { id: "prompts", number: 10, label: "پرامپت جامع تحریریه", group: "editorial" },
+  { id: "topics", number: 11, label: "توزیع موضوعات و دسته‌ها", group: "editorial" },
+  { id: "schedule", number: 12, label: "زمان‌بندی انتشار و تقویم", group: "editorial" },
+  { id: "generate", number: 13, label: "تولید دستی مقاله", group: "pipeline" },
+  { id: "articles", number: 14, label: "تاریخچه مقالات", group: "pipeline" },
+  { id: "duplicates", number: 15, label: "تشخیص تکراری ۱۰لایه", group: "pipeline" },
+  { id: "quality", number: 16, label: "کنترل و ارزیابی کیفیت", group: "pipeline" },
+  { id: "research", number: 17, label: "پژوهش و منابع علمی", group: "pipeline" },
+  { id: "queue", number: 18, label: "مدیریت صف و خطاهای ناموفق", group: "reliability" },
+  { id: "activity_logs", number: 19, label: "گزارش فعالیت و لاگ سیستم", group: "reliability" },
+  { id: "weekly_reports", number: 20, label: "گزارش هفتگی عملکرد ربات", group: "reliability" },
+  { id: "monitoring", number: 21, label: "مصرف مدل و Failover", group: "reliability" },
+  { id: "security", number: 22, label: "احراز هویت و امنیت ربات", group: "reliability" },
 ];
 
 export const SECTION_GROUPS: Array<{ id: AutomationSubTab | string; group: string; title: string }> = [
   { id: "g1", group: "control", title: "پایش کلی و اتصال نویسنده" },
-  { id: "g2", group: "ai", title: "موتور AI و کلیدها" },
+  { id: "g2", group: "ai", title: "موتور AI، ممیزی و تست" },
   { id: "g3", group: "editorial", title: "راهبرد تحریریه" },
   { id: "g4", group: "pipeline", title: "تولید، پژوهش و کیفیت" },
   { id: "g5", group: "reliability", title: "لاگ‌ها، گزارش هفتگی و امنیت" },
 ];
 
 export const TASK_TYPE_LABELS: Record<string, { label: string; desc: string }> = {
-  topic_planning: { label: "برنامه‌ریزی موضوع (Topic Planning)", desc: "پیشنهاد موضوع بالینی جدید و کوئری انگلیسی پژوهش" },
-  research_synthesis: { label: "تلفیق شواهد علمی (Research Synthesis)", desc: "استخراج یافته‌های تاییدشده و محدودیت‌ها از منابع" },
-  article_outlining: { label: "طراحی ساختار مقاله (Outlining)", desc: "چیدمان سلسله‌مراتبی تیترهای آموزشی و سئو" },
-  article_writing: { label: "نگارش کامل مقاله (Article Writing)", desc: "تولید متن علمی فارسی استاندارد با ساختار بلوکی دنتالفای" },
-  article_editing: { label: "بازنویسی و اصلاح خودکار (Editing)", desc: "ارتقای کیفیت مقالات زیر حد نصاب پیش از ارسال" },
-  quality_evaluation: { label: "ارزیابی کیفیت ۸بعدی (Quality Eval)", desc: "نمره‌دهی ساختاریافته دقت علمی، وضوح و سئو" },
-  medical_evidence_review: { label: "بازبینی شواهد و ایمنی بالینی", desc: "انطباق ادعاهای بالینی با استنادهای تاییدشده" },
-  seo_metadata: { label: "سئو و متادیتا (SEO Metadata)", desc: "عنوان سئو، متا دیسکریپشن، اسلاگ و کلیدواژه‌ها" },
-  category_classification: { label: "طبقه‌بندی موضوعی (Classification)", desc: "تطبیق موضوع با دسته‌بندی‌های رسمی دنتالفای" },
+  topic_selection: { label: "انتخاب موضوع (Topic Selection)", desc: "پیشنهاد موضوع بالینی جدید و کوئری انگلیسی پژوهش" },
+  research: { label: "تلفیق پژوهش علمی (Research)", desc: "استخراج یافته‌های تاییدشده و محدودیت‌ها از منابع" },
+  article_outline: { label: "طراحی ساختار مقاله (Outline)", desc: "چیدمان سلسله‌مراتبی تیترهای آموزشی و سئو" },
+  article_drafting: { label: "نگارش مقاله (Article Drafting)", desc: "تولید متن علمی فارسی استاندارد با ساختار بلوکی دنتالفای" },
+  article_expansion: { label: "توسعه و بسط بخش‌ها (Expansion)", desc: "غنی‌سازی عمق علمی و جزئیات بالینی بخش‌های مقاله" },
+  article_rewriting: { label: "بازنویسی و اصلاح خودکار (Rewriting)", desc: "ارتقای کیفیت مقالات زیر حد نصاب پیش از ارسال" },
+  seo_optimization: { label: "بهینه‌سازی سئو (SEO Optimization)", desc: "عنوان سئو، متا دیسکریپشن، اسلاگ و کلیدواژه‌ها" },
+  title_generation: { label: "تولید عنوان (Title Generation)", desc: "عنوان علمی دقیق، جذاب و استاندارد برای سئو" },
+  meta_description: { label: "تولید متا دیسکریپشن (Meta Description)", desc: "خلاصه استاندارد موتورهای جستجو به زبان فارسی" },
+  faq_generation: { label: "تولید سوالات متداول (FAQ Generation)", desc: "پرسش و پاسخ‌های بالینی کاربردی برای بیماران و دانشجویان" },
+  content_review: { label: "بازبینی جامع محتوا (Content Review)", desc: "ارزیابی ۸بعدی کیفیت علمی، وضوح و ساختار" },
+  fact_checking: { label: "راستی‌آزمایی علمی (Fact Checking)", desc: "انطباق گزاره‌ها با یافته‌های معتبر دندانپزشکی" },
+  medical_accuracy_review: { label: "بازبینی دقت بالینی (Medical Review)", desc: "انطباق ادعاهای بالینی با ایمنی بیمار و شواهد" },
+  persian_language_review: { label: "بازبینی زبان فارسی (Persian Review)", desc: "کنترل فصاحت، نگارش معیار و اصطلاحات تخصصی فارسی" },
   duplicate_detection: { label: "تشخیص تشابه معنایی (Dedupe)", desc: "مقایسه مفهومی موضوع برای جلوگیری از هم‌پوشانی" },
+  category_classification: { label: "طبقه‌بندی موضوعی (Classification)", desc: "تطبیق موضوع با دسته‌بندی‌های رسمی دنتالفای" },
   reference_validation: { label: "راستی‌آزمایی استنادها (Citations)", desc: "انطباق رفرنس‌ها با DOI و PMID واقعی" },
+  quality_evaluation: { label: "ارزیابی کیفیت ۸بعدی (Quality Eval)", desc: "نمره‌دهی ساختاریافته دقت علمی، وضوح و سئو" },
+  final_article_validation: { label: "تایید نهایی پیش از انتشار (Final Validation)", desc: "کنترل نهایی تمام بلوک‌ها، متادیتا و سیاست‌های تحریریه" },
+  // Legacy alias keys
+  topic_planning: { label: "برنامه‌ریزی موضوع (Topic Planning)", desc: "معادل legacy انتخاب موضوع" },
+  research_synthesis: { label: "تلفیق شواهد علمی (Research Synthesis)", desc: "معادل legacy پژوهش علمی" },
+  article_outlining: { label: "طراحی ساختار مقاله (Outlining)", desc: "معادل legacy طراحی ساختار" },
+  article_writing: { label: "نگارش کامل مقاله (Article Writing)", desc: "معادل legacy نگارش مقاله" },
+  article_editing: { label: "بازنویسی و اصلاح خودکار (Editing)", desc: "معادل legacy بازنویسی مقاله" },
+  medical_evidence_review: { label: "بازبینی شواهد و ایمنی بالینی", desc: "معادل legacy بازبینی دقت بالینی" },
+  seo_metadata: { label: "سئو و متادیتا (SEO Metadata)", desc: "معادل legacy بهینه‌سازی سئو" },
+};
+
+export type BadgeTone = "emerald" | "indigo" | "amber" | "rose" | "slate";
+
+export const AUDIT_CLASSIFICATION_META: Record<string, { label: string; tone: BadgeTone }> = {
+  VERIFIED_HEALTHY: { label: "سالم و تاییدشده", tone: "emerald" },
+  HEALTHY_BUT_UNTESTED_FOR_SOME_TASKS: { label: "سالم (برخی وظایف تست‌نشده)", tone: "indigo" },
+  DEGRADED: { label: "ناپایدار / افت عملکرد", tone: "amber" },
+  TEMPORARILY_UNAVAILABLE: { label: "موقتاً خارج از دسترس", tone: "amber" },
+  RATE_LIMITED: { label: "محدودیت نرخ (429)", tone: "amber" },
+  QUOTA_EXHAUSTED: { label: "اتمام سهمیه / اعتبار", tone: "rose" },
+  AUTHENTICATION_FAILED: { label: "خطای احراز هویت کلید", tone: "rose" },
+  MODEL_NOT_FOUND: { label: "یافت نشد (404)", tone: "rose" },
+  MODEL_DEPRECATED: { label: "منسوخ‌شده", tone: "rose" },
+  MODEL_UNSUPPORTED: { label: "پشتیبانی‌نشده", tone: "rose" },
+  MODEL_INCOMPATIBLE: { label: "ناسازگار با وظایف", tone: "rose" },
+  MODEL_DUPLICATE: { label: "تکراری", tone: "slate" },
+  INVALID_CONFIGURATION: { label: "پیکربندی نامعتبر", tone: "rose" },
+  UNKNOWN: { label: "نامشخص / نیازمند تست", tone: "slate" },
+};
+
+export const TEST_STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
+  PASSED: { label: "موفق (PASSED)", tone: "emerald" },
+  PARTIALLY_PASSED: { label: "موفق نسبی", tone: "amber" },
+  FAILED: { label: "ناموفق", tone: "rose" },
+  UNSUPPORTED: { label: "پشتیبانی‌نشده", tone: "slate" },
+  RATE_LIMITED: { label: "محدودیت نرخ", tone: "amber" },
+  QUOTA_EXHAUSTED: { label: "اتمام سهمیه", tone: "rose" },
+  SKIPPED: { label: "ردشده / کش", tone: "slate" },
+  NOT_TESTED: { label: "تست‌نشده", tone: "slate" },
+};
+
+export const HEALTH_STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
+  healthy: { label: "سالم", tone: "emerald" },
+  degraded: { label: "افت عملکرد", tone: "amber" },
+  rate_limited: { label: "محدودیت نرخ", tone: "amber" },
+  cooldown: { label: "دوره انتظار", tone: "amber" },
+  quota_exhausted: { label: "اتمام سهمیه", tone: "rose" },
+  unavailable: { label: "خارج از دسترس", tone: "rose" },
+  temporarily_unavailable: { label: "موقتاً ناموجود", tone: "rose" },
+  deprecated: { label: "منسوخ / حذف‌شده", tone: "rose" },
+  auth_failed: { label: "خطای کلید", tone: "rose" },
+  invalid_config: { label: "تنظیم نامعتبر", tone: "rose" },
+  unknown: { label: "تست‌نشده", tone: "slate" },
+};
+
+export const QUOTA_STATE_META: Record<string, { label: string; tone: BadgeTone }> = {
+  AVAILABLE: { label: "آماده", tone: "emerald" },
+  RATE_LIMITED: { label: "محدودیت نرخ", tone: "amber" },
+  QUOTA_EXHAUSTED: { label: "سهمیه تمام", tone: "rose" },
+  RESET_PENDING: { label: "در انتظار بازیابی", tone: "amber" },
+  UNKNOWN: { label: "نامشخص", tone: "slate" },
 };
 
 export const JOB_STATUS_LABELS: Record<string, { label: string; tone: "indigo" | "emerald" | "amber" | "rose" | "slate" }> = {
@@ -90,7 +164,29 @@ export const JOB_STATUS_LABELS: Record<string, { label: string; tone: "indigo" |
   waiting_for_provider: { label: "منتظر مدل/سهمیه", tone: "amber" },
   paused: { label: "متوقف‌شده", tone: "slate" },
   failed: { label: "ناموفق", tone: "rose" },
+  failed_quality_threshold: { label: "نیاز به ارتقای کیفیت", tone: "amber" },
   cancelled: { label: "لغوشده", tone: "slate" },
+};
+
+export const STEP_EXECUTION_TYPE_LABELS: Record<string, string> = {
+  ai_model: "مدل هوش مصنوعی (AI)",
+  external_research_api: "جستجوی APIهای علمی (PubMed / Europe PMC / Crossref / OpenAlex)",
+  local_evaluation: "ارزیابی منطقی و قوانین داخلی",
+  dentalfy_api: "ارتباط با API دنتالفای",
+  database_io: "پردازش و ذخیره‌سازی دیتابیس",
+  pending: "در انتظار تخصیص",
+};
+
+export const STEP_EXECUTION_STATE_META: Record<string, { label: string; tone: BadgeTone }> = {
+  waiting: { label: "در انتظار شروع", tone: "slate" },
+  queued: { label: "در صف ادامه", tone: "indigo" },
+  running: { label: "در حال اجرا", tone: "indigo" },
+  waiting_for_provider: { label: "منتظر پاسخ ارائه‌دهنده AI", tone: "amber" },
+  waiting_for_db: { label: "منتظر عملیات دیتابیس", tone: "indigo" },
+  retrying: { label: "تلاش مجدد / Failover", tone: "amber" },
+  recoverable_failure: { label: "خطای قابل بازیابی", tone: "amber" },
+  permanently_failed: { label: "خطای دائمی", tone: "rose" },
+  completed: { label: "تکمیل‌شده", tone: "emerald" },
 };
 
 let inMemorySessionToken = "";

@@ -1,3 +1,4 @@
+import { normalizeTaskKey } from "../ai/tasks.ts";
 import type { D1DatabaseLike, TaskType } from "../types.ts";
 
 /**
@@ -44,11 +45,12 @@ export async function getActiveMasterPrompt(db: D1DatabaseLike): Promise<PromptV
 
 export async function composeLayeredSystemPrompt(params: {
   db: D1DatabaseLike;
-  taskType: TaskType;
+  taskType: TaskType | string;
   categoryInstructions?: string;
   articleInstructions?: string;
   taskInstructions?: string;
 }): Promise<string> {
+  const canonicalTask = normalizeTaskKey(params.taskType);
   const active = await getActiveMasterPrompt(params.db);
   const layers: string[] = [
     NON_EDITABLE_SYSTEM_SAFETY_RULES,
@@ -62,7 +64,8 @@ export async function composeLayeredSystemPrompt(params: {
     layers.push(`[LAYER 4 — ARTICLE-SPECIFIC INSTRUCTIONS]\n${params.articleInstructions.trim()}`);
   }
   if (params.taskInstructions?.trim()) {
-    layers.push(`[LAYER 5 — TASK-SPECIFIC INSTRUCTIONS (${params.taskType})]\n${params.taskInstructions.trim()}`);
+    const taskLabel = canonicalTask === params.taskType ? canonicalTask : `${params.taskType} -> ${canonicalTask}`;
+    layers.push(`[LAYER 5 — TASK-SPECIFIC INSTRUCTIONS (${taskLabel})]\n${params.taskInstructions.trim()}`);
   }
   return layers.join("\n\n");
 }
