@@ -1,6 +1,6 @@
 import type { CanonicalTaskType, D1DatabaseLike, ProviderHealthStatus, ProviderProtocol } from "../types.ts";
-import { getAiOrchestrationConfig, hasTable, type AiScoringWeights } from "./config.ts";
-import { evaluateModelAttemptGate } from "./health.ts";
+import { getAiOrchestrationConfig, hasTable, hasColumn, type AiScoringWeights } from "./config.ts";
+import { evaluateModelAttemptGate, sanitizeIncorrectProviderCooldowns } from "./health.ts";
 import { getTaskLookupKeys, getTaskSpecification } from "./tasks.ts";
 
 export interface ScoredModelCandidate {
@@ -46,6 +46,11 @@ export interface RejectedCandidateInfo {
   reasonCode: string;
   reasonDetail: string;
   nextRetryAt: string | null;
+  rejectionScope?: "provider" | "model" | "task";
+  originalErrorCategory?: string | null;
+  cooldownExpiry?: string | null;
+  sourceEvent?: string | null;
+  isPermanent?: boolean;
 }
 
 export interface ModelSelectionPlan {
@@ -103,7 +108,10 @@ export async function selectModelCandidatesForTask(
   const lookupKeys = getTaskLookupKeys(spec.canonicalKey);
   const nowIso = (options?.now || new Date()).toISOString();
 
-  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg] = await Promise.all([
+  // Safely auto-heal any provider mistakenly placed in cooldown by a model-specific failure
+  await sanitizeIncorrectProviderCooldowns(db);
+
+  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasTextOutputCol] = await Promise.all([
     db.prepare("SELECT free_only_mode, allow_paid_fallback FROM automation_settings WHERE id = 'default'").first<{
       free_only_mode: number;
       allow_paid_fallback: number;
@@ -112,6 +120,7 @@ export async function selectModelCandidatesForTask(
     hasTable(db, "model_health"),
     hasTable(db, "model_task_compatibility"),
     hasTable(db, "ai_task_configs"),
+    hasColumn(db, "provider_models", "supports_text_output"),
   ]);
 
   const freeOnlyMode = settings ? Boolean(settings.free_only_mode) : true;
@@ -160,6 +169,8 @@ export async function selectModelCandidatesForTask(
           reasonCode: "TASK_DISABLED",
           reasonDetail: `وظیفه ${spec.canonicalKey} توسط مدیر غیرفعال شده است.`,
           nextRetryAt: null,
+          rejectionScope: "task",
+          isPermanent: true,
         },
       ],
       earliestRetryAt: null,
@@ -189,11 +200,14 @@ export async function selectModelCandidatesForTask(
          pm.context_window as contextWindow,
          pm.supports_json as supportsJson,
          pm.supports_embeddings as supportsEmbeddings,
+         ${hasTextOutputCol ? "pm.supports_text_output as supportsTextOutput," : "1 as supportsTextOutput,"}
          pm.is_free_tier as isFreeTier,
          COALESCE(pm.is_enabled, 1) as modelEnabled,
          COALESCE(ph.status, 'unknown') as providerHealthStatus,
          ph.cooldown_until as providerCooldownUntil,
-         ph.updated_at as providerHealthUpdatedAt
+         ph.updated_at as providerHealthUpdatedAt,
+         ph.last_error_message as providerLastError,
+         ph.last_error_code as providerLastErrorCode
        FROM task_model_routes r
        JOIN providers p ON p.id = r.provider_id
        LEFT JOIN provider_models pm ON pm.provider_id = r.provider_id AND pm.model_id = r.model_id
@@ -228,11 +242,14 @@ export async function selectModelCandidatesForTask(
                pm.context_window as contextWindow,
                pm.supports_json as supportsJson,
                pm.supports_embeddings as supportsEmbeddings,
+               ${hasTextOutputCol ? "pm.supports_text_output as supportsTextOutput," : "1 as supportsTextOutput,"}
                pm.is_free_tier as isFreeTier,
                pm.is_enabled as modelEnabled,
                COALESCE(ph.status, 'unknown') as providerHealthStatus,
                ph.cooldown_until as providerCooldownUntil,
-               ph.updated_at as providerHealthUpdatedAt
+               ph.updated_at as providerHealthUpdatedAt,
+               ph.last_error_message as providerLastError,
+               ph.last_error_code as providerLastErrorCode
              FROM provider_models pm
              JOIN providers p ON p.id = pm.provider_id
              LEFT JOIN provider_health ph ON ph.provider_id = pm.provider_id`
@@ -303,6 +320,7 @@ export async function selectModelCandidatesForTask(
     const mh = healthMap.get(key);
     const compat = compatMap.get(key);
     const usage = usageMap.get(key);
+    const lowerModel = String(r.modelId).toLowerCase();
 
     if (options?.excludeKeys?.has(key)) {
       rejectedCandidates.push({
@@ -312,6 +330,8 @@ export async function selectModelCandidatesForTask(
         reasonCode: "ALREADY_TRIED_IN_JOB",
         reasonDetail: "این مدل قبلاً در همین اجرا خطا داده و موقتاً کنار گذاشته شد",
         nextRetryAt: null,
+        rejectionScope: "model",
+        isPermanent: false,
       });
       continue;
     }
@@ -325,12 +345,32 @@ export async function selectModelCandidatesForTask(
         reasonCode: "MISSING_KEY",
         reasonDetail: "کلید API برای این ارائه‌دهنده ثبت نشده است",
         nextRetryAt: null,
+        rejectionScope: "provider",
+        originalErrorCategory: "auth_invalid",
+        isPermanent: true,
+      });
+      continue;
+    }
+
+    // Output modality check: text/editorial tasks require supportsTextOutput !== 0 and not TTS/Audio-only
+    const isKnownAudioOrTts = lowerModel.includes("tts") || (lowerModel.includes("audio") && !lowerModel.includes("audio-in"));
+    if (r.supportsTextOutput === 0 || isKnownAudioOrTts) {
+      rejectedCandidates.push({
+        providerId: String(r.providerId),
+        providerName: String(r.providerName),
+        modelId: String(r.modelId),
+        reasonCode: "INCOMPATIBLE_OUTPUT_MODALITY",
+        reasonDetail: "مدل فاقد پشتیبانی از خروجی متنی (Text Output) برای این وظیفه است",
+        nextRetryAt: null,
+        rejectionScope: "model",
+        originalErrorCategory: "incompatible_output_modality",
+        isPermanent: true,
       });
       continue;
     }
 
     // Embedding-only models cannot perform text/editorial tasks
-    if (r.supportsEmbeddings === 1 && !String(r.modelId).toLowerCase().includes("gemini")) {
+    if (r.supportsEmbeddings === 1 && !lowerModel.includes("gemini")) {
       rejectedCandidates.push({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
@@ -338,12 +378,16 @@ export async function selectModelCandidatesForTask(
         reasonCode: "EMBEDDING_ONLY_MODEL",
         reasonDetail: "مدل صرفاً مخصوص بردارهای Embedding است",
         nextRetryAt: null,
+        rejectionScope: "model",
+        isPermanent: true,
       });
       continue;
     }
 
-    // Structured JSON capability gate when model explicitly lacks JSON support
-    if (spec.requiresJson && r.supportsJson === 0) {
+    // Structured JSON capability gate: when spec requires JSON, model must support JSON mode
+    // (Note: Gemma on Gemini API does not support responseMimeType="application/json")
+    const isGemmaGemini = r.protocol === "gemini" && lowerModel.includes("gemma");
+    if (spec.requiresJson && (r.supportsJson === 0 || isGemmaGemini)) {
       rejectedCandidates.push({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
@@ -351,6 +395,9 @@ export async function selectModelCandidatesForTask(
         reasonCode: "NO_JSON_SUPPORT",
         reasonDetail: `مدل برای وظیفه ساختاریافته ${spec.canonicalKey} فاقد پشتیبانی JSON است`,
         nextRetryAt: null,
+        rejectionScope: "model",
+        originalErrorCategory: "unsupported_parameter",
+        isPermanent: true,
       });
       continue;
     }
@@ -367,6 +414,8 @@ export async function selectModelCandidatesForTask(
           reasonCode: "PAID_BLOCKED_FREE_ONLY",
           reasonDetail: "در حالت فقط رایگان (Free-Only Mode) مدل غیررایگان مسدود شده است",
           nextRetryAt: null,
+          rejectionScope: "model",
+          isPermanent: true,
         });
         continue;
       }
@@ -382,6 +431,8 @@ export async function selectModelCandidatesForTask(
         reasonCode: "CONTEXT_TOO_SMALL",
         reasonDetail: `پنجره کانتکست (${contextWindow}) از حداقل مورد نیاز (${spec.minContextWindow}) کمتر است`,
         nextRetryAt: null,
+        rejectionScope: "model",
+        isPermanent: true,
       });
       continue;
     }
@@ -396,6 +447,9 @@ export async function selectModelCandidatesForTask(
         reasonCode: "INCOMPATIBLE_TASK",
         reasonDetail: `مدل برای وظیفه ${spec.canonicalKey} ناسازگار ارزیابی شده (${compatStatus})`,
         nextRetryAt: null,
+        rejectionScope: "task",
+        originalErrorCategory: compat?.last_error_category || "unsupported_parameter",
+        isPermanent: true,
       });
       continue;
     }
@@ -409,6 +463,8 @@ export async function selectModelCandidatesForTask(
         reasonCode: "DUPLICATE_MODEL",
         reasonDetail: `مدل تکراری (همتا با ${mh.duplicate_of || "مدل اصلی"})`,
         nextRetryAt: null,
+        rejectionScope: "model",
+        isPermanent: true,
       });
       continue;
     }
@@ -421,6 +477,7 @@ export async function selectModelCandidatesForTask(
       providerHealthStatus: r.providerHealthStatus,
       providerCooldownUntil: r.providerCooldownUntil,
       providerHealthUpdatedAt: r.providerHealthUpdatedAt,
+      providerLastError: r.providerLastError,
       modelHealthStatus: mh?.health_status,
       modelCircuitState: mh?.circuit_state,
       modelQuotaState: mh?.quota_state,
@@ -442,6 +499,11 @@ export async function selectModelCandidatesForTask(
         reasonCode: gate.reasonCode || "UNHEALTHY",
         reasonDetail: gate.reasonDetail || "مدل در شرایط سلامت مناسب نیست",
         nextRetryAt: gate.nextRetryAt || null,
+        rejectionScope: gate.rejectionScope || "model",
+        originalErrorCategory: gate.originalErrorCategory || null,
+        cooldownExpiry: gate.cooldownExpiry || null,
+        sourceEvent: gate.sourceEvent || null,
+        isPermanent: gate.isPermanent ?? false,
       });
       continue;
     }

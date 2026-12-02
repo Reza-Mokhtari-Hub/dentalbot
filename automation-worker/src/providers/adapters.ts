@@ -249,6 +249,17 @@ export function classifyHttpError(
     };
   }
 
+  if (lower.includes("modality") || lower.includes("response modalities") || lower.includes("not supported by the model")) {
+    return {
+      category: "incompatible_output_modality",
+      httpStatus,
+      retryable: false,
+      skipModelImmediately: true,
+      retryAfterSeconds: null,
+      message: message || "Model output modality incompatible with task",
+    };
+  }
+
   if (httpStatus === 400 || httpStatus === 422) {
     return {
       category: "invalid_request",
@@ -451,18 +462,40 @@ export class GeminiAdapter implements AIProviderAdapter {
       if (!supportsGen && !supportsEmbed) continue;
 
       const lower = modelId.toLowerCase();
+      const isTts = lower.includes("tts") || lower.includes("audio");
+      const isImageGen = lower.includes("image") || lower.includes("imagen");
+      const isEmbed = supportsEmbed;
+      const isGemma = lower.includes("gemma");
+      const supportsTextOutput = !isTts && !isImageGen && !isEmbed;
+      const supportsAudioOutput = isTts;
+      const supportsImageOutput = isImageGen;
+      const modelPurpose = isTts
+        ? "text_to_speech"
+        : isImageGen
+          ? "image_generation"
+          : isEmbed
+            ? "embeddings"
+            : isGemma
+              ? "open_weights_text"
+              : "general_text";
+      const outputModalities = isTts ? ["audio"] : isImageGen ? ["text", "image"] : isEmbed ? ["embedding"] : ["text"];
+
       normalized.push({
         modelId,
         displayName: String(m.displayName || modelId),
         contextWindow: typeof m.inputTokenLimit === "number" ? m.inputTokenLimit : null,
         maxOutputTokens: typeof m.outputTokenLimit === "number" ? m.outputTokenLimit : null,
         inputModalities: lower.includes("vision") || lower.includes("gemini-2") || lower.includes("gemini-3") || lower.includes("gemini-4") ? ["text", "image"] : ["text"],
-        outputModalities: lower.includes("image") ? ["text", "image"] : ["text"],
-        supportsJson: supportsGen ? true : null,
-        supportsTools: supportsGen ? true : null,
+        outputModalities,
+        supportsJson: supportsGen && supportsTextOutput && !isGemma ? true : false,
+        supportsTools: supportsGen && !isGemma ? true : false,
         supportsReasoning: typeof m.thinking === "boolean" ? m.thinking : lower.includes("pro") || lower.includes("neon") || lower.includes("carbon") || lower.includes("hydrogen") ? true : null,
         supportsVision: lower.includes("gemini-3") || lower.includes("gemini-4") || lower.includes("gemini-2.5") ? true : null,
         supportsEmbeddings: supportsEmbed,
+        supportsTextOutput,
+        supportsAudioOutput,
+        supportsImageOutput,
+        modelPurpose,
         isFreeTier: this.config.billingTier === "free_tier" && !lower.includes("carbon") && !lower.includes("neon") && !lower.includes("argon") ? true : null,
         pricingSummary: "Unknown (check ai.google.dev/pricing)",
       });
@@ -506,6 +539,7 @@ export class GeminiAdapter implements AIProviderAdapter {
       const models = await this.listModels();
       const targetModel =
         (modelId && models.find((m) => m.modelId === modelId)?.modelId) ||
+        models.find((m) => m.supportsTextOutput && !m.supportsEmbeddings)?.modelId ||
         models.find((m) => !m.supportsEmbeddings)?.modelId ||
         modelId;
       if (!targetModel) {
@@ -859,7 +893,12 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const chosen = modelId || models.find((m) => !m.supportsEmbeddings && (m.isFreeTier !== false))?.modelId || models[0]?.modelId;
+      const chosen =
+        modelId ||
+        models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
+        models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings)?.modelId ||
+        models.find((m) => !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
+        models[0]?.modelId;
       if (!chosen) {
         return { ok: true, latencyMs: Date.now() - start, message: "Authenticated, but model catalog returned empty list" };
       }

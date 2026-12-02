@@ -294,6 +294,10 @@ export interface NormalizedModelInfo {
   supportsReasoning: boolean | null;
   supportsVision: boolean | null;
   supportsEmbeddings: boolean | null;
+  supportsTextOutput?: boolean;
+  supportsAudioOutput?: boolean;
+  supportsImageOutput?: boolean;
+  modelPurpose?: string;
   isFreeTier: boolean | null;
   pricingSummary: string;
 }
@@ -315,6 +319,7 @@ export type FailureCategory =
   | "empty_response"
   | "malformed_json"
   | "invalid_response"
+  | "incompatible_output_modality"
   | "unknown";
 
 export interface ClassifiedProviderError {

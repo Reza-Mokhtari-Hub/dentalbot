@@ -234,7 +234,8 @@ export async function runProviderConnectivityTest(
 
     const disc = await discoverProviderModels(env, providerId, { adapterFactory: options?.adapterFactory });
     const sampleModel =
-      disc.models.find((m) => !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
+      disc.models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
+      disc.models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings)?.modelId ||
       disc.models.find((m) => !m.supportsEmbeddings)?.modelId ||
       null;
 

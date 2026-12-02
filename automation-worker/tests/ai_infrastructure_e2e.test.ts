@@ -60,7 +60,9 @@ const M0001 = fs.readFileSync(new URL("../migrations/0001_init.sql", import.meta
 const M0002 = fs.readFileSync(new URL("../migrations/0002_bot_auth.sql", import.meta.url), "utf8");
 const M0003 = fs.readFileSync(new URL("../migrations/0003_author_logs_weekly.sql", import.meta.url), "utf8");
 const M0004 = fs.readFileSync(new URL("../migrations/0004_ai_orchestration.sql", import.meta.url), "utf8");
-const ALL_MIGRATIONS = `${M0001}\n${M0002}\n${M0003}\n${M0004}`;
+const M0005 = fs.readFileSync(new URL("../migrations/0005_step_execution_visibility.sql", import.meta.url), "utf8");
+const M0006 = fs.readFileSync(new URL("../migrations/0006_model_modalities.sql", import.meta.url), "utf8");
+const ALL_MIGRATIONS = `${M0001}\n${M0002}\n${M0003}\n${M0004}\n${M0005}\n${M0006}`;
 const MASTER_KEY = "e2e-master-encryption-key-32-bytes!!";
 const originalFetch = globalThis.fetch;
 

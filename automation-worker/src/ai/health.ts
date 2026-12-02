@@ -10,14 +10,37 @@ import { hasTable } from "./config.ts";
 
 export interface ModelAttemptGateResult {
   allowed: boolean;
+  rejectionScope?: "provider" | "model" | "task";
   reasonCode?: string;
   reasonDetail?: string;
+  originalErrorCategory?: string | null;
+  cooldownStart?: string | null;
+  cooldownExpiry?: string | null;
+  sourceEvent?: string | null;
+  isPermanent?: boolean;
   asHalfOpenProbe?: boolean;
   nextRetryAt?: string | null;
 }
 
+export function isModelSpecificFailureCategory(category: FailureCategory | string): boolean {
+  return (
+    category === "model_unavailable" ||
+    category === "model_deprecated" ||
+    category === "incompatible_output_modality" ||
+    category === "invalid_request" ||
+    category === "unsupported_parameter" ||
+    category === "malformed_json" ||
+    category === "empty_response" ||
+    category === "invalid_response"
+  );
+}
+
 export function isProviderWideFailureCategory(category: FailureCategory | string): boolean {
   return (
+    category === "rate_limit" ||
+    category === "daily_quota" ||
+    category === "monthly_quota" ||
+    category === "quota_exhausted" ||
     category === "auth_invalid" ||
     category === "credits_exhausted" ||
     category === "server_error" ||
@@ -51,6 +74,8 @@ export function mapFailureToProviderHealthStatus(category: FailureCategory | str
 
 export function mapFailureToModelHealthStatus(category: FailureCategory | string): string {
   switch (category) {
+    case "incompatible_output_modality":
+      return "incompatible";
     case "auth_invalid":
       return "auth_failed";
     case "credits_exhausted":
@@ -81,6 +106,8 @@ export function mapFailureToModelHealthStatus(category: FailureCategory | string
 
 export function mapFailureToAuditClassification(category: FailureCategory | string): AuditClassification {
   switch (category) {
+    case "incompatible_output_modality":
+      return "MODEL_INCOMPATIBLE";
     case "auth_invalid":
       return "AUTHENTICATION_FAILED";
     case "credits_exhausted":
@@ -164,6 +191,7 @@ export function evaluateModelAttemptGate(params: {
   providerHealthStatus: string | null;
   providerCooldownUntil: string | null;
   providerHealthUpdatedAt?: string | null;
+  providerLastError?: string | null;
   modelHealthStatus?: string | null;
   modelCircuitState?: string | null;
   modelQuotaState?: string | null;
@@ -176,34 +204,85 @@ export function evaluateModelAttemptGate(params: {
   hasModelHealthTable: boolean;
 }): ModelAttemptGateResult {
   if (!params.providerEnabled) {
-    return { allowed: false, reasonCode: "PROVIDER_DISABLED", reasonDetail: "ارائه‌دهنده غیرفعال است" };
+    return {
+      allowed: false,
+      rejectionScope: "provider",
+      reasonCode: "PROVIDER_DISABLED",
+      reasonDetail: "ارائه‌دهنده غیرفعال است",
+      isPermanent: true,
+    };
   }
   if (!params.modelEnabled || params.modelIsArchived) {
-    return { allowed: false, reasonCode: "ARCHIVED_OR_DISABLED", reasonDetail: "مدل غیرفعال یا بایگانی شده است" };
+    return {
+      allowed: false,
+      rejectionScope: "model",
+      reasonCode: "ARCHIVED_OR_DISABLED",
+      reasonDetail: "مدل غیرفعال یا بایگانی شده است",
+      isPermanent: true,
+    };
   }
   if (params.modelIsDeprecated || params.modelAuditClassification === "MODEL_DEPRECATED") {
-    return { allowed: false, reasonCode: "MODEL_DEPRECATED", reasonDetail: "مدل منسوخ یا متوقف شده است" };
+    return {
+      allowed: false,
+      rejectionScope: "model",
+      reasonCode: "MODEL_DEPRECATED",
+      reasonDetail: "مدل منسوخ یا متوقف شده است",
+      originalErrorCategory: "model_deprecated",
+      isPermanent: true,
+    };
   }
-  if (params.modelAuditClassification === "MODEL_NOT_FOUND") {
-    return { allowed: false, reasonCode: "MODEL_NOT_FOUND", reasonDetail: "مدل در سرور ارائه‌دهنده یافت نشد (404)" };
+  if (params.modelAuditClassification === "MODEL_NOT_FOUND" || params.modelHealthStatus === "unavailable") {
+    return {
+      allowed: false,
+      rejectionScope: "model",
+      reasonCode: "MODEL_UNAVAILABLE",
+      reasonDetail: "مدل در سرور ارائه‌دهنده یافت نشد (404)",
+      originalErrorCategory: "model_unavailable",
+      isPermanent: true,
+    };
   }
   if (params.modelAuditClassification === "INVALID_CONFIGURATION") {
-    return { allowed: false, reasonCode: "INVALID_CONFIGURATION", reasonDetail: "پیکربندی مدل یا ارائه‌دهنده نامعتبر است" };
+    return {
+      allowed: false,
+      rejectionScope: "provider",
+      reasonCode: "INVALID_CONFIGURATION",
+      reasonDetail: "پیکربندی مدل یا ارائه‌دهنده نامعتبر است",
+      isPermanent: true,
+    };
   }
 
   // Provider-wide hard blocks
   if (params.providerHealthStatus === "invalid_api_key" || params.modelHealthStatus === "auth_failed") {
-    return { allowed: false, reasonCode: "AUTH_INVALID", reasonDetail: "کلید API نامعتبر است" };
+    return {
+      allowed: false,
+      rejectionScope: "provider",
+      reasonCode: "PROVIDER_AUTHENTICATION_FAILED",
+      reasonDetail: "کلید API ارائه‌دهنده نامعتبر است",
+      originalErrorCategory: "auth_invalid",
+      sourceEvent: params.providerLastError || "Authentication failed",
+      isPermanent: true,
+    };
   }
   if (params.providerHealthStatus === "disabled") {
-    return { allowed: false, reasonCode: "PROVIDER_DISABLED", reasonDetail: "سلامت ارائه‌دهنده غیرفعال است" };
+    return {
+      allowed: false,
+      rejectionScope: "provider",
+      reasonCode: "PROVIDER_DISABLED",
+      reasonDetail: "سلامت ارائه‌دهنده غیرفعال است",
+      isPermanent: true,
+    };
   }
   if (params.providerHealthStatus === "credits_exhausted") {
     return {
       allowed: false,
-      reasonCode: "CREDITS_EXHAUSTED",
+      rejectionScope: "provider",
+      reasonCode: "PROVIDER_CREDITS_EXHAUSTED",
       reasonDetail: "اعتبار مالی ارائه‌دهنده به پایان رسیده است",
+      originalErrorCategory: "credits_exhausted",
+      sourceEvent: params.providerLastError || "Billing/Credits exhausted",
       nextRetryAt: params.providerCooldownUntil || null,
+      cooldownExpiry: params.providerCooldownUntil || null,
+      isPermanent: false,
     };
   }
 
@@ -218,15 +297,40 @@ export function evaluateModelAttemptGate(params: {
     return { allowed: true };
   }
 
-  // Provider-wide temporary cooldown (only if no model_health table OR provider-wide error like rate/quota/network)
+  // Provider-wide temporary cooldown (ONLY for genuine provider-wide rate/quota/network events)
   if (params.providerCooldownUntil && params.providerCooldownUntil > params.nowIso) {
     const provStatus = params.providerHealthStatus || "";
-    const isModelOnlyLegacy = provStatus === "model_unavailable" && params.hasModelHealthTable;
-    if (!isModelOnlyLegacy) {
+    const lastErr = (params.providerLastError || "").toLowerCase();
+    const isModelSpecificError =
+      params.hasModelHealthTable &&
+      (provStatus === "model_unavailable" ||
+        lastErr.includes("modality") ||
+        lastErr.includes("modalities") ||
+        lastErr.includes("not supported by the model") ||
+        lastErr.includes("system instruction") ||
+        lastErr.includes("model not found") ||
+        lastErr.includes("unsupported model") ||
+        lastErr.includes("does not exist"));
+
+    if (!isModelSpecificError) {
+      const isRate = provStatus === "rate_limited" || lastErr.includes("rate limit") || lastErr.includes("429");
+      const isQuota = provStatus === "quota_exhausted" || lastErr.includes("quota") || lastErr.includes("resource_exhausted");
+      const reasonCode = isRate
+        ? "PROVIDER_RATE_LIMITED"
+        : isQuota
+          ? "PROVIDER_QUOTA_EXHAUSTED"
+          : provStatus === "invalid_api_key"
+            ? "PROVIDER_AUTHENTICATION_FAILED"
+            : "PROVIDER_COOLDOWN";
       return {
         allowed: false,
-        reasonCode: provStatus === "quota_exhausted" ? "QUOTA_EXHAUSTED" : provStatus === "rate_limited" ? "RATE_LIMITED" : "PROVIDER_COOLDOWN",
-        reasonDetail: `ارائه‌دهنده تا ${params.providerCooldownUntil} در دوره انتظار است`,
+        rejectionScope: "provider",
+        reasonCode,
+        reasonDetail: `ارائه‌دهنده تا ${params.providerCooldownUntil} در دوره انتظار است (${isRate ? "محدودیت نرخ درخواست" : isQuota ? "اتمام سهمیه" : "انتظار بازیابی"})`,
+        cooldownExpiry: params.providerCooldownUntil,
+        sourceEvent: params.providerLastError || `Provider status: ${provStatus}`,
+        originalErrorCategory: isRate ? "rate_limit" : isQuota ? "quota_exhausted" : "temporarily_unavailable",
+        isPermanent: false,
         nextRetryAt: params.providerCooldownUntil,
       };
     }
@@ -234,7 +338,14 @@ export function evaluateModelAttemptGate(params: {
 
   // Per-model gate
   if (params.modelAuditClassification === "MODEL_INCOMPATIBLE" && params.modelHealthStatus === "incompatible") {
-    return { allowed: false, reasonCode: "INCOMPATIBLE_MODEL", reasonDetail: "مدل با وظایف استاندارد سازگار نیست" };
+    return {
+      allowed: false,
+      rejectionScope: "model",
+      reasonCode: "MODEL_TASK_INCOMPATIBLE",
+      reasonDetail: "مدل با وظایف استاندارد متنی سازگار نیست",
+      originalErrorCategory: "incompatible_output_modality",
+      isPermanent: true,
+    };
   }
 
   const quotaState = params.modelQuotaState || "UNKNOWN";
@@ -243,8 +354,12 @@ export function evaluateModelAttemptGate(params: {
     if (resetTarget && resetTarget > params.nowIso) {
       return {
         allowed: false,
-        reasonCode: "QUOTA_EXHAUSTED",
+        rejectionScope: "model",
+        reasonCode: "MODEL_COOLDOWN",
         reasonDetail: `سهمیه مدل تا ${resetTarget} تمام شده است`,
+        cooldownExpiry: resetTarget,
+        originalErrorCategory: "quota_exhausted",
+        isPermanent: false,
         nextRetryAt: resetTarget,
       };
     }
@@ -255,8 +370,12 @@ export function evaluateModelAttemptGate(params: {
     if (params.modelCooldownUntil && params.modelCooldownUntil > params.nowIso) {
       return {
         allowed: false,
-        reasonCode: quotaState === "RATE_LIMITED" ? "RATE_LIMITED" : "CIRCUIT_OPEN",
+        rejectionScope: "model",
+        reasonCode: "MODEL_COOLDOWN",
         reasonDetail: `مدار محافظ مدل تا ${params.modelCooldownUntil} باز است`,
+        cooldownExpiry: params.modelCooldownUntil,
+        originalErrorCategory: quotaState === "RATE_LIMITED" ? "rate_limit" : "circuit_open",
+        isPermanent: false,
         nextRetryAt: params.modelCooldownUntil,
       };
     }
@@ -267,8 +386,12 @@ export function evaluateModelAttemptGate(params: {
   if (params.modelCooldownUntil && params.modelCooldownUntil > params.nowIso) {
     return {
       allowed: false,
-      reasonCode: quotaState === "RATE_LIMITED" ? "RATE_LIMITED" : "MODEL_COOLDOWN",
+      rejectionScope: "model",
+      reasonCode: "MODEL_COOLDOWN",
       reasonDetail: `مدل تا ${params.modelCooldownUntil} در انتظار بازیابی است`,
+      cooldownExpiry: params.modelCooldownUntil,
+      originalErrorCategory: quotaState === "RATE_LIMITED" ? "rate_limit" : "model_cooldown",
+      isPermanent: false,
       nextRetryAt: params.modelCooldownUntil,
     };
   }
@@ -407,20 +530,14 @@ export async function recordModelFailure(params: {
   const quotaState = mapFailureToQuotaState(category);
 
   // Model-only errors on full schema must not poison sibling healthy models on the same provider
-  const isModelOnly =
-    hasMh &&
-    (category === "model_unavailable" ||
-      category === "model_deprecated" ||
-      category === "invalid_request" ||
-      category === "unsupported_parameter" ||
-      category === "malformed_json" ||
-      category === "empty_response" ||
-      category === "invalid_response");
+  const isModelOnly = hasMh && isModelSpecificFailureCategory(category);
 
   const provConsec = (prevProv?.consecutive_failures || 0) + 1;
   const provDaily = (prevProv?.daily_failures || 0) + 1;
   const provRate = (prevProv?.rate_limit_events || 0) + (category === "rate_limit" ? 1 : 0);
-  const provStatus = mapFailureToProviderHealthStatus(category);
+  const provStatus = isModelOnly
+    ? (prevProv ? prevProv.status || "healthy" : "healthy")
+    : mapFailureToProviderHealthStatus(category);
   const provCooldownUntil = isModelOnly ? null : cooldownUntil;
 
   await db
@@ -436,9 +553,9 @@ export async function recordModelFailure(params: {
          daily_failures = excluded.daily_failures,
          rate_limit_events = excluded.rate_limit_events,
          cooldown_until = CASE WHEN ? = 1 THEN provider_health.cooldown_until ELSE excluded.cooldown_until END,
-         retry_after_seconds = excluded.retry_after_seconds,
-         last_error_code = excluded.last_error_code,
-         last_error_message = excluded.last_error_message,
+         retry_after_seconds = CASE WHEN ? = 1 THEN provider_health.retry_after_seconds ELSE excluded.retry_after_seconds END,
+         last_error_code = CASE WHEN ? = 1 THEN provider_health.last_error_code ELSE excluded.last_error_code END,
+         last_error_message = CASE WHEN ? = 1 THEN provider_health.last_error_message ELSE excluded.last_error_message END,
          last_checked_at = datetime('now'),
          updated_at = datetime('now')`
     )
@@ -452,6 +569,9 @@ export async function recordModelFailure(params: {
       retryAfterSeconds,
       httpStatus,
       message.slice(0, 400),
+      isModelOnly ? 1 : 0,
+      isModelOnly ? 1 : 0,
+      isModelOnly ? 1 : 0,
       isModelOnly ? 1 : 0,
       isModelOnly ? 1 : 0,
       isModelOnly ? 1 : 0
@@ -558,7 +678,7 @@ export async function resetProviderAndModelHealth(db: D1DatabaseLike, providerId
     .bind(providerId)
     .run();
 
-  if (await hasTable(db, "model_health")) {
+    if (await hasTable(db, "model_health")) {
     await db
       .prepare(
         `UPDATE model_health
@@ -577,4 +697,70 @@ export async function resetProviderAndModelHealth(db: D1DatabaseLike, providerId
       .bind(providerId)
       .run();
   }
+}
+
+/**
+ * Safely recovers providers that were incorrectly put into cooldown by a model-specific failure
+ * (e.g. Gemini TTS 400 INVALID_ARGUMENT response modality mismatch), while strictly preserving
+ * genuine provider-wide rate-limit (429) or quota-exhausted cooldowns.
+ */
+export async function sanitizeIncorrectProviderCooldowns(
+  db: D1DatabaseLike
+): Promise<{ recoveredProviders: string[]; recoveredCount: number }> {
+  const recoveredProviders: string[] = [];
+  try {
+    const rows = await db
+      .prepare(
+        `SELECT provider_id, status, cooldown_until, last_error_message, last_error_code
+         FROM provider_health
+         WHERE cooldown_until IS NOT NULL`
+      )
+      .all<{
+        provider_id: string;
+        status: string;
+        cooldown_until: string;
+        last_error_message: string | null;
+        last_error_code: number | null;
+      }>();
+
+    for (const r of rows.results || []) {
+      const msg = (r.last_error_message || "").toLowerCase();
+      const isModelSpecificError =
+        msg.includes("modality") ||
+        msg.includes("response modalities") ||
+        msg.includes("not supported by the model") ||
+        msg.includes("system instruction is not enabled") ||
+        msg.includes("model not found") ||
+        msg.includes("does not exist") ||
+        msg.includes("unsupported model") ||
+        (r.last_error_code === 400 && !msg.includes("rate") && !msg.includes("quota"));
+
+      const isGenuineQuotaOrRate =
+        r.status === "quota_exhausted" ||
+        r.status === "rate_limited" ||
+        r.last_error_code === 429 ||
+        r.last_error_code === 402 ||
+        msg.includes("quota") ||
+        msg.includes("rate limit") ||
+        msg.includes("resource_exhausted");
+
+      if (isModelSpecificError && !isGenuineQuotaOrRate) {
+        await db
+          .prepare(
+            `UPDATE provider_health
+             SET cooldown_until = NULL,
+                 status = CASE WHEN status = 'temporarily_unavailable' THEN 'healthy' ELSE status END,
+                 consecutive_failures = 0,
+                 updated_at = datetime('now')
+             WHERE provider_id = ?`
+          )
+          .bind(r.provider_id)
+          .run();
+        recoveredProviders.push(r.provider_id);
+      }
+    }
+  } catch {
+    // ignore if table doesn't exist
+  }
+  return { recoveredProviders, recoveredCount: recoveredProviders.length };
 }

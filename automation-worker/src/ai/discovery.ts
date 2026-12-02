@@ -2,7 +2,7 @@ import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import { createProviderAdapter, ProviderApiError } from "../providers/adapters.ts";
 import { decryptSecret, validateHttpsEndpointUrl } from "../security/crypto.ts";
 import type { NormalizedModelInfo, WorkerEnv } from "../types.ts";
-import { hasTable } from "./config.ts";
+import { hasColumn, hasTable } from "./config.ts";
 import { mapFailureToAuditClassification, mapFailureToModelHealthStatus } from "./health.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
 
@@ -45,6 +45,7 @@ export async function discoverProviderModels(
 
   const factory = options?.adapterFactory || createProviderAdapter;
   const hasMh = await hasTable(db, "model_health");
+  const hasModalityCols = await hasColumn(db, "provider_models", "supports_text_output");
 
   const urlCheck = validateHttpsEndpointUrl(String(p.base_url || ""));
   if (!urlCheck.ok) {
@@ -165,47 +166,100 @@ export async function discoverProviderModels(
       else addedCount++;
 
       // IMPORTANT: Preserve manual is_enabled override on existing models!
-      await db
-        .prepare(
-          `INSERT INTO provider_models (
-             id, provider_id, model_id, display_name, context_window, max_output_tokens,
-             input_modalities_json, output_modalities_json, supports_json, supports_tools,
-             supports_reasoning, supports_vision, supports_embeddings, is_free_tier,
-             pricing_summary, is_enabled, health_status, discovered_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', datetime('now'))
-           ON CONFLICT(provider_id, model_id) DO UPDATE SET
-             display_name = excluded.display_name,
-             context_window = COALESCE(excluded.context_window, provider_models.context_window),
-             max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens),
-             input_modalities_json = excluded.input_modalities_json,
-             output_modalities_json = excluded.output_modalities_json,
-             supports_json = COALESCE(excluded.supports_json, provider_models.supports_json),
-             supports_tools = COALESCE(excluded.supports_tools, provider_models.supports_tools),
-             supports_reasoning = COALESCE(excluded.supports_reasoning, provider_models.supports_reasoning),
-             supports_vision = COALESCE(excluded.supports_vision, provider_models.supports_vision),
-             supports_embeddings = COALESCE(excluded.supports_embeddings, provider_models.supports_embeddings),
-             is_free_tier = COALESCE(excluded.is_free_tier, provider_models.is_free_tier),
-             pricing_summary = excluded.pricing_summary,
-             discovered_at = datetime('now')`
-        )
-        .bind(
-          `pm-${providerId}-${m.modelId}`,
-          providerId,
-          m.modelId,
-          m.displayName,
-          m.contextWindow,
-          m.maxOutputTokens,
-          JSON.stringify(m.inputModalities),
-          JSON.stringify(m.outputModalities),
-          m.supportsJson === null ? null : m.supportsJson ? 1 : 0,
-          m.supportsTools === null ? null : m.supportsTools ? 1 : 0,
-          m.supportsReasoning === null ? null : m.supportsReasoning ? 1 : 0,
-          m.supportsVision === null ? null : m.supportsVision ? 1 : 0,
-          m.supportsEmbeddings === null ? null : m.supportsEmbeddings ? 1 : 0,
-          m.isFreeTier === null ? null : m.isFreeTier ? 1 : 0,
-          m.pricingSummary
-        )
-        .run();
+      if (hasModalityCols) {
+        await db
+          .prepare(
+            `INSERT INTO provider_models (
+               id, provider_id, model_id, display_name, context_window, max_output_tokens,
+               input_modalities_json, output_modalities_json, supports_json, supports_tools,
+               supports_reasoning, supports_vision, supports_embeddings, supports_text_output,
+               supports_audio_output, supports_image_output, model_purpose, is_free_tier,
+               pricing_summary, is_enabled, health_status, discovered_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', datetime('now'))
+             ON CONFLICT(provider_id, model_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               context_window = COALESCE(excluded.context_window, provider_models.context_window),
+               max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens),
+               input_modalities_json = excluded.input_modalities_json,
+               output_modalities_json = excluded.output_modalities_json,
+               supports_json = COALESCE(excluded.supports_json, provider_models.supports_json),
+               supports_tools = COALESCE(excluded.supports_tools, provider_models.supports_tools),
+               supports_reasoning = COALESCE(excluded.supports_reasoning, provider_models.supports_reasoning),
+               supports_vision = COALESCE(excluded.supports_vision, provider_models.supports_vision),
+               supports_embeddings = COALESCE(excluded.supports_embeddings, provider_models.supports_embeddings),
+               supports_text_output = COALESCE(excluded.supports_text_output, provider_models.supports_text_output),
+               supports_audio_output = COALESCE(excluded.supports_audio_output, provider_models.supports_audio_output),
+               supports_image_output = COALESCE(excluded.supports_image_output, provider_models.supports_image_output),
+               model_purpose = COALESCE(excluded.model_purpose, provider_models.model_purpose),
+               is_free_tier = COALESCE(excluded.is_free_tier, provider_models.is_free_tier),
+               pricing_summary = excluded.pricing_summary,
+               discovered_at = datetime('now')`
+          )
+          .bind(
+            `pm-${providerId}-${m.modelId}`,
+            providerId,
+            m.modelId,
+            m.displayName,
+            m.contextWindow,
+            m.maxOutputTokens,
+            JSON.stringify(m.inputModalities),
+            JSON.stringify(m.outputModalities),
+            m.supportsJson === null ? null : m.supportsJson ? 1 : 0,
+            m.supportsTools === null ? null : m.supportsTools ? 1 : 0,
+            m.supportsReasoning === null ? null : m.supportsReasoning ? 1 : 0,
+            m.supportsVision === null ? null : m.supportsVision ? 1 : 0,
+            m.supportsEmbeddings === null ? null : m.supportsEmbeddings ? 1 : 0,
+            m.supportsTextOutput === false ? 0 : 1,
+            m.supportsAudioOutput ? 1 : 0,
+            m.supportsImageOutput ? 1 : 0,
+            m.modelPurpose || "general_text",
+            m.isFreeTier === null ? null : m.isFreeTier ? 1 : 0,
+            m.pricingSummary
+          )
+          .run();
+      } else {
+        await db
+          .prepare(
+            `INSERT INTO provider_models (
+               id, provider_id, model_id, display_name, context_window, max_output_tokens,
+               input_modalities_json, output_modalities_json, supports_json, supports_tools,
+               supports_reasoning, supports_vision, supports_embeddings, is_free_tier,
+               pricing_summary, is_enabled, health_status, discovered_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown', datetime('now'))
+             ON CONFLICT(provider_id, model_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               context_window = COALESCE(excluded.context_window, provider_models.context_window),
+               max_output_tokens = COALESCE(excluded.max_output_tokens, provider_models.max_output_tokens),
+               input_modalities_json = excluded.input_modalities_json,
+               output_modalities_json = excluded.output_modalities_json,
+               supports_json = COALESCE(excluded.supports_json, provider_models.supports_json),
+               supports_tools = COALESCE(excluded.supports_tools, provider_models.supports_tools),
+               supports_reasoning = COALESCE(excluded.supports_reasoning, provider_models.supports_reasoning),
+               supports_vision = COALESCE(excluded.supports_vision, provider_models.supports_vision),
+               supports_embeddings = COALESCE(excluded.supports_embeddings, provider_models.supports_embeddings),
+               is_free_tier = COALESCE(excluded.is_free_tier, provider_models.is_free_tier),
+               pricing_summary = excluded.pricing_summary,
+               discovered_at = datetime('now')`
+          )
+          .bind(
+            `pm-${providerId}-${m.modelId}`,
+            providerId,
+            m.modelId,
+            m.displayName,
+            m.contextWindow,
+            m.maxOutputTokens,
+            JSON.stringify(m.inputModalities),
+            JSON.stringify(m.outputModalities),
+            m.supportsJson === null ? null : m.supportsJson ? 1 : 0,
+            m.supportsTools === null ? null : m.supportsTools ? 1 : 0,
+            m.supportsReasoning === null ? null : m.supportsReasoning ? 1 : 0,
+            m.supportsVision === null ? null : m.supportsVision ? 1 : 0,
+            m.supportsEmbeddings === null ? null : m.supportsEmbeddings ? 1 : 0,
+            m.isFreeTier === null ? null : m.isFreeTier ? 1 : 0,
+            m.pricingSummary
+          )
+          .run();
+      }
 
       if (hasMh) {
         const dupPrimary = duplicateTargets.get(m.modelId) || null;

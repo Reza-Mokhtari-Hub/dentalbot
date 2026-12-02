@@ -8,7 +8,7 @@ import {
 } from "./ai/audit.ts";
 import { getAiOrchestrationConfig, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
 import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
-import { resetProviderAndModelHealth } from "./ai/health.ts";
+import { resetProviderAndModelHealth, sanitizeIncorrectProviderCooldowns } from "./ai/health.ts";
 import { recoverWaitingJobs, runScheduledAiMaintenance } from "./ai/maintenance.ts";
 import { selectModelCandidatesForTask } from "./ai/selection.ts";
 import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
@@ -2312,6 +2312,18 @@ export async function handleWorkerRequest(
         runPipelineFn: runArticleJobPipeline,
       });
       return respond({ success: true, maintenance: maint, recovery });
+    }
+
+    if (path === "/api/v1/ai/maintenance/recover-cooldowns" && method === "POST") {
+      const result = await sanitizeIncorrectProviderCooldowns(db);
+      await auditEvent(
+        env,
+        actorName,
+        "ai_recover_cooldowns",
+        `count:${result.recoveredCount}`,
+        `providers:${result.recoveredProviders.join(",") || "none"}`
+      );
+      return respond({ success: true, ...result });
     }
 
     if (path === "/api/v1/ai/audit/run" && method === "POST") {
