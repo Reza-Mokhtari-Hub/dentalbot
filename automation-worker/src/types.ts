@@ -186,7 +186,25 @@ export type StepLifecycleEvent =
   | "stale_execution_detected"
   | "execution_lease_recovered"
   | "job_resumed"
-  | "next_step_scheduled";
+  | "next_step_scheduled"
+  | "WORKFLOW_STAGE_COMPLETED"
+  | "NEXT_STAGE_CREATED"
+  | "NEXT_STAGE_QUEUED"
+  | "NEXT_STAGE_DISPATCH_REQUESTED"
+  | "DISPATCHER_STARTED"
+  | "QUEUE_RECORD_FOUND"
+  | "QUEUE_RECORD_CLAIMED"
+  | "STAGE_EXECUTION_STARTED"
+  | "NEXT_STAGE_AUTOMATICALLY_STARTED"
+  | "HEARTBEAT_UPDATED"
+  | "HEARTBEAT_UPDATE_FAILED"
+  | "HEARTBEAT_STALE"
+  | "LEASE_EXPIRED"
+  | "LEASE_LOST"
+  | "STALE_JOB_DETECTED"
+  | "LEASE_RECOVERED"
+  | "EXECUTION_RECOVERED"
+  | "SUBMISSION_VALIDATION_FAILED";
 
 export type ScheduleMode = "daily" | "interval" | "weekly" | "custom";
 

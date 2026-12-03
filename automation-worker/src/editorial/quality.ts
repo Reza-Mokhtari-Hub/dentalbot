@@ -47,6 +47,8 @@ export function extractTextFromBlocks(blocks: DentalfyBlock[]): string {
       if (v.text) parts.push(String(v.text));
       if (v.title) parts.push(String(v.title));
       if (v.caption) parts.push(String(v.caption));
+      if (v.code) parts.push(String(v.code));
+      if (v.question) parts.push(String(v.question));
       if (Array.isArray(v.items)) {
         parts.push(v.items.map((i: any) => (typeof i === "string" ? i : JSON.stringify(i))).join(" "));
       }
@@ -120,9 +122,17 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   const persianRatio = computePersianCharacterRatio(fullText);
 
   const headingsCount = input.blocks.filter((b) => b.type === "heading").length;
-  const hasChecklistOrTable = input.blocks.some(
-    (b) => b.type === "list" || (b.type === "html" && /<table|<ul|<ol/i.test(String(b.value || "")))
-  );
+  const hasChecklistOrTable = input.blocks.some((b) => {
+    if (b.type === "list") return true;
+    if (b.type !== "html") return false;
+    const rawHtml =
+      typeof b.value === "string"
+        ? b.value
+        : typeof (b.value as any)?.code === "string"
+        ? String((b.value as any).code)
+        : JSON.stringify(b.value || "");
+    return /<table|<ul|<ol/i.test(rawHtml);
+  });
 
   const refValidation = validateSubmittedReferences(input.references, input.expectedVerifiedRefs);
   const safetyHits = detectHighRiskDentalTopics(fullText);

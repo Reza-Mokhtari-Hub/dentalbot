@@ -1,3 +1,4 @@
+import { normalizeAndValidateDentalfyContent } from "../dentalfy/content.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import { classifyHttpError, createProviderAdapter, ProviderApiError, type AIProviderAdapter } from "../providers/adapters.ts";
 import { decryptSecret } from "../security/crypto.ts";
@@ -137,7 +138,17 @@ export function validateStructuredTaskOutput(
 
   if (canonicalTask === "article_drafting" || canonicalTask === "article_expansion" || canonicalTask === "article_rewriting") {
     const blocks = Array.isArray(obj.blocks) ? obj.blocks : [];
-    const combinedText = `${String(obj.title || "")} ${String(obj.summary || "")} ${blocks
+    const blockCheck = normalizeAndValidateDentalfyContent(blocks, { allowEmpty: false });
+    if (!blockCheck.ok) {
+      const firstErr = blockCheck.errors[0];
+      return {
+        ok: false,
+        reason: `Article content blocks invalid (${firstErr?.path || "content"}): ${firstErr?.message || "invalid block"}`,
+      };
+    }
+    obj.blocks = blockCheck.blocks;
+
+    const combinedText = `${String(obj.title || "")} ${String(obj.summary || "")} ${blockCheck.blocks
       .map((b: any) => (typeof b?.value === "string" ? b.value : JSON.stringify(b?.value || "")))
       .join(" ")}`;
     if (combinedText.trim().length < 25) {
@@ -275,6 +286,7 @@ export async function orchestrateAiTask<T = string>(params: {
   maxCandidatesToTry?: number;
   heartbeatIntervalMs?: number;
   onProgress?: (event: OrchestrationProgressEvent) => Promise<void> | void;
+  shouldAbort?: () => Promise<{ abort: boolean; reason?: string }> | { abort: boolean; reason?: string };
 }): Promise<OrchestratedExecutionResult<T>> {
   const { env, taskType, jobId, request, structured } = params;
   const db = env.DB;
@@ -353,6 +365,14 @@ export async function orchestrateAiTask<T = string>(params: {
   let budgetExceeded = false;
 
   for (let i = 0; i < limitedCandidates.length; i++) {
+    if (params.shouldAbort) {
+      const abortState = await Promise.resolve(params.shouldAbort()).catch(() => ({ abort: false, reason: undefined }));
+      if (abortState.abort) {
+        const err: any = new Error(abortState.reason || `Execution aborted during ${canonicalTask}`);
+        err.code = "EXECUTION_ABORTED";
+        throw err;
+      }
+    }
     if (Date.now() >= deadlineMs - 500) {
       budgetExceeded = true;
       break;
@@ -472,6 +492,16 @@ export async function orchestrateAiTask<T = string>(params: {
             durationMs: Date.now() - attemptStart,
           });
         }, heartbeatIntervalMs);
+      }
+
+      if (params.shouldAbort) {
+        const abortState = await Promise.resolve(params.shouldAbort()).catch(() => ({ abort: false, reason: undefined }));
+        if (abortState.abort) {
+          if (hbTimer) clearInterval(hbTimer);
+          const err: any = new Error(abortState.reason || `Execution aborted before calling ${candidate.modelId}`);
+          err.code = "EXECUTION_ABORTED";
+          throw err;
+        }
       }
 
       try {

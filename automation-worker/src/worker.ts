@@ -46,7 +46,7 @@ export default {
     ctx.waitUntil(runScheduledCronTick(env, new Date()));
   },
 
-  async queue(batch: CfMessageBatch<{ jobId?: string; continuationOfStep?: string }>, env: WorkerEnv): Promise<void> {
+  async queue(batch: CfMessageBatch<{ jobId?: string; continuationOfStep?: string; queueId?: string | null; hop?: number }>, env: WorkerEnv): Promise<void> {
     for (const msg of batch.messages) {
       const jobId = msg.body?.jobId;
       if (!jobId) {
@@ -59,9 +59,12 @@ export default {
           jobId,
           maxStepsPerInvocation: 3,
           maxInvocationDurationMs: 45_000,
+          triggerSource: "cloudflare_queue",
+          queueRecordId: msg.body?.queueId || null,
         });
         msg.ack();
-      } catch {
+      } catch (err) {
+        console.error(JSON.stringify({ event: "QUEUE_CONSUMER_ERROR", jobId, error: String(err) }));
         msg.retry();
       }
     }

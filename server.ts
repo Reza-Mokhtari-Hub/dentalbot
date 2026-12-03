@@ -45,6 +45,8 @@ export async function startBotHost() {
 
   const workerEnv: WorkerEnv = {
     DB: db,
+    CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
+    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
     ENCRYPTION_MASTER_KEY: resolveLocalDevKey(),
     WORKER_ADMIN_HMAC_SECRET: process.env.WORKER_ADMIN_HMAC_SECRET,
     BOT_ADMIN_USERNAME: process.env.BOT_ADMIN_USERNAME,

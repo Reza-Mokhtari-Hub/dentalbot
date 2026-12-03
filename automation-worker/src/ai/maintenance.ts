@@ -169,12 +169,15 @@ export async function recoverWaitingJobs(
     autoResume: true,
     adapterFactory: params.adapterFactory,
     runPipelineFn: params.runPipelineFn,
-  }).catch(() => ({
-    checkedCount: 0,
-    recoveredCount: 0,
-    recoveredJobIds: [] as string[],
-    skippedActiveCount: 0,
-  }));
+  }).catch((err) => {
+    console.error(JSON.stringify({ event: "MAINTENANCE_STALLED_RECOVERY_ERROR", error: String(err) }));
+    return {
+      checkedCount: 0,
+      recoveredCount: 0,
+      recoveredJobIds: [] as string[],
+      skippedActiveCount: 0,
+    };
+  });
 
   // 2. Continue any queued jobs yielded cleanly between pipeline steps (Cron fallback when Queue is omitted)
   const queuedRes = await processQueuedJobs(env, {
@@ -183,7 +186,10 @@ export async function recoverWaitingJobs(
     maxInvocationDurationMs: 45_000,
     adapterFactory: params.adapterFactory,
     runPipelineFn: params.runPipelineFn,
-  }).catch(() => ({ queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] }));
+  }).catch((err) => {
+    console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
+    return { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] };
+  });
 
   const settings = await db
     .prepare("SELECT max_concurrent_jobs FROM automation_settings WHERE id = 'default'")

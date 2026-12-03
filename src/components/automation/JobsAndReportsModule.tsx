@@ -1060,8 +1060,18 @@ export function JobsAndReportsModule({
                               : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
                           }`}
                         >
-                          {st.label}
+                          {j.waitingForContinuation ? "در انتظار ادامه خودکار مرحله بعدی" : st.label}
                         </span>
+                        {j.status === "paused" && j.pause_reason === "manual" && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            توقف دستی
+                          </span>
+                        )}
+                        {j.last_error_code === "SUBMISSION_VALIDATION_FAILED" && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">
+                            خطای اعتبارسنجی بلوک محتوا
+                          </span>
+                        )}
                         {j.isStalled && (
                           <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" />
@@ -1071,13 +1081,18 @@ export function JobsAndReportsModule({
                       </div>
                       <p className="text-[11px] text-slate-500 tabular-nums">
                         دسته: {j.category_name || "خودکار"} · مرحله فعلی: {j.current_stage || "—"}
-                        {activeExecLabel ? ` · اجرا: ${activeExecLabel}` : ""} · کیفیت:{" "}
+                        {activeExecLabel && !j.isStalled ? ` · اجرا: ${activeExecLabel}` : ""} · کیفیت:{" "}
                         {j.quality_score !== null && j.quality_score !== undefined ? `${j.quality_score}/100` : "—"} ·{" "}
                         {j.created_at ? new Date(j.created_at).toLocaleString("fa-IR") : ""}
                       </p>
+                      {j.continuationEntry && j.status === "queued" && (
+                        <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                          صف ادامه خودکار: مرحله {j.continuationEntry.step_name} ({j.continuationEntry.status} · تلاش {j.continuationEntry.attempts ?? 0})
+                        </p>
+                      )}
                       {j.isStalled && (
                         <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                          به نظر می‌رسد اجرا متوقف (Stalled) شده است؛ بازیابی خودکار در حال بررسی است. ({j.stalledReason})
+                          اجرای این مرحله بدون ضربان قلب فعال متوقف شده است (Lease منقضی). ({j.stalledReason})
                         </p>
                       )}
                       {j.error_summary && (
@@ -1174,12 +1189,34 @@ export function JobsAndReportsModule({
                 </div>
               </div>
 
+              {(selectedJobDetail.job?.waitingForContinuation ||
+                selectedJobDetail.job?.last_error_code ||
+                selectedJobDetail.job?.pause_reason) && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] flex flex-wrap gap-3">
+                  {selectedJobDetail.job?.waitingForContinuation && (
+                    <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                      در صف ادامه خودکار به مرحله: {selectedJobDetail.job.current_stage}
+                    </span>
+                  )}
+                  {selectedJobDetail.job?.pause_reason && (
+                    <span className="font-bold text-slate-700 dark:text-slate-300">
+                      دلیل توقف: {selectedJobDetail.job.pause_reason}
+                    </span>
+                  )}
+                  {selectedJobDetail.job?.last_error_code && (
+                    <span dir="ltr" className="font-mono text-rose-600 dark:text-rose-400">
+                      error_code: {selectedJobDetail.job.last_error_code}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {selectedJobDetail.job?.isStalled && (
                 <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-1 text-amber-900 dark:text-amber-200">
                     <p className="font-black flex items-center gap-1.5">
                       <AlertTriangle className="w-4 h-4 text-amber-600" />
-                      به نظر می‌رسد اجرا متوقف (Stalled) شده است؛ بازیابی خودکار در حال بررسی است.
+                      اجرای این مرحله متوقف (Stalled) شده است — Lease و Heartbeat فعال نیستند.
                     </p>
                     <p className="text-[11px]">{selectedJobDetail.job.stalledReason}</p>
                   </div>

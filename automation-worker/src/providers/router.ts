@@ -101,6 +101,7 @@ export async function executeWithFailover<T = string>(params: {
   maxCandidatesToTry?: number;
   heartbeatIntervalMs?: number;
   onProgress?: (event: OrchestrationProgressEvent) => Promise<void> | void;
+  shouldAbort?: () => Promise<{ abort: boolean; reason?: string }> | { abort: boolean; reason?: string };
 }): Promise<RoutedExecutionResult<T>> {
   const res = await orchestrateAiTask<T>(params);
   return {

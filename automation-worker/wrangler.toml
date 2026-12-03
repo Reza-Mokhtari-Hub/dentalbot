@@ -26,7 +26,7 @@ migrations_dir = "migrations"
 
 # Cloudflare Cron Trigger (UTC dispatcher - evaluates both article IANA schedules and weekly performance reports in D1)
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/2 * * * *"]
 
 # Cloudflare Workers AI binding (preferred method; falls back safely if unbound at runtime)
 [ai]

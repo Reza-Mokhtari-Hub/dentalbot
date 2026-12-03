@@ -6,7 +6,7 @@ import {
   previewModelCleanup,
   runGlobalModelAudit,
 } from "./ai/audit.ts";
-import { getAiOrchestrationConfig, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
+import { getAiOrchestrationConfig, hasColumn, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
 import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
 import {
   mapFailureToProviderHealthStatus,
@@ -47,6 +47,8 @@ import {
   saveNewMasterPromptVersion,
 } from "./editorial/prompts.ts";
 import {
+  cancelJobContinuations,
+  type ContinuationDispatchRequest,
   createArticleJob,
   detectAndRecoverStalledJobs,
   isJobStalled,
@@ -192,7 +194,9 @@ export async function handleWorkerRequest(
   options?: {
     skipHmacForTrustedInProcess?: boolean;
     adapterFactory?: AdapterFactory;
+    researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
     waitUntil?: (p: Promise<unknown>) => void;
+    dispatchFetch?: typeof fetch;
   }
 ): Promise<Response> {
   await ensureAutomationSeedData(env.DB, {
@@ -249,6 +253,171 @@ export async function handleWorkerRequest(
   }
 
   const db = env.DB;
+
+  const buildContinuationDispatcher = () => {
+    const fetchFn = options?.dispatchFetch || globalThis.fetch.bind(globalThis);
+    const origin = url.origin && url.origin !== "null" ? url.origin : "http://localhost";
+    return async (req: ContinuationDispatchRequest): Promise<void> => {
+      const rawToken = `${crypto.randomUUID()}-${crypto.randomUUID()}`;
+      const tokenHash = await sha256Hex(`cont:${rawToken}`);
+      const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+      await db
+        .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'job_continuation', ?, ?)")
+        .bind(crypto.randomUUID(), tokenHash, expiresAt)
+        .run();
+
+      const dispatchRes = await fetchFn(`${origin}/api/v1/internal/jobs/continue`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dentalfy-Continuation-Token": rawToken,
+        },
+        body: JSON.stringify({
+          jobId: req.jobId,
+          nextStepName: req.nextStepName,
+          hop: req.hop,
+          queueId: req.queueId,
+          triggerSource: req.triggerSource,
+        }),
+      });
+
+      if (!dispatchRes.ok) {
+        const errTxt = await dispatchRes.text().catch(() => "");
+        throw new Error(`Continuation endpoint returned HTTP ${dispatchRes.status}: ${errTxt.slice(0, 200)}`);
+      }
+
+      const hasQ = await hasTable(db, "job_continuation_queue");
+      if (hasQ && req.queueId) {
+        await db
+          .prepare(
+            `UPDATE job_continuation_queue
+             SET status = CASE WHEN status = 'queued' THEN 'dispatched' ELSE status END,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(req.queueId)
+          .run()
+          .catch(() => {});
+      }
+    };
+  };
+
+  // Internal authenticated stage-continuation endpoint (single-use cryptographic token in D1)
+  if (path === "/api/v1/internal/jobs/continue" && method === "POST") {
+    const rawContToken = request.headers.get("x-dentalfy-continuation-token") || "";
+    if (!rawContToken) {
+      return respond({ success: false, error: "Missing continuation token" }, 401);
+    }
+    const tokenHash = await sha256Hex(`cont:${rawContToken}`);
+    const nowIso = new Date().toISOString();
+    const tokenRow = await db
+      .prepare(
+        `SELECT id, expires_at FROM service_tokens
+         WHERE token_type = 'job_continuation' AND value_hash = ?
+         LIMIT 1`
+      )
+      .bind(tokenHash)
+      .first<{ id: string; expires_at: string }>();
+    if (!tokenRow || (tokenRow.expires_at && tokenRow.expires_at <= nowIso)) {
+      return respond({ success: false, error: "Invalid or expired continuation token" }, 401);
+    }
+    const consumed = await db
+      .prepare("DELETE FROM service_tokens WHERE id = ? AND token_type = 'job_continuation'")
+      .bind(tokenRow.id)
+      .run();
+    if (consumed.meta && consumed.meta.changes === 0) {
+      return respond({ success: false, error: "Continuation token already consumed" }, 401);
+    }
+
+    const contJobId = String(body.jobId || "").trim();
+    const nextStepName = String(body.nextStepName || "").trim();
+    const queueId = body.queueId ? String(body.queueId) : null;
+    const triggerSource = String(body.triggerSource || "internal_dispatcher");
+    if (!contJobId) {
+      return respond({ success: false, error: "jobId is required" }, 400);
+    }
+
+    const jobRow = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(contJobId).first<Record<string, any>>();
+    if (!jobRow) {
+      return respond({ success: false, error: "Job not found" }, 404);
+    }
+
+    const hasPauseCol = await hasColumn(db, "article_jobs", "pause_reason");
+    const isManuallyPaused = jobRow.status === "paused" || (hasPauseCol && Boolean(jobRow.pause_reason));
+    if (["cancelled", "completed", "submitted"].includes(String(jobRow.status)) || isManuallyPaused) {
+      return respond({ success: true, skipped: true, reason: `Job status=${jobRow.status}`, status: jobRow.status });
+    }
+
+    const hasQ = await hasTable(db, "job_continuation_queue");
+    if (hasQ) {
+      if (queueId) {
+        await db
+          .prepare(
+            `UPDATE job_continuation_queue
+             SET status = 'claimed', claimed_at = ?, attempts = attempts + 1, updated_at = ?
+             WHERE id = ? AND job_id = ?`
+          )
+          .bind(nowIso, nowIso, queueId, contJobId)
+          .run()
+          .catch(() => {});
+      }
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO job_logs (id, job_id, level, category, error_type, message, details_json)
+         VALUES (?, ?, 'info', ?, 'continuation_claimed', ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        contJobId,
+        nextStepName ? `step:${nextStepName}` : "pipeline",
+        `Continuation worker claimed stage ${nextStepName || jobRow.current_stage || "next"}`,
+        JSON.stringify({
+          lifecycle: "QUEUE_RECORD_CLAIMED",
+          nextEvent: "NEXT_STAGE_AUTOMATICALLY_STARTED",
+          queueId,
+          triggerSource,
+          hop: Number(body.hop || 0),
+        })
+      )
+      .run()
+      .catch(() => {});
+
+    const dispatchContinuation = buildContinuationDispatcher();
+    const pipelineCall = runArticleJobPipeline({
+      env,
+      jobId: contJobId,
+      adapterFactory: options?.adapterFactory,
+      researchProviderOverride: options?.researchProviderOverride,
+      maxInvocationDurationMs: 24_000,
+      triggerSource: `continue:${triggerSource}`,
+      queueRecordId: queueId,
+      dispatchContinuation,
+    });
+
+    if (body.waitForCompletion) {
+      const result = await pipelineCall;
+      return respond({ success: true, jobId: contJobId, result });
+    }
+
+    if (options?.waitUntil) {
+      options.waitUntil(pipelineCall);
+    } else {
+      void pipelineCall;
+    }
+
+    return respond(
+      {
+        success: true,
+        accepted: true,
+        jobId: contJobId,
+        nextStepName: nextStepName || jobRow.current_stage,
+        queueId,
+      },
+      202
+    );
+  }
 
   // -------------------------------------------------------------------------
   // 0. STANDALONE BOT OPERATOR AUTHENTICATION (PUBLIC ENDPOINTS)
@@ -1626,9 +1795,19 @@ export async function handleWorkerRequest(
     // 9. JOBS, MANUAL GENERATE NOW & CHECKPOINTS
     // -----------------------------------------------------------------------
     if (path === "/api/v1/jobs" && method === "GET") {
-      const [rows, runningStepsRows] = await Promise.all([
+      const hasQueueTbl = await hasTable(db, "job_continuation_queue");
+      const [rows, runningStepsRows, queuedContRows] = await Promise.all([
         db.prepare("SELECT * FROM article_jobs ORDER BY created_at DESC LIMIT 100").all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_steps WHERE status = 'running'").all<Record<string, any>>(),
+        hasQueueTbl
+          ? db
+              .prepare(
+                `SELECT * FROM job_continuation_queue
+                 WHERE status IN ('queued', 'dispatched', 'claimed')
+                 ORDER BY created_at DESC`
+              )
+              .all<Record<string, any>>()
+          : Promise.resolve({ results: [] as Array<Record<string, any>> }),
       ]);
       const stepsByJob = new Map<string, Array<Record<string, any>>>();
       for (const s of runningStepsRows.results) {
@@ -1636,16 +1815,29 @@ export async function handleWorkerRequest(
         list.push(s);
         stepsByJob.set(String(s.job_id), list);
       }
+      const contByJob = new Map<string, Record<string, any>>();
+      for (const q of queuedContRows.results) {
+        if (!contByJob.has(String(q.job_id))) {
+          contByJob.set(String(q.job_id), q);
+        }
+      }
       const now = new Date();
       const enriched = rows.results.map((j) => {
         const jSteps = stepsByJob.get(String(j.id)) || [];
         const stallInfo = isJobStalled(j, jSteps, now);
         const activeStep = jSteps[0] || null;
+        const queueEntry = contByJob.get(String(j.id)) || null;
+        const waitingForContinuation =
+          j.status === "queued" &&
+          !j.pause_reason &&
+          (!j.lease_owner || !j.lease_expires_at || Date.parse(String(j.lease_expires_at)) <= now.getTime());
         return {
           ...j,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
+          waitingForContinuation,
+          continuationEntry: queueEntry,
           activeStep: activeStep
             ? {
                 step_name: activeStep.step_name,
@@ -1663,16 +1855,18 @@ export async function handleWorkerRequest(
     }
 
     if (path === "/api/v1/jobs/recover-stalled" && method === "POST") {
+      const dispatchContinuation = buildContinuationDispatcher();
       const stalledRes = await detectAndRecoverStalledJobs(env, {
         staleThresholdMs: body.staleThresholdMs ? Number(body.staleThresholdMs) : undefined,
         autoResume: body.autoResume !== false,
         adapterFactory: options?.adapterFactory,
-        runPipelineFn: runArticleJobPipeline,
+        dispatchContinuation,
       });
       const queuedRes = await processQueuedJobs(env, {
         limit: 3,
+        maxInvocationDurationMs: 24_000,
         adapterFactory: options?.adapterFactory,
-        runPipelineFn: runArticleJobPipeline,
+        dispatchContinuation,
       });
       return respond({
         success: true,
@@ -1684,11 +1878,12 @@ export async function handleWorkerRequest(
     const jobDetailMatch = /^\/api\/v1\/jobs\/([^/]+)$/.exec(path);
     if (jobDetailMatch && method === "GET") {
       const id = jobDetailMatch[1];
-      const [hasOrch, hasFailHist] = await Promise.all([
+      const [hasOrch, hasFailHist, hasQueueTbl] = await Promise.all([
         hasTable(db, "job_orchestration_state"),
         hasTable(db, "model_failure_history"),
+        hasTable(db, "job_continuation_queue"),
       ]);
-      const [job, steps, logs, qualityReport, orchestrationState, failureHistory] = await Promise.all([
+      const [job, steps, logs, qualityReport, orchestrationState, failureHistory, continuationQueue] = await Promise.all([
         db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first<Record<string, any>>(),
         db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at DESC LIMIT 100").bind(id).all(),
@@ -1698,6 +1893,9 @@ export async function handleWorkerRequest(
           : Promise.resolve(null),
         hasFailHist
           ? db.prepare("SELECT * FROM model_failure_history WHERE job_id = ? ORDER BY created_at DESC LIMIT 50").bind(id).all()
+          : Promise.resolve({ results: [] }),
+        hasQueueTbl
+          ? db.prepare("SELECT * FROM job_continuation_queue WHERE job_id = ? ORDER BY created_at DESC LIMIT 15").bind(id).all()
           : Promise.resolve({ results: [] }),
       ]);
       if (!job) return respond({ success: false, error: "Job not found" }, 404);
@@ -1734,12 +1932,17 @@ export async function handleWorkerRequest(
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
+          waitingForContinuation:
+            job.status === "queued" &&
+            !job.pause_reason &&
+            (!job.lease_owner || !job.lease_expires_at || Date.parse(String(job.lease_expires_at)) <= now.getTime()),
         },
         steps: enrichedSteps,
         logs: logs.results,
         qualityReport,
         orchestrationState,
         failureHistory: failureHistory.results,
+        continuationQueue: continuationQueue.results,
       });
     }
 
@@ -1764,11 +1967,15 @@ export async function handleWorkerRequest(
         requestedSubmissionStatus: requestedStatus,
       });
 
+      const dispatchContinuation = buildContinuationDispatcher();
+
       if (body.waitForCompletion) {
         const result = await runArticleJobPipeline({
           env,
           jobId,
           adapterFactory: options?.adapterFactory,
+          researchProviderOverride: options?.researchProviderOverride,
+          triggerSource: "manual_sync",
         });
         return respond({ success: true, jobId, result }, 201);
       }
@@ -1782,7 +1989,10 @@ export async function handleWorkerRequest(
         env,
         jobId,
         adapterFactory: options?.adapterFactory,
+        researchProviderOverride: options?.researchProviderOverride,
         maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
+        triggerSource: "manual_generate",
+        dispatchContinuation,
       });
       if (options?.waitUntil) {
         options.waitUntil(runPromise);
@@ -1805,7 +2015,24 @@ export async function handleWorkerRequest(
       }
 
       if (action === "pause") {
-        await db.prepare("UPDATE article_jobs SET status = 'paused', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+        const hasPauseReasonCol = await hasColumn(db, "article_jobs", "pause_reason");
+        if (hasPauseReasonCol) {
+          await db
+            .prepare(
+              `UPDATE article_jobs
+               SET status = 'paused', pause_reason = 'manual', lease_owner = NULL, lease_expires_at = NULL,
+                   execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(id)
+            .run();
+        } else {
+          await db
+            .prepare("UPDATE article_jobs SET status = 'paused', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?")
+            .bind(id)
+            .run();
+        }
+        await cancelJobContinuations(db, id, "manual_pause");
         await recordActivityLog(db, {
           severity: "INFO",
           category: "scheduler",
@@ -1814,10 +2041,14 @@ export async function handleWorkerRequest(
           status: "info",
           jobId: id,
         }).catch(() => {});
-        return respond({ success: true, status: "paused" });
+        return respond({ success: true, status: "paused", pauseReason: "manual" });
       }
       if (action === "cancel") {
-        await db.prepare("UPDATE article_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?").bind(id).run();
+        await db
+          .prepare("UPDATE article_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now') WHERE id = ?")
+          .bind(id)
+          .run();
+        await cancelJobContinuations(db, id, "manual_cancel");
         await recordActivityLog(db, {
           severity: "WARNING",
           category: "scheduler",
@@ -1830,7 +2061,10 @@ export async function handleWorkerRequest(
       }
 
       // Resume or Retry safely prepares any stalled steps while preserving completed checkpoints
-      const prep = await prepareJobForCheckpointRetry(db, id, { force: Boolean(body.force) });
+      const prep = await prepareJobForCheckpointRetry(db, id, {
+        force: Boolean(body.force),
+        triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
+      });
       if (prep.ok === false) {
         return respond({ success: false, error: prep.error }, prep.statusCode);
       }
@@ -1844,17 +2078,21 @@ export async function handleWorkerRequest(
         jobId: id,
       }).catch(() => {});
 
+      const dispatchContinuation = buildContinuationDispatcher();
+
       if (body.waitForCompletion) {
         const result = await runArticleJobPipeline({
           env,
           jobId: id,
           adapterFactory: options?.adapterFactory,
+          researchProviderOverride: options?.researchProviderOverride,
+          triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
         });
         return respond({ success: true, jobId: id, result });
       }
 
       if (env.ARTICLE_QUEUE) {
-        await env.ARTICLE_QUEUE.send({ jobId: id, checkpointRetry: true });
+        await env.ARTICLE_QUEUE.send({ jobId: id, checkpointRetry: true, queueId: prep.queueId });
         return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "queue" });
       }
 
@@ -1862,7 +2100,11 @@ export async function handleWorkerRequest(
         env,
         jobId: id,
         adapterFactory: options?.adapterFactory,
+        researchProviderOverride: options?.researchProviderOverride,
         maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
+        triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
+        queueRecordId: prep.queueId,
+        dispatchContinuation,
       });
       if (options?.waitUntil) options.waitUntil(runPromise);
       else void runPromise;
@@ -2851,7 +3093,12 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
   if (env.ARTICLE_QUEUE) {
     await env.ARTICLE_QUEUE.send({ jobId });
   } else {
-    await runArticleJobPipeline({ env, jobId });
+    await runArticleJobPipeline({
+      env,
+      jobId,
+      maxInvocationDurationMs: 45_000,
+      triggerSource: "scheduled_cron",
+    });
   }
 
   return {
