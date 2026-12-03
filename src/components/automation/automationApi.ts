@@ -167,8 +167,19 @@ export const JOB_STATUS_LABELS: Record<string, { label: string; tone: "indigo" |
   waiting_for_provider: { label: "منتظر مدل/سهمیه", tone: "amber" },
   paused: { label: "متوقف‌شده", tone: "slate" },
   failed: { label: "ناموفق", tone: "rose" },
-  failed_quality_threshold: { label: "نیاز به ارتقای کیفیت", tone: "amber" },
+  failed_quality_threshold: { label: "مسدودشده توسط گیت کیفیت", tone: "rose" },
+  submission_pending_verification: { label: "در انتظار تایید ثبت دنتالفای", tone: "amber" },
+  submission_verification_failed: { label: "خطای تایید وجود مقاله در دنتالفای", tone: "rose" },
+  submission_failed: { label: "خطای ارسال به دنتالفای", tone: "rose" },
   cancelled: { label: "لغوشده", tone: "slate" },
+};
+
+export const SUBMISSION_VERIFICATION_LABELS: Record<string, { label: string; tone: "emerald" | "amber" | "rose" | "slate" }> = {
+  verified: { label: "تاییدشده در دیتابیس دنتالفای", tone: "emerald" },
+  submission_pending_verification: { label: "در انتظار تایید نهایی", tone: "amber" },
+  submission_verification_failed: { label: "در دنتالفای یافت نشد", tone: "rose" },
+  submission_failed: { label: "ارسال ناموفق", tone: "rose" },
+  blocked_quality_threshold: { label: "مسدودشده به‌دلیل کیفیت زیر حد نصاب", tone: "rose" },
 };
 
 export const STEP_EXECUTION_TYPE_LABELS: Record<string, string> = {

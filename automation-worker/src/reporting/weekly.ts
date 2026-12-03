@@ -374,8 +374,8 @@ export async function generateWeeklyReport(
            SUM(CASE WHEN trigger_type = 'scheduled' THEN 1 ELSE 0 END) as scheduledJobs,
            SUM(CASE WHEN trigger_type = 'manual' THEN 1 ELSE 0 END) as manualJobs,
            SUM(CASE WHEN status IN ('completed','submitted') THEN 1 ELSE 0 END) as completedJobs,
-           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failedJobs,
-           SUM(CASE WHEN status = 'waiting_for_provider' THEN 1 ELSE 0 END) as waitingJobs,
+           SUM(CASE WHEN status IN ('failed','submission_failed','submission_verification_failed','failed_quality_threshold') THEN 1 ELSE 0 END) as failedJobs,
+           SUM(CASE WHEN status IN ('waiting_for_provider','submission_pending_verification') THEN 1 ELSE 0 END) as waitingJobs,
            SUM(CASE WHEN status IN ('completed','submitted') AND requested_submission_status = 'draft' THEN 1 ELSE 0 END) as completedDrafts,
            SUM(CASE WHEN status IN ('completed','submitted') AND requested_submission_status = 'pending' THEN 1 ELSE 0 END) as completedPending
          FROM article_jobs

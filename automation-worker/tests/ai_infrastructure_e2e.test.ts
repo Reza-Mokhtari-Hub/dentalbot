@@ -648,12 +648,21 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
     await seedProvider(env, { id: "p1", name: "MainProv" });
     await seedModel(env, { providerId: "p1", modelId: "m-primary" });
 
+    let postedByKey = new Map<string, any>();
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
       if (reqPath === "/api/automation/categories") return new Response(JSON.stringify({ categories: [{ _id: "c1", name: "اندودنتیکس", slug: "endo" }] }), { status: 200 });
       if (reqPath === "/api/automation/content-index" || reqPath === "/api/automation/media") return new Response(JSON.stringify({ articles: [], assets: [] }), { status: 200 });
-      if (reqPath.startsWith("/api/automation/posts/status")) return new Response(JSON.stringify({ exists: false }), { status: 200 });
+      if (reqPath.startsWith("/api/automation/posts/status")) {
+        const qs = reqPath.split("?")[1] || "";
+        const key = new URLSearchParams(qs).get("idempotencyKey") || "";
+        const hit = key ? postedByKey.get(key) : null;
+        return new Response(JSON.stringify(hit ? { exists: true, post: hit } : { exists: false }), { status: 200 });
+      }
       if (reqPath === "/api/automation/posts" && init?.method === "POST") {
-        return new Response(JSON.stringify({ success: true, post: { _id: "post-100", slug: "endo-molar", status: "pending", title: "درمان ریشه" } }), { status: 201 });
+        const payload = JSON.parse(String(init.body || "{}"));
+        const post = { _id: "post-100", slug: payload.slug || "endo-molar", status: payload.status || "pending", title: payload.title || "درمان ریشه" };
+        if (payload.idempotencyKey) postedByKey.set(String(payload.idempotencyKey), post);
+        return new Response(JSON.stringify({ success: true, post }), { status: 201 });
       }
       return new Response("Not Found", { status: 404 });
     };
@@ -761,8 +770,25 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
               citedReferenceIndices: [1],
               blocks: [
                 { id: "b1", type: "heading", value: "مقدمه بالینی درمان ریشه" },
-                { id: "b2", type: "text", value: "درمان ریشه دندان مولر به دلیل پیچیدگی آناتومی کانال‌ها نیازمند دقت بالای تشخیصی، رادیوگرافی استاندارد و ایزولاسیون کامل با رابردم است." },
-                { id: "b3", type: "quote", value: "ارزیابی پالپ و پری‌اپیکال پیش از شروع درمان ضروری است." },
+                {
+                  id: "b2",
+                  type: "text",
+                  value:
+                    "درمان ریشه دندان مولر به دلیل پیچیدگی آناتومی کانال‌ها نیازمند دقت بالای تشخیصی، رادیوگرافی استاندارد و ایزولاسیون کامل با رابردم است. " +
+                    "بررسی دقیق تعداد کانال‌ها شامل کانال مزیوباکال دوم در مولرهای فک بالا و ارزیابی انحنای ریشه در تصاویر بایت‌وینگ و پری‌اپیکال نقش مهمی در پیشگیری از شکست درمان دارد. " +
+                    "استفاده از بزرگ‌نمایی مناسب و نور کافی به دندانپزشک کمک می‌کند مدخل کانال‌های اضافی را با کمترین برداشت غیرضروری از عاج تاجی شناسایی نماید. " +
+                    "در مراحل آماده‌سازی مکانیکی، انتخاب فایل‌های نیکل تیتانیوم با انعطاف‌پذیری مناسب و رعایت کامل گلایدپث اولیه از بروز پله و جابجایی اپیکال جلوگیری می‌کند.",
+                },
+                {
+                  id: "b3",
+                  type: "text",
+                  value:
+                    "شستشوی شیمیایی و فعال‌سازی محلول هیپوکلریت سدیم همراه با اتیلن دی‌آمین تترااستیک اسید برای حذف بقایای نکروتیک و لایه اسمیر ضروری است. " +
+                    "تاکید بر پروتکل شستشوی نهایی و کنترل طول کارکرد با اپکس‌لوکیتور دقت آب‌بندی سه بعدی را در زمان پرکردن کانال با گوتاپرکا و سیلر به شکل محسوسی افزایش می‌دهد. " +
+                    "پس از اتمام درمان ریشه، ترمیم تاجی مناسب و بدون تاخیر جهت جلوگیری از نشت میکروبی و شکستگی دیواره باقی‌مانده دندان ضروری است. " +
+                    "پیگیری بالینی و رادیوگرافیک دوره‌ای امکان ارزیابی دقیق بهبود ضایعات پری‌اپیکال و سلامت بافت‌های نگهدارنده را فراهم می‌آورد.",
+                },
+                { id: "b4", type: "quote", value: "ارزیابی پالپ و پری‌اپیکال پیش از شروع درمان ضروری است." },
               ],
             };
           }

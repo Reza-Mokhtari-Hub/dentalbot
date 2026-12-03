@@ -42,6 +42,7 @@ afterEach(() => {
 });
 
 function createMockDentalfyFetch(submittedPayloads: any[] = []): NonNullable<WorkerEnv["LOCAL_DENTALFY_FETCH"]> {
+  const persistedByKey = new Map<string, any>();
   return async (reqPath, init) => {
     if (reqPath === "/api/automation/categories") {
       return new Response(
@@ -58,15 +59,20 @@ function createMockDentalfyFetch(submittedPayloads: any[] = []): NonNullable<Wor
       return new Response(JSON.stringify({ assets: [] }), { status: 200 });
     }
     if (reqPath.startsWith("/api/automation/posts/status")) {
-      return new Response(JSON.stringify({ exists: false }), { status: 200 });
+      const qs = reqPath.split("?")[1] || "";
+      const key = new URLSearchParams(qs).get("idempotencyKey") || "";
+      const hit = key ? persistedByKey.get(key) : null;
+      return new Response(JSON.stringify(hit ? { exists: true, post: hit } : { exists: false }), { status: 200 });
     }
     if (reqPath === "/api/automation/posts" && init?.method === "POST") {
       const payload = JSON.parse(String(init.body || "{}"));
       submittedPayloads.push(payload);
+      const post = { _id: `post-${submittedPayloads.length}`, slug: payload.slug, status: payload.status, title: payload.title };
+      if (payload.idempotencyKey) persistedByKey.set(String(payload.idempotencyKey), post);
       return new Response(
         JSON.stringify({
           success: true,
-          post: { _id: `post-${submittedPayloads.length}`, slug: payload.slug, status: payload.status, title: payload.title },
+          post,
         }),
         { status: 201 }
       );

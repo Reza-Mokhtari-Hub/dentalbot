@@ -334,9 +334,9 @@ export async function getScheduleCounts(db: D1DatabaseLike, now = new Date()) {
   const monthStart = new Date(now.getTime() - 30 * 86400_000).toISOString();
 
   const [dRow, wRow, mRow, activeRow] = await Promise.all([
-    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed')").bind(dayStart).first<{ cnt: number }>(),
-    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed')").bind(weekStart).first<{ cnt: number }>(),
-    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed')").bind(monthStart).first<{ cnt: number }>(),
+    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed','failed_quality_threshold','submission_failed','submission_verification_failed')").bind(dayStart).first<{ cnt: number }>(),
+    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed','failed_quality_threshold','submission_failed','submission_verification_failed')").bind(weekStart).first<{ cnt: number }>(),
+    db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE created_at >= ? AND status NOT IN ('cancelled','failed','failed_quality_threshold','submission_failed','submission_verification_failed')").bind(monthStart).first<{ cnt: number }>(),
     db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('starting','planning','researching','outlining','writing','reviewing','revising','checking_references','checking_duplicates','evaluating_quality','submitting')").first<{ cnt: number }>(),
   ]);
 

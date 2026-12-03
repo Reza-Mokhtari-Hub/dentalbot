@@ -53,6 +53,7 @@ describe("Durable 11-Step Article Pipeline & Dentalfy Integration", () => {
     }
 
     const submittedPayloads: any[] = [];
+    const persistedByKey = new Map<string, any>();
     const env: WorkerEnv = {
       DB: db,
       ENCRYPTION_MASTER_KEY: MASTER_KEY,
@@ -73,15 +74,20 @@ describe("Durable 11-Step Article Pipeline & Dentalfy Integration", () => {
           return new Response(JSON.stringify({ assets: [] }), { status: 200 });
         }
         if (reqPath.startsWith("/api/automation/posts/status")) {
-          return new Response(JSON.stringify({ exists: false }), { status: 200 });
+          const qs = reqPath.split("?")[1] || "";
+          const key = new URLSearchParams(qs).get("idempotencyKey") || "";
+          const hit = key ? persistedByKey.get(key) : null;
+          return new Response(JSON.stringify(hit ? { exists: true, post: hit } : { exists: false }), { status: 200 });
         }
         if (reqPath === "/api/automation/posts" && init?.method === "POST") {
           const payload = JSON.parse(String(init.body || "{}"));
           submittedPayloads.push(payload);
+          const post = { _id: "post-dfy-99", slug: payload.slug, status: payload.status, title: payload.title };
+          if (payload.idempotencyKey) persistedByKey.set(String(payload.idempotencyKey), post);
           return new Response(
             JSON.stringify({
               success: true,
-              post: { _id: "post-dfy-99", slug: payload.slug, status: payload.status, title: payload.title },
+              post,
             }),
             { status: 201 }
           );

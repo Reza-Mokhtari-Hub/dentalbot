@@ -6,6 +6,8 @@ import {
   fetchDentalfyContentIndex,
   fetchDentalfyMediaLibrary,
   submitArticleToDentalfy,
+  verifyDentalfyPostExists,
+  type DentalfyVerificationResult,
 } from "../dentalfy/client.ts";
 import { DentalfyContentValidationError, normalizeAndValidateDentalfyContent } from "../dentalfy/content.ts";
 import { computeCategoryBalance } from "../editorial/balancing.ts";
@@ -170,6 +172,8 @@ interface SchemaCapabilities {
   hasContinuationQueueTable: boolean;
   hasJobContinuationCols: boolean;
   hasStepCheckpointCols: boolean;
+  hasSubmissionEvidenceCols: boolean;
+  hasSubmissionAttemptsTable: boolean;
 }
 
 async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabilities> {
@@ -179,12 +183,16 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasContinuationQueueTable,
     hasJobContinuationCols,
     hasStepCheckpointCols,
+    hasSubmissionEvidenceCols,
+    hasSubmissionAttemptsTable,
   ] = await Promise.all([
     hasColumn(db, "job_steps", "execution_type"),
     hasColumn(db, "article_jobs", "last_heartbeat_at"),
     hasTable(db, "job_continuation_queue"),
     hasColumn(db, "article_jobs", "pause_reason"),
     hasColumn(db, "job_steps", "input_json"),
+    hasColumn(db, "article_jobs", "submission_verification_status"),
+    hasTable(db, "submission_attempts"),
   ]);
   return {
     hasStepVisibilityCols,
@@ -192,7 +200,155 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasContinuationQueueTable,
     hasJobContinuationCols,
     hasStepCheckpointCols,
+    hasSubmissionEvidenceCols,
+    hasSubmissionAttemptsTable,
   };
+}
+
+async function getNextSubmissionAttemptNumber(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string
+): Promise<number> {
+  if (!caps.hasSubmissionAttemptsTable) return 1;
+  try {
+    const row = await db
+      .prepare("SELECT COALESCE(MAX(attempt_number), 0) as maxAttempt FROM submission_attempts WHERE job_id = ?")
+      .bind(jobId)
+      .first<{ maxAttempt: number }>();
+    return Number(row?.maxAttempt || 0) + 1;
+  } catch {
+    return 1;
+  }
+}
+
+async function recordSubmissionAttempt(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  entry: {
+    id: string;
+    jobId: string;
+    attemptNumber: number;
+    authMode?: string | null;
+    endpoint?: string | null;
+    finalUrl?: string | null;
+    httpStatus?: number | null;
+    asyncAccepted?: boolean;
+    remotePostId?: string | null;
+    remotePostStatus?: string | null;
+    requestedStatus?: string | null;
+    verificationStatus: string;
+    verifiedViaEndpoint?: string | null;
+    durationMs?: number | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    attemptedAt?: string;
+    verifiedAt?: string | null;
+  }
+): Promise<void> {
+  if (!caps.hasSubmissionAttemptsTable) return;
+  try {
+    await db
+      .prepare(
+        `INSERT INTO submission_attempts (
+           id, job_id, attempt_number, auth_mode, endpoint, final_url, http_status,
+           async_accepted, remote_post_id, remote_post_status, requested_status,
+           verification_status, verified_via_endpoint, duration_ms, error_code,
+           error_message, attempted_at, verified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        entry.id,
+        entry.jobId,
+        entry.attemptNumber,
+        entry.authMode || null,
+        entry.endpoint || null,
+        entry.finalUrl ? redactSensitiveString(entry.finalUrl).slice(0, 500) : null,
+        entry.httpStatus ?? null,
+        entry.asyncAccepted ? 1 : 0,
+        entry.remotePostId || null,
+        entry.remotePostStatus || null,
+        entry.requestedStatus || null,
+        entry.verificationStatus,
+        entry.verifiedViaEndpoint || null,
+        entry.durationMs ?? null,
+        entry.errorCode || null,
+        entry.errorMessage ? redactSensitiveString(entry.errorMessage).slice(0, 1000) : null,
+        entry.attemptedAt || new Date().toISOString(),
+        entry.verifiedAt || null
+      )
+      .run();
+  } catch {
+    // non-fatal audit insert
+  }
+}
+
+async function persistSubmissionEvidence(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  fields: {
+    attemptId?: string | null;
+    endpoint?: string | null;
+    httpStatus?: number | null;
+    remotePostStatus?: string | null;
+    submittedAt?: string | null;
+    verificationStatus?: string | null;
+    verifiedAt?: string | null;
+    errorDetails?: string | null;
+  }
+): Promise<void> {
+  if (!caps.hasSubmissionEvidenceCols) return;
+  try {
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET submission_attempt_id = COALESCE(?, submission_attempt_id),
+             submission_endpoint = COALESCE(?, submission_endpoint),
+             submission_http_status = COALESCE(?, submission_http_status),
+             remote_post_status = COALESCE(?, remote_post_status),
+             submitted_at = COALESCE(?, submitted_at),
+             submission_verification_status = ?,
+             submission_verified_at = ?,
+             submission_error_details = ?
+         WHERE id = ?`
+      )
+      .bind(
+        fields.attemptId ?? null,
+        fields.endpoint ?? null,
+        fields.httpStatus ?? null,
+        fields.remotePostStatus ?? null,
+        fields.submittedAt ?? null,
+        fields.verificationStatus ?? null,
+        fields.verifiedAt ?? null,
+        fields.errorDetails ? redactSensitiveString(fields.errorDetails).slice(0, 1000) : null,
+        jobId
+      )
+      .run();
+  } catch {
+    // non-fatal evidence update
+  }
+}
+
+function buildQualityGateFailureMessage(audit: {
+  overallScore: number;
+  thresholdUsed: number;
+  unverifiedReferencesCount?: number;
+  safetyFlags?: string[];
+  revisionNotes?: string[];
+}): string {
+  const reasons: string[] = [
+    `امتیاز کیفیت (${audit.overallScore}/100) کمتر از حداقل حد نصاب (${audit.thresholdUsed}/100) است`,
+  ];
+  if (Number(audit.unverifiedReferencesCount || 0) > 0) {
+    reasons.push(`${audit.unverifiedReferencesCount} منبع نامعتبر/تأییدنشده`);
+  }
+  if (Array.isArray(audit.safetyFlags) && audit.safetyFlags.length > 0) {
+    reasons.push(`هشدارها: ${audit.safetyFlags.slice(0, 3).join("، ")}`);
+  } else if (Array.isArray(audit.revisionNotes) && audit.revisionNotes.length > 0) {
+    reasons.push(String(audit.revisionNotes[0]));
+  }
+  return `ارسال به دنتالفای توسط گیت کیفیت مسدود شد: ${reasons.join(" | ")}`;
 }
 
 async function logJob(
@@ -1039,7 +1195,7 @@ async function markStepCompleted(
                  waiting_reason = NULL,
                  next_retry_at = NULL,
                  updated_at = ?
-             WHERE job_id = ? AND step_name = ? AND (execution_id = ? OR execution_id IS NULL)`
+             WHERE job_id = ? AND step_name = ?`
           )
           .bind(
             meta?.executionType || "ai_model",
@@ -1052,8 +1208,7 @@ async function markStepCompleted(
             nowIso,
             nowIso,
             jobId,
-            stepName,
-            ctx?.executionId || null
+            stepName
           )
           .run();
 
@@ -1319,7 +1474,19 @@ export function isJobStalled(
   now = new Date(),
   staleThresholdMs = DEFAULT_STALE_HEARTBEAT_MS
 ): { stalled: boolean; reason: string | null; stalledStepKey: string | null; ageMs: number | null } {
-  const terminalOrWaiting = ["completed", "submitted", "cancelled", "paused", "failed", "waiting_for_provider", "scheduled"];
+  const terminalOrWaiting = [
+    "completed",
+    "submitted",
+    "cancelled",
+    "paused",
+    "failed",
+    "failed_quality_threshold",
+    "submission_pending_verification",
+    "submission_verification_failed",
+    "submission_failed",
+    "waiting_for_provider",
+    "scheduled",
+  ];
   if (terminalOrWaiting.includes(String(job?.status || ""))) {
     return { stalled: false, reason: null, stalledStepKey: null, ageMs: null };
   }
@@ -1396,7 +1563,7 @@ export async function detectAndRecoverStalledJobs(
   const candidates = await db
     .prepare(
       `SELECT * FROM article_jobs
-       WHERE status NOT IN ('completed','submitted','cancelled','paused','failed','waiting_for_provider','scheduled')
+       WHERE status NOT IN ('completed','submitted','cancelled','paused','failed','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
        ORDER BY updated_at ASC
        LIMIT 25`
     )
@@ -1437,9 +1604,9 @@ export async function detectAndRecoverStalledJobs(
                    stalled_count = COALESCE(stalled_count, 0) + 1,
                    error_summary = ?,
                    updated_at = ?
-               WHERE id = ?
-                 AND status NOT IN ('completed','submitted','cancelled','paused','failed','waiting_for_provider','scheduled')
-                 AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+                 WHERE id = ?
+                   AND status NOT IN ('completed','submitted','cancelled','paused','failed','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
+                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
             )
             .bind(
               `بازیابی خودکار از توقف اجرای مرحله ${check.stalledStepKey || job.current_stage || ""}`,
@@ -1460,7 +1627,7 @@ export async function detectAndRecoverStalledJobs(
                    error_summary = ?,
                    updated_at = ?
                WHERE id = ?
-                 AND status NOT IN ('completed','submitted','cancelled','paused','failed','waiting_for_provider','scheduled')
+                 AND status NOT IN ('completed','submitted','cancelled','paused','failed','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
                  AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
             )
             .bind(
@@ -1479,7 +1646,7 @@ export async function detectAndRecoverStalledJobs(
                  error_summary = ?,
                  updated_at = datetime('now')
              WHERE id = ?
-               AND status NOT IN ('completed','submitted','cancelled','paused','failed','waiting_for_provider','scheduled')
+               AND status NOT IN ('completed','submitted','cancelled','paused','failed','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
                AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
           )
           .bind(
@@ -1770,7 +1937,16 @@ export async function prepareJobForCheckpointRetry(
     job.lease_expires_at &&
     Date.parse(String(job.lease_expires_at)) > now.getTime();
 
-  if (leaseActive && !stallInfo.stalled && !options?.force && !["paused", "failed", "waiting_for_provider"].includes(String(job.status))) {
+  const retryableStatuses = [
+    "paused",
+    "failed",
+    "waiting_for_provider",
+    "failed_quality_threshold",
+    "submission_pending_verification",
+    "submission_verification_failed",
+    "submission_failed",
+  ];
+  if (leaseActive && !stallInfo.stalled && !options?.force && !retryableStatuses.includes(String(job.status))) {
     return {
       ok: false,
       statusCode: 409,
@@ -1829,8 +2005,30 @@ export async function prepareJobForCheckpointRetry(
 
   await cancelJobContinuations(db, jobId, "superseded_by_retry");
 
+  // If blocked by quality threshold, reset only Stage 10 so Stages 1-9 remain preserved
+  if (String(job.status) === "failed_quality_threshold") {
+    await db
+      .prepare(
+        caps.hasStepVisibilityCols
+          ? `UPDATE job_steps
+             SET status = 'pending', execution_state = 'queued', error_message = NULL, error_code = NULL, waiting_reason = NULL, updated_at = ?
+             WHERE job_id = ? AND step_name = 'quality_evaluation'`
+          : `UPDATE job_steps
+             SET status = 'pending', error_message = NULL
+             WHERE job_id = ? AND step_name = 'quality_evaluation'`
+      )
+      .bind(...(caps.hasStepVisibilityCols ? [nowIso, jobId] : [jobId]))
+      .run()
+      .catch(() => {});
+  }
+
+  const refreshedSteps = await db
+    .prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC")
+    .bind(jobId)
+    .all<Record<string, any>>();
+
   const nextStepToRun =
-    stepsRes.results.find((s) => s.status !== "completed")?.step_name ||
+    refreshedSteps.results.find((s) => s.status !== "completed")?.step_name ||
     String(job.current_stage || "topic_selection");
 
   if (caps.hasJobVisibilityCols) {
@@ -3091,6 +3289,126 @@ export async function runArticleJobPipeline(params: {
         aiRevisionNotes: resolvedReviewReport?.issues,
       });
 
+      if (!qualityAudit.passed) {
+        const blockMsg = buildQualityGateFailureMessage(qualityAudit);
+        const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_gate_block", async () => {
+          await db
+            .prepare(
+              `INSERT INTO quality_reports (
+                 id, job_id, overall_score, passed, threshold_used, dimensions_json,
+                 safety_flags_json, verified_references_count, unverified_references_count,
+                 reviewer_summary, revision_notes_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              crypto.randomUUID(),
+              jobId,
+              qualityAudit!.overallScore,
+              0,
+              qualityAudit!.thresholdUsed,
+              JSON.stringify(qualityAudit!.dimensions),
+              JSON.stringify(qualityAudit!.safetyFlags),
+              qualityAudit!.verifiedReferencesCount,
+              qualityAudit!.unverifiedReferencesCount,
+              qualityAudit!.reviewerSummary,
+              JSON.stringify(qualityAudit!.revisionNotes)
+            )
+            .run();
+
+          await db
+            .prepare("UPDATE job_steps SET output_json = ? WHERE job_id = ? AND step_name = ?")
+            .bind(JSON.stringify(qualityAudit), jobId, currentStep)
+            .run()
+            .catch(() => {});
+
+          await markStepFailed(db, caps, jobId, currentStep, blockMsg, {
+            executionId,
+            workerId,
+            executionState: "permanently_failed",
+            errorCode: "QUALITY_THRESHOLD_FAILED",
+            waitingReason: blockMsg,
+          });
+
+          if (caps.hasJobVisibilityCols) {
+            await db
+              .prepare(
+                `UPDATE article_jobs
+                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                     quality_score = ?, error_summary = ?,
+                     ${caps.hasJobContinuationCols ? "last_error_code = 'QUALITY_THRESHOLD_FAILED', pause_reason = NULL," : ""}
+                     lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                     completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(qualityAudit!.overallScore, blockMsg.slice(0, 500), jobId)
+              .run();
+          } else {
+            await db
+              .prepare(
+                `UPDATE article_jobs
+                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                     quality_score = ?, error_summary = ?,
+                     lease_owner = NULL, lease_expires_at = NULL, completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(qualityAudit!.overallScore, blockMsg.slice(0, 500), jobId)
+              .run();
+          }
+          await persistSubmissionEvidence(db, caps, jobId, {
+            verificationStatus: "blocked_quality_threshold",
+            errorDetails: blockMsg,
+          });
+          await cancelJobContinuations(db, jobId, "quality_threshold_failed");
+          return { committed: true };
+        });
+        if (!commitRes.committed) return await handleLeaseConflictReturn();
+        leaseReleased = true;
+
+        await emitStepEvent({
+          db,
+          jobId,
+          stepKey: "quality_evaluation",
+          event: "QUALITY_GATE_BLOCKED",
+          level: "error",
+          executionId,
+          workerId,
+          errorCode: "QUALITY_THRESHOLD_FAILED",
+          message: blockMsg,
+          details: {
+            overallScore: qualityAudit.overallScore,
+            thresholdUsed: qualityAudit.thresholdUsed,
+            unverifiedReferencesCount: qualityAudit.unverifiedReferencesCount,
+          },
+        });
+        await recordActivityLog(db, {
+          severity: "ERROR",
+          category: "generation",
+          action: "quality_gate_blocked",
+          description: blockMsg,
+          status: "failed",
+          jobId,
+          errorCode: "QUALITY_THRESHOLD_FAILED",
+          details: {
+            overallScore: qualityAudit.overallScore,
+            thresholdUsed: qualityAudit.thresholdUsed,
+            safetyFlags: qualityAudit.safetyFlags,
+          },
+        }).catch(() => {});
+        await createNotification(
+          db,
+          "quality_threshold_failed",
+          "error",
+          "مسدودسازی ارسال به‌دلیل کیفیت ناکافی",
+          blockMsg,
+          jobId
+        );
+        return {
+          status: "failed_quality_threshold",
+          qualityScore: qualityAudit.overallScore,
+          error: blockMsg,
+        };
+      }
+
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_report", async () => {
         const c = await markStepCompleted(db, caps, jobId, currentStep, qualityAudit, "quality_rubric", "8-dim-evaluator", 10, execCtx);
         if (!c.committed) return c;
@@ -3106,7 +3424,7 @@ export async function runArticleJobPipeline(params: {
             crypto.randomUUID(),
             jobId,
             qualityAudit!.overallScore,
-            qualityAudit!.passed ? 1 : 0,
+            1,
             qualityAudit!.thresholdUsed,
             JSON.stringify(qualityAudit!.dimensions),
             JSON.stringify(qualityAudit!.safetyFlags),
@@ -3129,6 +3447,52 @@ export async function runArticleJobPipeline(params: {
       });
     }
 
+    // Defense-in-depth quality gate check even when Stage 10 came from an earlier checkpoint
+    if (!qualityAudit || !qualityAudit.passed) {
+      const blockMsg = qualityAudit
+        ? buildQualityGateFailureMessage(qualityAudit)
+        : "ارسال به دنتالفای به‌دلیل نبود گزارش ارزیابی کیفیت معتبر مسدود شد.";
+      await db
+        .prepare(
+          caps.hasJobVisibilityCols
+            ? `UPDATE article_jobs
+               SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                   error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'QUALITY_THRESHOLD_FAILED'," : ""}
+                   lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                   completed_at = NULL, updated_at = datetime('now')
+               WHERE id = ?`
+            : `UPDATE article_jobs
+               SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                   error_summary = ?, lease_owner = NULL, lease_expires_at = NULL,
+                   completed_at = NULL, updated_at = datetime('now')
+               WHERE id = ?`
+        )
+        .bind(blockMsg.slice(0, 500), jobId)
+        .run();
+      await persistSubmissionEvidence(db, caps, jobId, {
+        verificationStatus: "blocked_quality_threshold",
+        errorDetails: blockMsg,
+      });
+      await cancelJobContinuations(db, jobId, "quality_threshold_failed");
+      leaseReleased = true;
+      await emitStepEvent({
+        db,
+        jobId,
+        stepKey: "quality_evaluation",
+        event: "QUALITY_GATE_BLOCKED",
+        level: "error",
+        executionId,
+        workerId,
+        errorCode: "QUALITY_THRESHOLD_FAILED",
+        message: blockMsg,
+      });
+      return {
+        status: "failed_quality_threshold",
+        qualityScore: qualityAudit?.overallScore,
+        error: blockMsg,
+      };
+    }
+
     const pauseCheck10 = await checkCancelledOrPaused();
     if (pauseCheck10) {
       await releaseLeaseIfOwned();
@@ -3138,7 +3502,7 @@ export async function runArticleJobPipeline(params: {
     if (yieldAfterQuality) return yieldAfterQuality;
 
     // -----------------------------------------------------------------------
-    // STAGE 11: DENTALFY SUBMISSION
+    // STAGE 11: DENTALFY SUBMISSION + INDEPENDENT REMOTE VERIFICATION
     // -----------------------------------------------------------------------
     currentStep = "dentalfy_submission";
     let submissionOut = await getCompletedStepOutput<{ postId: string; postUrl: string; status: string }>(db, jobId, currentStep);
@@ -3152,26 +3516,15 @@ export async function runArticleJobPipeline(params: {
       }
       const normalizedContentBlocks = validationRes.blocks;
 
+      // Never downgrade failed-quality articles to draft; respect explicit author/automation status boundaries
       const allowDirectPublish = Boolean(settings?.auto_publish_enabled);
       const requestedStatus = job.requested_submission_status;
-      const finalStatus: "pending" | "draft" | "published" = !qualityAudit.passed
-        ? "draft"
-        : requestedStatus === "draft"
-        ? "draft"
-        : requestedStatus === "published" && allowDirectPublish
-        ? "published"
-        : "pending";
-
-      if (!qualityAudit.passed) {
-        await createNotification(
-          db,
-          "quality_below_threshold",
-          "warning",
-          "امتیاز کیفیت زیر حد نصاب",
-          `مقاله "${finalArticle.title}" امتیاز ${qualityAudit.overallScore}/100 گرفت (حداقل ${qualityAudit.thresholdUsed}) و به‌صورت پیش‌نویس ثبت می‌شود.`,
-          jobId
-        );
-      }
+      const finalStatus: "pending" | "draft" | "published" =
+        requestedStatus === "draft"
+          ? "draft"
+          : requestedStatus === "published" && allowDirectPublish
+          ? "published"
+          : "pending";
 
       let coverImage = "";
       if (job.enable_images) {
@@ -3230,55 +3583,408 @@ export async function runArticleJobPipeline(params: {
         },
       }).catch(() => {});
 
-      const submitted = await runWithStepTimeout(
-        async () => {
+      const submitStartMs = Date.now();
+      const submittedAtIso = new Date().toISOString();
+      const attemptId = `sub-${crypto.randomUUID().slice(0, 12)}`;
+      const attemptNumber = await getNextSubmissionAttemptNumber(db, caps, jobId);
+
+      await emitStepEvent({
+        db,
+        jobId,
+        stepKey: currentStep,
+        event: "SUBMISSION_STARTED",
+        executionId,
+        workerId,
+        message: `Starting Dentalfy submission attempt #${attemptNumber} (requested status: ${finalStatus})`,
+        details: { attemptId, requestedStatus: finalStatus },
+      });
+
+      const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
+
+      const submissionExecution = await runWithStepTimeout(
+        async (): Promise<{
+          candidatePostId: string | null;
+          candidateSlug: string | null;
+          candidateStatus: string | null;
+          authModeUsed: "automation_token" | "author_session";
+          endpointUsed: string;
+          finalUrl?: string;
+          httpStatus: number;
+          asyncAccepted: boolean;
+          verification: DentalfyVerificationResult;
+        }> => {
           const priorCheck = await checkDentalfySubmissionStatus(env, job.idempotency_key, {
+            existingPostId: job.dentalfy_post_id ? String(job.dentalfy_post_id) : undefined,
             slug: payload.slug,
             title: payload.title,
             automationJobId: jobId,
           }).catch(() => ({
             exists: false,
+            verificationStatus: "submission_verification_failed" as const,
             post: undefined,
+            verifiedVia: undefined,
+            error: undefined,
           }));
-          return priorCheck.exists && priorCheck.post
-            ? {
-                post: { ...priorCheck.post, title: payload.title },
-                authModeUsed: "author_session" as const,
-                endpointUsed: "idempotency_replay",
-              }
-            : await submitArticleToDentalfy(env, payload, { requireNonEmptyContent: true });
+
+          // If a remote article already exists matching id/idempotencyKey/automationJobId/slug/title, never POST a duplicate!
+          if (priorCheck.exists && priorCheck.post && priorCheck.post._id) {
+            const matchedId = String(priorCheck.post._id);
+            const matchedStatus = String(priorCheck.post.status || finalStatus);
+            const matchedEndpoint = priorCheck.endpointUsed || "idempotency_replay";
+            return {
+              candidatePostId: matchedId,
+              candidateSlug: priorCheck.post.slug || payload.slug,
+              candidateStatus: matchedStatus,
+              authModeUsed: (matchedEndpoint.includes("/automation/") ? "automation_token" : "author_session") as
+                | "automation_token"
+                | "author_session",
+              endpointUsed: matchedEndpoint,
+              httpStatus: 200,
+              asyncAccepted: false,
+              verification: {
+                exists: true,
+                verificationStatus: "verified",
+                httpStatus: 200,
+                endpointUsed: matchedEndpoint,
+                post: priorCheck.post,
+                reason: "پست متناظر پیش‌تر در دنتالفای ثبت شده است.",
+              },
+            };
+          }
+
+          // If this job previously recorded a postId or pending verification and read probes are currently inconclusive (5xx/network),
+          // stay pending verification rather than risking a duplicate POST.
+          if (
+            (job.dentalfy_post_id || String(job.status) === "submission_pending_verification") &&
+            priorCheck.verificationStatus === "submission_pending_verification"
+          ) {
+            return {
+              candidatePostId: job.dentalfy_post_id ? String(job.dentalfy_post_id) : null,
+              candidateSlug: payload.slug,
+              candidateStatus: job.requested_submission_status || finalStatus,
+              authModeUsed: "author_session",
+              endpointUsed: "remote_read_inconclusive_guard",
+              httpStatus: 503,
+              asyncAccepted: false,
+              verification: {
+                exists: false,
+                verificationStatus: "submission_pending_verification",
+                httpStatus: 503,
+                endpointUsed: priorCheck.endpointUsed || "GET /api/posts",
+                reason:
+                  priorCheck.error ||
+                  "بررسی وجود پست قبلی در دنتالفای با خطای موقت مواجه شد؛ برای جلوگیری از تکرار، ارسال جدید متوقف شد.",
+              },
+            };
+          }
+
+          const submitted = await submitArticleToDentalfy(env, payload, { requireNonEmptyContent: true });
+
+          await emitStepEvent({
+            db,
+            jobId,
+            stepKey: currentStep,
+            event: "SUBMISSION_HTTP_RESPONSE",
+            executionId,
+            workerId,
+            message: `Dentalfy POST responded HTTP ${submitted.httpStatus} via ${submitted.endpointUsed}${submitted.asyncAccepted ? " (async_accepted)" : ""}`,
+            details: {
+              attemptId,
+              httpStatus: submitted.httpStatus,
+              endpointUsed: submitted.endpointUsed,
+              asyncAccepted: submitted.asyncAccepted,
+              returnedPostId: submitted.post?._id || null,
+            },
+          });
+
+          if (submitted.asyncAccepted) {
+            await emitStepEvent({
+              db,
+              jobId,
+              stepKey: currentStep,
+              event: "SUBMISSION_ASYNC_ACCEPTED",
+              level: "warn",
+              executionId,
+              workerId,
+              message: `Dentalfy accepted submission asynchronously without synchronous confirmation (HTTP ${submitted.httpStatus})`,
+              details: { attemptId, returnedPostId: submitted.post?._id || null },
+            });
+            return {
+              candidatePostId: submitted.post?._id ? String(submitted.post._id) : null,
+              candidateSlug: submitted.post?.slug || payload.slug,
+              candidateStatus: submitted.post?.status || finalStatus,
+              authModeUsed: submitted.authModeUsed,
+              endpointUsed: submitted.endpointUsed,
+              finalUrl: submitted.finalUrl,
+              httpStatus: submitted.httpStatus,
+              asyncAccepted: true,
+              verification: {
+                exists: false,
+                verificationStatus: "submission_pending_verification",
+                httpStatus: submitted.httpStatus,
+                endpointUsed: submitted.endpointUsed,
+                reason: `سرور دنتالفای درخواست را به‌صورت غیرهمگام پذیرفت (HTTP ${submitted.httpStatus})؛ تأیید وجود مقاله در دیتابیس هنوز نهایی نشده است.`,
+              },
+            };
+          }
+
+          await emitStepEvent({
+            db,
+            jobId,
+            stepKey: currentStep,
+            event: "SUBMISSION_VERIFICATION_STARTED",
+            executionId,
+            workerId,
+            message: `Independently verifying persisted Dentalfy article ${submitted.post._id}`,
+            details: { attemptId, candidatePostId: submitted.post._id },
+          });
+
+          const verification = await verifyDentalfyPostExists(env, {
+            postId: submitted.post._id ? String(submitted.post._id) : undefined,
+            idempotencyKey: job.idempotency_key,
+            automationJobId: jobId,
+            slug: submitted.post.slug || payload.slug,
+            title: payload.title,
+            requestedStatus: submitted.post.status || finalStatus,
+          });
+
+          return {
+            candidatePostId: verification.post?._id || (submitted.post._id ? String(submitted.post._id) : null),
+            candidateSlug: verification.post?.slug || submitted.post.slug || payload.slug,
+            candidateStatus: verification.post?.status || submitted.post.status || finalStatus,
+            authModeUsed: submitted.authModeUsed,
+            endpointUsed: submitted.endpointUsed,
+            finalUrl: submitted.finalUrl,
+            httpStatus: submitted.httpStatus,
+            asyncAccepted: false,
+            verification,
+          };
         },
         getStepTimeout(currentStep),
         "dentalfy_submission"
       );
 
-      const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
-      const postId = String(submitted.post._id);
-      const postUrl = `${baseUrl}/blog/${submitted.post.slug || postId}`;
-      const actualPostStatus = String(submitted.post.status || finalStatus);
-      submissionOut = { postId, postUrl, status: actualPostStatus };
+      const durationMs = Math.max(1, Date.now() - submitStartMs);
+      const verification = submissionExecution.verification;
 
-      const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_submission_completion", async () => {
-        const c = await markStepCompleted(db, caps, jobId, currentStep, submissionOut, "dentalfy_api", submitted.endpointUsed, 50, execCtx);
-        if (!c.committed) return c;
+      if (verification.verificationStatus !== "verified") {
+        const isPending = verification.verificationStatus === "submission_pending_verification";
+        const targetStatus: JobStatus = isPending ? "submission_pending_verification" : "submission_verification_failed";
+        const errCode = submissionExecution.asyncAccepted
+          ? "SUBMISSION_ASYNC_ACCEPTED"
+          : isPending
+          ? "SUBMISSION_VERIFICATION_INCONCLUSIVE"
+          : "SUBMISSION_VERIFICATION_FAILED";
+        const errMsg =
+          verification.reason ||
+          (isPending
+            ? "وضعیت ثبت مقاله در دنتالفای به‌طور قطعی تأیید نشد و در انتظار بررسی مجدد است."
+            : "دنتالفای پاسخ مثبت داد اما بررسی مستقل نشان داد مقاله در دیتابیس دنتالفای وجود ندارد.");
+
+        await recordSubmissionAttempt(db, caps, {
+          id: attemptId,
+          jobId,
+          attemptNumber,
+          authMode: submissionExecution.authModeUsed,
+          endpoint: submissionExecution.endpointUsed,
+          finalUrl: submissionExecution.finalUrl || null,
+          httpStatus: submissionExecution.httpStatus,
+          asyncAccepted: submissionExecution.asyncAccepted,
+          remotePostId: submissionExecution.candidatePostId,
+          remotePostStatus: submissionExecution.candidateStatus,
+          requestedStatus: finalStatus,
+          verificationStatus: targetStatus,
+          verifiedViaEndpoint: verification.endpointUsed || null,
+          durationMs,
+          errorCode: errCode,
+          errorMessage: errMsg,
+          attemptedAt: submittedAtIso,
+        });
+
+        await emitStepEvent({
+          db,
+          jobId,
+          stepKey: currentStep,
+          event: isPending ? "SUBMISSION_VERIFICATION_INCONCLUSIVE" : "SUBMISSION_VERIFICATION_FAILED",
+          level: isPending ? "warn" : "error",
+          executionId,
+          workerId,
+          durationMs,
+          errorCode: errCode,
+          message: errMsg,
+          details: {
+            attemptId,
+            candidatePostId: submissionExecution.candidatePostId,
+            endpointUsed: submissionExecution.endpointUsed,
+            httpStatus: submissionExecution.httpStatus,
+            verifiedVia: verification.endpointUsed || null,
+          },
+        });
+
+        await markStepFailed(db, caps, jobId, currentStep, errMsg, {
+          executionId,
+          workerId,
+          executionState: isPending ? "recoverable_failure" : "permanently_failed",
+          errorCode: errCode,
+          waitingReason: errMsg,
+        });
 
         await db
           .prepare(
-            `INSERT INTO topic_history (id, category_id, category_name, subtopic, topic_title, article_format, job_id, dentalfy_post_id, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            caps.hasJobVisibilityCols
+              ? `UPDATE article_jobs
+                 SET status = ?, current_stage = 'dentalfy_submission',
+                     dentalfy_post_id = COALESCE(?, dentalfy_post_id),
+                     error_summary = ?,
+                     ${caps.hasJobContinuationCols ? "last_error_code = ?, pause_reason = NULL," : ""}
+                     lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                     completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
+              : `UPDATE article_jobs
+                 SET status = ?, current_stage = 'dentalfy_submission',
+                     dentalfy_post_id = COALESCE(?, dentalfy_post_id),
+                     error_summary = ?, lease_owner = NULL, lease_expires_at = NULL,
+                     completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
           )
           .bind(
-            crypto.randomUUID(),
-            job.category_id || null,
-            topicResult!.categoryName,
-            topicResult!.subcategory || "",
-            finalArticle.title,
-            job.article_format,
-            jobId,
-            postId,
-            actualPostStatus
+            ...(caps.hasJobVisibilityCols && caps.hasJobContinuationCols
+              ? [targetStatus, submissionExecution.candidatePostId, errMsg.slice(0, 500), errCode, jobId]
+              : [targetStatus, submissionExecution.candidatePostId, errMsg.slice(0, 500), jobId])
           )
           .run();
+
+        await persistSubmissionEvidence(db, caps, jobId, {
+          attemptId,
+          endpoint: submissionExecution.endpointUsed,
+          httpStatus: submissionExecution.httpStatus,
+          remotePostStatus: submissionExecution.candidateStatus,
+          submittedAt: submittedAtIso,
+          verificationStatus: targetStatus,
+          verifiedAt: null,
+          errorDetails: errMsg,
+        });
+
+        await cancelJobContinuations(db, jobId, targetStatus);
+        leaseReleased = true;
+
+        await recordActivityLog(db, {
+          severity: isPending ? "WARNING" : "ERROR",
+          category: "dentalfy_submit",
+          action: isPending ? "submission_pending_verification" : "submission_verification_failed",
+          description: errMsg,
+          status: isPending ? "warning" : "failed",
+          jobId,
+          articleId: submissionExecution.candidatePostId || undefined,
+          errorCode: errCode,
+          durationMs,
+          details: {
+            attemptId,
+            endpointUsed: submissionExecution.endpointUsed,
+            httpStatus: submissionExecution.httpStatus,
+            verifiedVia: verification.endpointUsed || null,
+          },
+        }).catch(() => {});
+
+        await createNotification(
+          db,
+          isPending ? "submission_pending_verification" : "submission_verification_failed",
+          isPending ? "warning" : "error",
+          isPending ? "ارسال در انتظار تأیید وجود مقاله در دنتالفای" : "مقاله در دنتالفای یافت نشد (خطای تأیید ثبت)",
+          errMsg,
+          jobId
+        );
+
+        return {
+          status: targetStatus,
+          postId: submissionExecution.candidatePostId || undefined,
+          qualityScore: qualityAudit.overallScore,
+          error: errMsg,
+        };
+      }
+
+      // Remote verification confirmed the article genuinely exists in Dentalfy
+      const postId = String(verification.post?._id || submissionExecution.candidatePostId);
+      const verifiedSlug = submissionExecution.candidateSlug || postId;
+      const postUrl = `${baseUrl}/blog/${verifiedSlug}`;
+      const actualPostStatus = String(verification.post?.status || submissionExecution.candidateStatus || finalStatus);
+      const verifiedAtIso = new Date().toISOString();
+      submissionOut = { postId, postUrl, status: actualPostStatus };
+
+      await emitStepEvent({
+        db,
+        jobId,
+        stepKey: currentStep,
+        event: "SUBMISSION_VERIFICATION_SUCCEEDED",
+        executionId,
+        workerId,
+        durationMs,
+        message: `Confirmed article ${postId} exists in Dentalfy (${actualPostStatus}) via ${verification.endpointUsed}`,
+        details: {
+          attemptId,
+          postId,
+          remoteStatus: actualPostStatus,
+          verifiedVia: verification.endpointUsed,
+        },
+      });
+
+      await recordSubmissionAttempt(db, caps, {
+        id: attemptId,
+        jobId,
+        attemptNumber,
+        authMode: submissionExecution.authModeUsed,
+        endpoint: submissionExecution.endpointUsed,
+        finalUrl: submissionExecution.finalUrl || null,
+        httpStatus: submissionExecution.httpStatus,
+        asyncAccepted: false,
+        remotePostId: postId,
+        remotePostStatus: actualPostStatus,
+        requestedStatus: finalStatus,
+        verificationStatus: "verified",
+        verifiedViaEndpoint: verification.endpointUsed || null,
+        durationMs,
+        attemptedAt: submittedAtIso,
+        verifiedAt: verifiedAtIso,
+      });
+
+      const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_submission_completion", async () => {
+        const c = await markStepCompleted(
+          db,
+          caps,
+          jobId,
+          currentStep,
+          submissionOut,
+          "dentalfy_api",
+          submissionExecution.endpointUsed,
+          durationMs,
+          execCtx
+        );
+        if (!c.committed) return c;
+
+        const existingTopicRow = await db
+          .prepare("SELECT id FROM topic_history WHERE job_id = ? LIMIT 1")
+          .bind(jobId)
+          .first<{ id: string }>()
+          .catch(() => null);
+        if (!existingTopicRow) {
+          await db
+            .prepare(
+              `INSERT INTO topic_history (id, category_id, category_name, subtopic, topic_title, article_format, job_id, dentalfy_post_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              crypto.randomUUID(),
+              job.category_id || null,
+              topicResult!.categoryName,
+              topicResult!.subcategory || "",
+              finalArticle.title,
+              job.article_format,
+              jobId,
+              postId,
+              actualPostStatus
+            )
+            .run();
+        }
 
         await db
           .prepare("UPDATE category_configs SET last_generated_at = datetime('now') WHERE dentalfy_name = ?")
@@ -3297,7 +4003,7 @@ export async function runArticleJobPipeline(params: {
             )
             .bind(
               finalArticle.title,
-              submitted.post.slug || finalArticle.slug,
+              verifiedSlug,
               finalArticle.summary,
               actualPostStatus,
               postId,
@@ -3317,7 +4023,7 @@ export async function runArticleJobPipeline(params: {
             )
             .bind(
               finalArticle.title,
-              submitted.post.slug || finalArticle.slug,
+              verifiedSlug,
               finalArticle.summary,
               actualPostStatus,
               postId,
@@ -3327,6 +4033,16 @@ export async function runArticleJobPipeline(params: {
             )
             .run();
         }
+        await persistSubmissionEvidence(db, caps, jobId, {
+          attemptId,
+          endpoint: submissionExecution.endpointUsed,
+          httpStatus: submissionExecution.httpStatus,
+          remotePostStatus: actualPostStatus,
+          submittedAt: submittedAtIso,
+          verificationStatus: "verified",
+          verifiedAt: verifiedAtIso,
+          errorDetails: null,
+        });
         await markContinuationCompleted(db, caps, jobId);
         return c;
       });
@@ -3344,17 +4060,21 @@ export async function runArticleJobPipeline(params: {
         severity: "SUCCESS",
         category: "dentalfy_submit",
         action: submitAction,
-        description: `مقاله «${finalArticle.title}» با وضعیت «${actualPostStatus}» در دنتالفای ثبت شد.`,
+        description: `مقاله «${finalArticle.title}» با وضعیت «${actualPostStatus}» در دنتالفای ثبت و وجود آن تأیید شد.`,
         status: "success",
         jobId,
         articleId: postId,
-        durationMs: Date.now() - pipelineStartMs,
+        durationMs,
         details: {
           title: finalArticle.title,
           postUrl,
           status: actualPostStatus,
-          authModeUsed: submitted.authModeUsed,
-          endpointUsed: submitted.endpointUsed,
+          authModeUsed: submissionExecution.authModeUsed,
+          endpointUsed: submissionExecution.endpointUsed,
+          httpStatus: submissionExecution.httpStatus,
+          verifiedVia: verification.endpointUsed,
+          verifiedAt: verifiedAtIso,
+          attemptId,
         },
       }).catch(() => {});
 
@@ -3363,11 +4083,11 @@ export async function runArticleJobPipeline(params: {
         "article_submitted",
         "success",
         actualPostStatus === "published"
-          ? "مقاله جدید منتشر شد"
+          ? "مقاله جدید منتشر و تأیید شد"
           : actualPostStatus === "draft"
-          ? "مقاله به‌عنوان پیش‌نویس ذخیره شد"
-          : "مقاله جدید در صف بررسی تحریریه ثبت شد",
-        `مقاله "${finalArticle.title}" با امتیاز کیفیت ${qualityAudit.overallScore}/100 و ${verifiedUsedRefs.length} منبع معتبر ثبت شد (${submitted.endpointUsed}).`,
+          ? "مقاله به‌عنوان پیش‌نویس ذخیره و تأیید شد"
+          : "مقاله جدید در صف بررسی تحریریه ثبت و تأیید شد",
+        `مقاله "${finalArticle.title}" با امتیاز کیفیت ${qualityAudit.overallScore}/100 و ${verifiedUsedRefs.length} منبع معتبر ثبت و وجود آن در دنتالفای تأیید شد (${submissionExecution.endpointUsed}).`,
         jobId
       );
     }
@@ -3533,46 +4253,444 @@ export async function runArticleJobPipeline(params: {
       stackOrDetails: msg,
     }).catch(() => {});
 
-    await cancelJobContinuations(db, jobId, `failed:${resolvedErrorCode}`);
+    const isSubmissionHttpFailure = currentStep === "dentalfy_submission" && !isContentValidation;
+    const finalFailureStatus: JobStatus = isSubmissionHttpFailure ? "submission_failed" : "failed";
+
+    if (isSubmissionHttpFailure) {
+      const attemptId = `sub-${crypto.randomUUID().slice(0, 12)}`;
+      const attemptNum = await getNextSubmissionAttemptNumber(db, caps, jobId);
+      const failEndpoint = err instanceof DentalfyClientError ? "dentalfy_api" : null;
+      await recordSubmissionAttempt(db, caps, {
+        id: attemptId,
+        jobId,
+        attemptNumber: attemptNum,
+        endpoint: failEndpoint,
+        httpStatus: err instanceof DentalfyClientError ? err.status : null,
+        asyncAccepted: false,
+        requestedStatus: job.requested_submission_status || null,
+        verificationStatus: "submission_failed",
+        errorCode: resolvedErrorCode,
+        errorMessage: msg,
+      });
+      await persistSubmissionEvidence(db, caps, jobId, {
+        attemptId,
+        endpoint: failEndpoint,
+        httpStatus: err instanceof DentalfyClientError ? err.status : null,
+        submittedAt: new Date().toISOString(),
+        verificationStatus: "submission_failed",
+        errorDetails: msg,
+      });
+    }
+
+    await cancelJobContinuations(db, jobId, `${finalFailureStatus}:${resolvedErrorCode}`);
 
     if (caps.hasJobVisibilityCols) {
       if (caps.hasJobContinuationCols) {
         await db
           .prepare(
             `UPDATE article_jobs
-             SET status = 'failed', error_summary = ?, last_error_code = ?, retry_count = retry_count + 1,
-                 lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
+             SET status = ?, error_summary = ?, last_error_code = ?, retry_count = retry_count + 1,
+                 completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
              WHERE id = ? AND (execution_id = ? OR execution_id IS NULL)`
           )
-          .bind(msg.slice(0, 500), resolvedErrorCode, jobId, executionId)
+          .bind(finalFailureStatus, msg.slice(0, 500), resolvedErrorCode, jobId, executionId)
           .run();
       } else {
         await db
           .prepare(
             `UPDATE article_jobs
-             SET status = 'failed', error_summary = ?, retry_count = retry_count + 1,
-                 lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
+             SET status = ?, error_summary = ?, retry_count = retry_count + 1,
+                 completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
              WHERE id = ? AND (execution_id = ? OR execution_id IS NULL)`
           )
-          .bind(msg.slice(0, 500), jobId, executionId)
+          .bind(finalFailureStatus, msg.slice(0, 500), jobId, executionId)
           .run();
       }
     } else {
       await db
         .prepare(
           `UPDATE article_jobs
-           SET status = 'failed', error_summary = ?, retry_count = retry_count + 1,
-               lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+           SET status = ?, error_summary = ?, retry_count = retry_count + 1,
+               completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
            WHERE id = ?`
         )
-        .bind(msg.slice(0, 500), jobId)
+        .bind(finalFailureStatus, msg.slice(0, 500), jobId)
         .run();
     }
     leaseReleased = true;
 
-    await createNotification(db, "job_failed", "error", "خطا در اجرای جاب تولید مقاله", msg.slice(0, 300), jobId);
-    return { status: "failed", error: msg };
+    await createNotification(db, isSubmissionHttpFailure ? "submission_failed" : "job_failed", "error", "خطا در اجرای جاب تولید مقاله", msg.slice(0, 300), jobId);
+    return { status: finalFailureStatus, error: msg };
   } finally {
     await releaseLeaseIfOwned();
   }
+}
+
+/**
+ * Safely verifies an existing or previously reported Dentalfy submission without
+ * restarting Stages 1-10 or creating duplicate posts. Used for recovery of jobs like
+ * `job-1796310455755-1e5f69c0` and operator verification actions.
+ */
+export async function verifyOrRecoverJobSubmission(
+  env: WorkerEnv,
+  jobId: string
+): Promise<{
+  ok: boolean;
+  statusCode?: number;
+  jobId: string;
+  previousStatus: string;
+  status: JobStatus;
+  qualityBlocked?: boolean;
+  verification?: DentalfyVerificationResult;
+  message: string;
+}> {
+  const db = env.DB;
+  const caps = await getSchemaCapabilities(db);
+  const job = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
+  if (!job) {
+    return {
+      ok: false,
+      statusCode: 404,
+      jobId,
+      previousStatus: "missing",
+      status: "failed",
+      message: "Job not found",
+    };
+  }
+
+  const previousStatus = String(job.status);
+  const settings = await db
+    .prepare("SELECT * FROM automation_settings WHERE id = 'default'")
+    .first<Record<string, any>>()
+    .catch(() => null);
+  const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
+
+  const qualityStep = await db
+    .prepare("SELECT output_json FROM job_steps WHERE job_id = ? AND step_name = 'quality_evaluation'")
+    .bind(jobId)
+    .first<{ output_json: string | null }>()
+    .catch(() => null);
+  const qualityReport = await db
+    .prepare("SELECT overall_score, passed, threshold_used, unverified_references_count, safety_flags_json, revision_notes_json FROM quality_reports WHERE job_id = ? ORDER BY created_at DESC LIMIT 1")
+    .bind(jobId)
+    .first<Record<string, any>>()
+    .catch(() => null);
+
+  let parsedAudit: any = null;
+  if (qualityStep?.output_json) {
+    try {
+      parsedAudit = JSON.parse(String(qualityStep.output_json));
+    } catch {
+      parsedAudit = null;
+    }
+  } else if (qualityReport) {
+    parsedAudit = {
+      overallScore: Number(qualityReport.overall_score || 0),
+      passed: Boolean(qualityReport.passed),
+      thresholdUsed: Number(qualityReport.threshold_used || settings?.quality_threshold || 85),
+      unverifiedReferencesCount: Number(qualityReport.unverified_references_count || 0),
+      safetyFlags: (() => {
+        try {
+          return JSON.parse(String(qualityReport.safety_flags_json || "[]"));
+        } catch {
+          return [];
+        }
+      })(),
+      revisionNotes: (() => {
+        try {
+          return JSON.parse(String(qualityReport.revision_notes_json || "[]"));
+        } catch {
+          return [];
+        }
+      })(),
+    };
+  }
+
+  // Diagnostic read-only probe of any previously reported remote post ID / slug / title
+  const verification = await verifyDentalfyPostExists(env, {
+    postId: job.dentalfy_post_id ? String(job.dentalfy_post_id) : undefined,
+    idempotencyKey: job.idempotency_key ? String(job.idempotency_key) : jobId,
+    automationJobId: jobId,
+    slug: job.slug ? String(job.slug) : undefined,
+    title: job.title ? String(job.title) : undefined,
+    requestedStatus: job.requested_submission_status ? String(job.requested_submission_status) : undefined,
+  });
+
+  const attemptId = `ver-${crypto.randomUUID().slice(0, 12)}`;
+  const attemptNumber = await getNextSubmissionAttemptNumber(db, caps, jobId);
+  const nowIso = new Date().toISOString();
+
+  // Enforce blocking quality gate first (do not leave low-score article marked completed/submitted)
+  if (parsedAudit && parsedAudit.passed === false) {
+    const blockMsg = buildQualityGateFailureMessage(parsedAudit);
+    const combinedMsg = verification.exists
+      ? `${blockMsg} (پست قبلی با شناسه ${verification.post?._id} در دنتالفای با وضعیت ${verification.post?.status} مشاهده شد؛ ارسال مجدد مسدود است.)`
+      : `${blockMsg} (بررسی دنتالفای: ${verification.verificationStatus}${verification.reason ? ` — ${verification.reason}` : ""})`;
+
+    await recordSubmissionAttempt(db, caps, {
+      id: attemptId,
+      jobId,
+      attemptNumber,
+      endpoint: verification.endpointUsed || "verify_recovery",
+      remotePostId: verification.post?._id || (job.dentalfy_post_id ? String(job.dentalfy_post_id) : null),
+      remotePostStatus: verification.post?.status || null,
+      requestedStatus: job.requested_submission_status ? String(job.requested_submission_status) : null,
+      verificationStatus: verification.verificationStatus,
+      verifiedViaEndpoint: verification.endpointUsed || null,
+      errorCode: "QUALITY_THRESHOLD_FAILED",
+      errorMessage: combinedMsg,
+      verifiedAt: verification.exists ? nowIso : null,
+    });
+
+    await db
+      .prepare(
+        caps.hasJobContinuationCols
+          ? `UPDATE article_jobs
+             SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 quality_score = ?, error_summary = ?, last_error_code = 'QUALITY_THRESHOLD_FAILED',
+                 completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+          : `UPDATE article_jobs
+             SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 quality_score = ?, error_summary = ?,
+                 completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+      )
+      .bind(Number(parsedAudit.overallScore || job.quality_score || 0), combinedMsg.slice(0, 500), jobId)
+      .run();
+
+    await persistSubmissionEvidence(db, caps, jobId, {
+      attemptId,
+      endpoint: verification.endpointUsed || job.submission_endpoint || null,
+      remotePostStatus: verification.post?.status || null,
+      verificationStatus: verification.exists ? "blocked_quality_threshold" : verification.verificationStatus,
+      verifiedAt: verification.exists ? nowIso : null,
+      errorDetails: combinedMsg,
+    });
+
+    await markStepFailed(db, caps, jobId, "quality_evaluation", blockMsg, {
+      recoveryOverride: true,
+      executionState: "permanently_failed",
+      errorCode: "QUALITY_THRESHOLD_FAILED",
+      waitingReason: blockMsg,
+    });
+
+    await emitStepEvent({
+      db,
+      jobId,
+      stepKey: "quality_evaluation",
+      event: "QUALITY_GATE_BLOCKED",
+      level: "error",
+      errorCode: "QUALITY_THRESHOLD_FAILED",
+      message: combinedMsg,
+    });
+
+    await recordActivityLog(db, {
+      severity: "ERROR",
+      category: "generation",
+      action: "recovery_quality_gate_enforced",
+      description: combinedMsg,
+      status: "failed",
+      jobId,
+      articleId: job.dentalfy_post_id ? String(job.dentalfy_post_id) : undefined,
+      errorCode: "QUALITY_THRESHOLD_FAILED",
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      jobId,
+      previousStatus,
+      status: "failed_quality_threshold",
+      qualityBlocked: true,
+      verification,
+      message: combinedMsg,
+    };
+  }
+
+  if (verification.verificationStatus === "verified") {
+    const verifiedPostId = String(verification.post?._id || job.dentalfy_post_id);
+    const verifiedSlug = verification.post?.slug || job.slug || verifiedPostId;
+    const postUrl = `${baseUrl}/blog/${verifiedSlug}`;
+    const actualStatus = String(verification.post?.status || job.requested_submission_status || "pending");
+
+    await recordSubmissionAttempt(db, caps, {
+      id: attemptId,
+      jobId,
+      attemptNumber,
+      endpoint: verification.endpointUsed || "verify_recovery",
+      httpStatus: 200,
+      remotePostId: verifiedPostId,
+      remotePostStatus: actualStatus,
+      requestedStatus: job.requested_submission_status ? String(job.requested_submission_status) : null,
+      verificationStatus: "verified",
+      verifiedViaEndpoint: verification.endpointUsed || null,
+      verifiedAt: nowIso,
+    });
+
+    await markStepCompleted(
+      db,
+      caps,
+      jobId,
+      "dentalfy_submission",
+      { postId: verifiedPostId, postUrl, status: actualStatus },
+      "dentalfy_api",
+      verification.endpointUsed || "verify_recovery",
+      1,
+      { executionId: "verify-recovery", workerId: "verify-recovery", recoveryOverride: true }
+    );
+
+    const existingTopic = await db
+      .prepare("SELECT id FROM topic_history WHERE job_id = ? LIMIT 1")
+      .bind(jobId)
+      .first<{ id: string }>()
+      .catch(() => null);
+    if (!existingTopic && job.title) {
+      await db
+        .prepare(
+          `INSERT INTO topic_history (id, category_id, category_name, subtopic, topic_title, article_format, job_id, dentalfy_post_id, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          crypto.randomUUID(),
+          job.category_id || null,
+          job.category_name || "",
+          "",
+          String(job.title),
+          job.article_format || "clinical_guide",
+          jobId,
+          verifiedPostId,
+          actualStatus
+        )
+        .run()
+        .catch(() => {});
+    }
+
+    await db
+      .prepare(
+        caps.hasJobContinuationCols
+          ? `UPDATE article_jobs
+             SET status = 'completed', current_stage = 'completed',
+                 dentalfy_post_id = ?, dentalfy_post_url = ?, requested_submission_status = ?,
+                 slug = COALESCE(?, slug), error_summary = NULL, last_error_code = NULL,
+                 completed_at = COALESCE(completed_at, datetime('now')),
+                 lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+          : `UPDATE article_jobs
+             SET status = 'completed', current_stage = 'completed',
+                 dentalfy_post_id = ?, dentalfy_post_url = ?, requested_submission_status = ?,
+                 slug = COALESCE(?, slug), error_summary = NULL,
+                 completed_at = COALESCE(completed_at, datetime('now')),
+                 lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+      )
+      .bind(verifiedPostId, postUrl, actualStatus, verifiedSlug, jobId)
+      .run();
+
+    await persistSubmissionEvidence(db, caps, jobId, {
+      attemptId,
+      endpoint: verification.endpointUsed || null,
+      httpStatus: 200,
+      remotePostStatus: actualStatus,
+      verificationStatus: "verified",
+      verifiedAt: nowIso,
+      errorDetails: null,
+    });
+
+    await emitStepEvent({
+      db,
+      jobId,
+      stepKey: "dentalfy_submission",
+      event: "SUBMISSION_VERIFICATION_SUCCEEDED",
+      message: `Verified existing Dentalfy post ${verifiedPostId} (${actualStatus}) via ${verification.endpointUsed}`,
+    });
+
+    return {
+      ok: true,
+      jobId,
+      previousStatus,
+      status: "completed",
+      verification,
+      message: `مقاله با شناسه ${verifiedPostId} و وضعیت «${actualStatus}» در دنتالفای تأیید شد.`,
+    };
+  }
+
+  const targetStatus: JobStatus =
+    verification.verificationStatus === "submission_pending_verification"
+      ? "submission_pending_verification"
+      : "submission_verification_failed";
+  const errCode =
+    targetStatus === "submission_pending_verification"
+      ? "SUBMISSION_VERIFICATION_INCONCLUSIVE"
+      : "SUBMISSION_VERIFICATION_FAILED";
+  const msg =
+    verification.reason ||
+    (targetStatus === "submission_pending_verification"
+      ? "بررسی وجود مقاله در دنتالفای به‌طور قطعی به نتیجه نرسید."
+      : "مقاله گزارش‌شده در دنتالفای یافت نشد.");
+
+  await recordSubmissionAttempt(db, caps, {
+    id: attemptId,
+    jobId,
+    attemptNumber,
+    endpoint: verification.endpointUsed || "verify_recovery",
+    remotePostId: verification.post?._id || (job.dentalfy_post_id ? String(job.dentalfy_post_id) : null),
+    remotePostStatus: verification.post?.status || null,
+    requestedStatus: job.requested_submission_status ? String(job.requested_submission_status) : null,
+    verificationStatus: targetStatus,
+    verifiedViaEndpoint: verification.endpointUsed || null,
+    errorCode: errCode,
+    errorMessage: msg,
+  });
+
+  await markStepFailed(db, caps, jobId, "dentalfy_submission", msg, {
+    recoveryOverride: true,
+    executionState: targetStatus === "submission_pending_verification" ? "recoverable_failure" : "permanently_failed",
+    errorCode: errCode,
+    waitingReason: msg,
+  });
+
+  await db
+    .prepare(
+      caps.hasJobContinuationCols
+        ? `UPDATE article_jobs
+           SET status = ?, current_stage = 'dentalfy_submission',
+               error_summary = ?, last_error_code = ?, completed_at = NULL,
+               lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+           WHERE id = ?`
+        : `UPDATE article_jobs
+           SET status = ?, current_stage = 'dentalfy_submission',
+               error_summary = ?, completed_at = NULL,
+               lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+           WHERE id = ?`
+    )
+    .bind(...(caps.hasJobContinuationCols ? [targetStatus, msg.slice(0, 500), errCode, jobId] : [targetStatus, msg.slice(0, 500), jobId]))
+    .run();
+
+  await persistSubmissionEvidence(db, caps, jobId, {
+    attemptId,
+    endpoint: verification.endpointUsed || null,
+    remotePostStatus: verification.post?.status || null,
+    verificationStatus: targetStatus,
+    verifiedAt: null,
+    errorDetails: msg,
+  });
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: "dentalfy_submission",
+    event: targetStatus === "submission_pending_verification" ? "SUBMISSION_VERIFICATION_INCONCLUSIVE" : "SUBMISSION_VERIFICATION_FAILED",
+    level: targetStatus === "submission_pending_verification" ? "warn" : "error",
+    errorCode: errCode,
+    message: msg,
+  });
+
+  return {
+    ok: true,
+    jobId,
+    previousStatus,
+    status: targetStatus,
+    verification,
+    message: msg,
+  };
 }

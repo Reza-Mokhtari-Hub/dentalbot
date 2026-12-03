@@ -548,14 +548,14 @@ describe("Author Auth, Sanitized Activity Logs, and Weekly Reports", () => {
 
     try {
       const pipeRes = await runArticleJobPipeline({ env, jobId, adapterFactory: mockAdapterFactory });
-      assert.equal(pipeRes.status, "failed");
+      assert.equal(pipeRes.status, "submission_failed");
     } finally {
       globalThis.fetch = originalFetch;
     }
 
-    // Must record failed status (not completed) and log ERROR in error_logs
+    // Must record submission_failed status (not completed) and log ERROR in error_logs
     const jobRow = await db.prepare("SELECT status FROM article_jobs WHERE id = ?").bind(jobId).first<any>();
-    assert.equal(jobRow.status, "failed");
+    assert.equal(jobRow.status, "submission_failed");
 
     const submitErrs = await queryErrorLogs(db, { jobId, category: "dentalfy_submit" });
     assert.ok(submitErrs.length >= 1);

@@ -29,6 +29,7 @@ const ALL_MIGRATIONS = [
   fs.readFileSync(new URL("../migrations/0005_step_execution_visibility.sql", import.meta.url), "utf8"),
   fs.readFileSync(new URL("../migrations/0006_model_modalities.sql", import.meta.url), "utf8"),
   fs.readFileSync(new URL("../migrations/0007_workflow_continuation_reliability.sql", import.meta.url), "utf8"),
+  fs.readFileSync(new URL("../migrations/0008_submission_verification_and_quality_gate.sql", import.meta.url), "utf8"),
 ].join("\n");
 
 const MASTER_KEY = "test-master-encryption-key-32-bytes!!";
@@ -43,6 +44,8 @@ function createMockDentalfyFetch(
   submittedPayloads: any[] = [],
   options?: { failPostsPost?: boolean }
 ): NonNullable<WorkerEnv["LOCAL_DENTALFY_FETCH"]> {
+  const persistedByKey = new Map<string, any>();
+  const persistedById = new Map<string, any>();
   return async (reqPath, init) => {
     if (reqPath === "/api/automation/categories") {
       return new Response(
@@ -59,7 +62,17 @@ function createMockDentalfyFetch(
       return new Response(JSON.stringify({ assets: [] }), { status: 200 });
     }
     if (reqPath.startsWith("/api/automation/posts/status")) {
-      return new Response(JSON.stringify({ exists: false }), { status: 200 });
+      const qs = reqPath.split("?")[1] || "";
+      const key = new URLSearchParams(qs).get("idempotencyKey") || "";
+      const found = key ? persistedByKey.get(key) : null;
+      return new Response(JSON.stringify(found ? { exists: true, post: found } : { exists: false }), { status: 200 });
+    }
+    if (reqPath.startsWith("/api/posts/")) {
+      const id = reqPath.replace("/api/posts/", "").split("?")[0];
+      const found = persistedById.get(id);
+      return found
+        ? new Response(JSON.stringify({ post: found }), { status: 200 })
+        : new Response(JSON.stringify({ message: "Not found" }), { status: 404 });
     }
     if (reqPath === "/api/automation/posts" && init?.method === "POST") {
       if (options?.failPostsPost) {
@@ -67,15 +80,20 @@ function createMockDentalfyFetch(
       }
       const payload = JSON.parse(String(init.body || "{}"));
       submittedPayloads.push(payload);
+      const post = {
+        _id: `post-${submittedPayloads.length}`,
+        slug: payload.slug,
+        status: payload.status === "published" && !payload.allowDirectPublish ? "pending" : payload.status,
+        title: payload.title,
+        automationJobId: payload.automationJobId,
+        idempotencyKey: payload.idempotencyKey,
+      };
+      if (payload.idempotencyKey) persistedByKey.set(String(payload.idempotencyKey), post);
+      persistedById.set(post._id, post);
       return new Response(
         JSON.stringify({
           success: true,
-          post: {
-            _id: `post-${submittedPayloads.length}`,
-            slug: payload.slug,
-            status: payload.status === "published" && !payload.allowDirectPublish ? "pending" : payload.status,
-            title: payload.title,
-          },
+          post,
         }),
         { status: 201 }
       );
@@ -114,7 +132,8 @@ function validPersianParagraph(): string {
   return (
     "شستشوی فعال کانال ریشه با امواج اولتراسونیک غیرفعال یک پروتکل علمی و بالینی موثر برای ارتقای ضدعفونی سیستم کانال ریشه در درمان‌های اندودنتیکس است. " +
     "بر اساس شواهد کارآزمایی‌های بالینی و مرورهای نظام‌مند، ایجاد جریان آکوستیک و میکروکاویتاسیون سبب نفوذ بهتر هیپوکلریت سدیم به کانال‌های جانبی و ایستموس‌ها می‌شود. " +
-    "رعایت فاصله ایمن دو تا سه میلی‌متری از اپکس و جلوگیری از تماس فایل با دیواره عاجی برای پیشگیری از خطاهای تکنیکی ضروری است و نیازمند قضاوت بالینی دقیق دندانپزشک می‌باشد."
+    "رعایت فاصله ایمن دو تا سه میلی‌متری از اپکس و جلوگیری از تماس فایل با دیواره عاجی برای پیشگیری از خطاهای تکنیکی ضروری است و نیازمند قضاوت بالینی دقیق دندانپزشک می‌باشد. " +
+    "تنظیم توان مناسب دستگاه اولتراسونیک و استفاده از سوزن‌های نازک انعطاف‌پذیر در شستشوی نهایی باعث پاکسازی موثر لایه اسمیر و کاهش بار باکتریایی در نواحی غیرقابل دسترس کانال‌های منحنی می‌شود."
   );
 }
 
@@ -912,9 +931,9 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
       ["independent_review", buildStructuredResponse("medical_evidence_review", { needsRevision: false })],
       ["revision", { ...buildStructuredResponse("article_writing"), blocks: [{ id: "bad", type: "text" }] }],
       ["reference_check", await createResearchOverride().providers.pubmed()],
-      ["seo_packaging", { packaged: true }],
+      ["duplicate_check", { passed: true, highestScore: 0.1, reason: "unique", matches: [] }],
       [
-        "quality_check",
+        "quality_evaluation",
         {
           overallScore: 90,
           passed: true,

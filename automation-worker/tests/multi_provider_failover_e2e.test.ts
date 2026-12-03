@@ -895,6 +895,7 @@ describe("Comprehensive Multi-Provider Failover, Recovery & E2E Article Pipeline
       generateEmbeddings: async () => [],
     });
 
+    const persistedByKey = new Map<string, any>();
     const e2eEnv: WorkerEnv = {
       DB: db,
       ENCRYPTION_MASTER_KEY: MASTER_KEY,
@@ -916,15 +917,20 @@ describe("Comprehensive Multi-Provider Failover, Recovery & E2E Article Pipeline
           return new Response(JSON.stringify({ assets: [] }), { status: 200 });
         }
         if (reqPath.startsWith("/api/automation/posts/status")) {
-          return new Response(JSON.stringify({ exists: false }), { status: 200 });
+          const qs = reqPath.split("?")[1] || "";
+          const key = new URLSearchParams(qs).get("idempotencyKey") || "";
+          const hit = key ? persistedByKey.get(key) : null;
+          return new Response(JSON.stringify(hit ? { exists: true, post: hit } : { exists: false }), { status: 200 });
         }
         if (reqPath === "/api/automation/posts" && init?.method === "POST") {
           const payload = JSON.parse(String(init.body || "{}"));
           submittedDrafts.push({ title: payload.title, status: payload.status });
+          const post = { _id: "dfy-post-e2e-1", slug: payload.slug, status: payload.status, title: payload.title };
+          if (payload.idempotencyKey) persistedByKey.set(String(payload.idempotencyKey), post);
           return new Response(
             JSON.stringify({
               success: true,
-              post: { _id: "dfy-post-e2e-1", slug: payload.slug, status: payload.status, title: payload.title },
+              post,
             }),
             { status: 201 }
           );

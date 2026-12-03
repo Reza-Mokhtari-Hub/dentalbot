@@ -57,6 +57,7 @@ import {
   runArticleJobPipeline,
   STEP_METADATA,
   syncCategoriesAndArticleIndex,
+  verifyOrRecoverJobSubmission,
 } from "./jobs/pipeline.ts";
 import {
   cleanupExpiredLogs,
@@ -663,7 +664,7 @@ export async function handleWorkerRequest(
       ] = await Promise.all([
         db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed' AND requested_submission_status = 'pending'").first<{ cnt: number }>(),
         db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed'").first<{ cnt: number }>(),
-        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('failed','waiting_for_provider')").first<{ cnt: number }>(),
+        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('failed','waiting_for_provider','failed_quality_threshold','submission_failed','submission_verification_failed','submission_pending_verification')").first<{ cnt: number }>(),
         db.prepare("SELECT COUNT(*) as cnt FROM topic_candidates WHERE status = 'rejected'").first<{ cnt: number }>(),
         db.prepare("SELECT AVG(overall_score) as avgScore FROM quality_reports").first<{ avgScore: number | null }>(),
         db
@@ -1878,12 +1879,13 @@ export async function handleWorkerRequest(
     const jobDetailMatch = /^\/api\/v1\/jobs\/([^/]+)$/.exec(path);
     if (jobDetailMatch && method === "GET") {
       const id = jobDetailMatch[1];
-      const [hasOrch, hasFailHist, hasQueueTbl] = await Promise.all([
+      const [hasOrch, hasFailHist, hasQueueTbl, hasSubAttemptsTbl] = await Promise.all([
         hasTable(db, "job_orchestration_state"),
         hasTable(db, "model_failure_history"),
         hasTable(db, "job_continuation_queue"),
+        hasTable(db, "submission_attempts"),
       ]);
-      const [job, steps, logs, qualityReport, orchestrationState, failureHistory, continuationQueue] = await Promise.all([
+      const [job, steps, logs, qualityReport, orchestrationState, failureHistory, continuationQueue, submissionAttempts] = await Promise.all([
         db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first<Record<string, any>>(),
         db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at DESC LIMIT 100").bind(id).all(),
@@ -1896,6 +1898,9 @@ export async function handleWorkerRequest(
           : Promise.resolve({ results: [] }),
         hasQueueTbl
           ? db.prepare("SELECT * FROM job_continuation_queue WHERE job_id = ? ORDER BY created_at DESC LIMIT 15").bind(id).all()
+          : Promise.resolve({ results: [] }),
+        hasSubAttemptsTbl
+          ? db.prepare("SELECT * FROM submission_attempts WHERE job_id = ? ORDER BY attempt_number DESC, attempted_at DESC LIMIT 20").bind(id).all()
           : Promise.resolve({ results: [] }),
       ]);
       if (!job) return respond({ success: false, error: "Job not found" }, 404);
@@ -1943,7 +1948,15 @@ export async function handleWorkerRequest(
         orchestrationState,
         failureHistory: failureHistory.results,
         continuationQueue: continuationQueue.results,
+        submissionAttempts: submissionAttempts.results,
       });
+    }
+
+    const verifyJobMatch = /^\/api\/v1\/jobs\/([^/]+)\/verify-submission$/.exec(path);
+    if (verifyJobMatch && method === "POST") {
+      const id = verifyJobMatch[1];
+      const result = await verifyOrRecoverJobSubmission(env, id);
+      return respond({ success: result.ok, ...result }, result.statusCode || 200);
     }
 
     if (path === "/api/v1/jobs/generate" && method === "POST") {
@@ -2115,6 +2128,14 @@ export async function handleWorkerRequest(
     // 10. ARTICLES, QUALITY REPORTS, DUPLICATES, USAGE & LOGS
     // -----------------------------------------------------------------------
     if (path === "/api/v1/articles" && method === "GET") {
+      const hasEvidenceCols = await hasColumn(db, "article_jobs", "submission_verification_status");
+      const evidenceSelect = hasEvidenceCols
+        ? `, j.submission_verification_status as submissionVerificationStatus,
+           j.submission_endpoint as submissionEndpoint,
+           j.submission_http_status as submissionHttpStatus,
+           j.remote_post_status as remotePostStatus,
+           j.submission_verified_at as submissionVerifiedAt`
+        : "";
       const rows = await db
         .prepare(
           `SELECT j.id, j.title, j.slug, j.category_name as categoryName, j.status,
@@ -2122,9 +2143,10 @@ export async function handleWorkerRequest(
                   j.duplicate_score as duplicateScore, j.models_used_json as modelsUsedJson,
                   j.references_json as referencesJson, j.dentalfy_post_id as dentalfyPostId,
                   j.dentalfy_post_url as dentalfyPostUrl, j.article_payload_json as articlePayloadJson,
-                  j.created_at as createdAt, j.completed_at as completedAt
+                  j.created_at as createdAt, j.completed_at as completedAt${evidenceSelect}
            FROM article_jobs j
-           WHERE j.dentalfy_post_id IS NOT NULL OR j.article_payload_json IS NOT NULL
+           WHERE j.status IN ('completed', 'submitted')
+             AND j.dentalfy_post_id IS NOT NULL
            ORDER BY j.created_at DESC LIMIT 100`
         )
         .all();

@@ -141,8 +141,12 @@ export type JobStatus =
   | "checking_references"
   | "checking_duplicates"
   | "evaluating_quality"
+  | "failed_quality_threshold"
   | "ready_for_submission"
   | "submitting"
+  | "submission_pending_verification"
+  | "submission_verification_failed"
+  | "submission_failed"
   | "submitted"
   | "completed"
   | "waiting_for_provider"
@@ -204,7 +208,15 @@ export type StepLifecycleEvent =
   | "STALE_JOB_DETECTED"
   | "LEASE_RECOVERED"
   | "EXECUTION_RECOVERED"
-  | "SUBMISSION_VALIDATION_FAILED";
+  | "SUBMISSION_VALIDATION_FAILED"
+  | "QUALITY_GATE_BLOCKED"
+  | "SUBMISSION_STARTED"
+  | "SUBMISSION_HTTP_RESPONSE"
+  | "SUBMISSION_ASYNC_ACCEPTED"
+  | "SUBMISSION_VERIFICATION_STARTED"
+  | "SUBMISSION_VERIFICATION_SUCCEEDED"
+  | "SUBMISSION_VERIFICATION_FAILED"
+  | "SUBMISSION_VERIFICATION_INCONCLUSIVE";
 
 export type ScheduleMode = "daily" | "interval" | "weekly" | "custom";
 

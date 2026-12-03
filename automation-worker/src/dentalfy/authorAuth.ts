@@ -151,6 +151,66 @@ export function toPublicAuthorConnection(row: AuthorConnectionRow): AuthorConnec
   };
 }
 
+export function isSameDentalfySiteHost(hostA: string, hostB: string): boolean {
+  const norm = (h: string) => h.trim().toLowerCase().replace(/^www\./, "");
+  return Boolean(norm(hostA) && norm(hostA) === norm(hostB));
+}
+
+export async function fetchDentalfyWithSameSiteRedirects(
+  urlStr: string,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<{ response: Response; finalUrl: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  try {
+    let currentUrl = urlStr;
+    let currentInit: RequestInit = { ...init, redirect: "manual", signal: controller.signal };
+
+    for (let hop = 0; hop < 4; hop++) {
+      const res = await fetch(currentUrl, currentInit);
+      if (![301, 302, 303, 307, 308].includes(res.status)) {
+        return { response: res, finalUrl: currentUrl };
+      }
+
+      const location = res.headers.get("location");
+      if (!location) {
+        return { response: res, finalUrl: currentUrl };
+      }
+
+      const fromUrl = new URL(currentUrl);
+      const nextUrl = new URL(location, currentUrl);
+
+      if (nextUrl.protocol !== "https:" && fromUrl.protocol === "https:") {
+        throw new Error(`Unsafe protocol downgrade redirect blocked (${nextUrl.protocol})`);
+      }
+
+      if (!isSameDentalfySiteHost(fromUrl.hostname, nextUrl.hostname)) {
+        throw new Error(`Cross-domain redirect blocked (${fromUrl.hostname} -> ${nextUrl.hostname})`);
+      }
+
+      const method = (currentInit.method || "GET").toUpperCase();
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore stream cancel errors
+      }
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method !== "GET" && method !== "HEAD")) {
+        currentInit = {
+          ...currentInit,
+          method: "GET",
+          body: undefined,
+        };
+      }
+      currentUrl = nextUrl.toString();
+    }
+
+    throw new Error("Too many same-site redirects from Dentalfy");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function rawDentalfyRequest(
   env: WorkerEnv,
   baseUrl: string,
@@ -162,13 +222,9 @@ async function rawDentalfyRequest(
     return env.LOCAL_DENTALFY_FETCH(path, init);
   }
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
   try {
-    return await fetch(`${cleanBase}${path}`, {
-      ...init,
-      signal: controller.signal,
-    });
+    const { response } = await fetchDentalfyWithSameSiteRedirects(`${cleanBase}${path}`, init, timeoutMs);
+    return response;
   } catch (err: any) {
     const msg = String(err?.message || err || "");
     const isTimeout = msg.toLowerCase().includes("abort") || msg.toLowerCase().includes("timeout");
@@ -177,8 +233,6 @@ async function rawDentalfyRequest(
       isTimeout ? 408 : null,
       "unavailable"
     );
-  } finally {
-    clearTimeout(timer);
   }
 }
 

@@ -32,6 +32,7 @@ import {
   JOB_STATUS_LABELS,
   STEP_EXECUTION_STATE_META,
   STEP_EXECUTION_TYPE_LABELS,
+  SUBMISSION_VERIFICATION_LABELS,
   type AutomationSubTab,
 } from "./automationApi";
 
@@ -193,12 +194,30 @@ export function JobsAndReportsModule({
   React.useEffect(() => {
     if (mode !== "queue") return;
     const hasActiveJob = jobs.some(
-      (j) => !["completed", "submitted", "cancelled", "failed", "paused"].includes(j.status)
+      (j) =>
+        ![
+          "completed",
+          "submitted",
+          "cancelled",
+          "failed",
+          "failed_quality_threshold",
+          "submission_verification_failed",
+          "submission_failed",
+          "paused",
+        ].includes(j.status)
     );
     const openDetailId = selectedJobDetail?.job?.id;
     const openDetailActive =
       openDetailId &&
-      !["completed", "submitted", "cancelled", "failed"].includes(selectedJobDetail?.job?.status || "");
+      ![
+        "completed",
+        "submitted",
+        "cancelled",
+        "failed",
+        "failed_quality_threshold",
+        "submission_verification_failed",
+        "submission_failed",
+      ].includes(selectedJobDetail?.job?.status || "");
     if (!hasActiveJob && !openDetailActive) return;
 
     const timer = setInterval(() => {
@@ -647,7 +666,7 @@ export function JobsAndReportsModule({
               گزارش‌های کنترل و ارزیابی کیفیت ۸ بعدی ({qualityReports.length.toLocaleString("fa-IR")})
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              مقالات زیر حد نصاب ({settings?.quality_threshold || 85}/۱۰۰) به‌صورت خودکار وارد چرخه بازنویسی (Auto-Revision) می‌شوند.
+              مقالات زیر حد نصاب ({settings?.quality_threshold || 85}/۱۰۰) توسط گیت کیفیت مسدود شده و بدون ارتقای امتیاز به دنتالفای ارسال نمی‌شوند.
             </p>
           </div>
           <button
@@ -907,20 +926,21 @@ export function JobsAndReportsModule({
   // SECTION 14: FAILED JOBS, QUEUE & RETRY MANAGEMENT
   // =========================================================================
   if (mode === "queue") {
+    const FAILED_OR_ATTENTION_STATUSES = [
+      "failed",
+      "waiting_for_provider",
+      "failed_quality_threshold",
+      "submission_pending_verification",
+      "submission_verification_failed",
+      "submission_failed",
+      "paused",
+    ];
     const filteredJobs = jobs.filter((j) => {
       if (queueFilter === "failed") {
-        return ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status) || Boolean(j.isStalled);
+        return FAILED_OR_ATTENTION_STATUSES.includes(j.status) || Boolean(j.isStalled);
       }
       if (queueFilter === "active") {
-        return ![
-          "completed",
-          "submitted",
-          "cancelled",
-          "failed",
-          "waiting_for_provider",
-          "failed_quality_threshold",
-          "paused",
-        ].includes(j.status);
+        return !["completed", "submitted", "cancelled", ...FAILED_OR_ATTENTION_STATUSES].includes(j.status);
       }
       if (queueFilter === "completed") {
         return ["completed", "submitted"].includes(j.status);
@@ -986,11 +1006,9 @@ export function JobsAndReportsModule({
             { id: "all", label: `همه کارها (${jobs.length})` },
             {
               id: "failed",
-              label: `ناموفق / متوقف / منتظر مدل (${
+              label: `ناموفق / متوقف / نیازمند بررسی (${
                 jobs.filter(
-                  (j) =>
-                    ["failed", "waiting_for_provider", "failed_quality_threshold", "paused"].includes(j.status) ||
-                    Boolean(j.isStalled)
+                  (j) => FAILED_OR_ATTENTION_STATUSES.includes(j.status) || Boolean(j.isStalled)
                 ).length
               })`,
             },
@@ -1033,8 +1051,26 @@ export function JobsAndReportsModule({
                 const st = JOB_STATUS_LABELS[j.status] || { label: j.status, tone: "slate" };
                 const canControl = !["completed", "submitted", "cancelled"].includes(j.status);
                 const canRetryCheckpoint =
-                  ["paused", "failed", "waiting_for_provider", "failed_quality_threshold", "queued"].includes(j.status) ||
-                  Boolean(j.isStalled);
+                  [
+                    "paused",
+                    "failed",
+                    "waiting_for_provider",
+                    "failed_quality_threshold",
+                    "submission_pending_verification",
+                    "submission_verification_failed",
+                    "submission_failed",
+                    "queued",
+                  ].includes(j.status) || Boolean(j.isStalled);
+                const canVerifySubmission = Boolean(
+                  j.dentalfy_post_id ||
+                    ["submission_pending_verification", "submission_verification_failed", "completed", "submitted"].includes(j.status)
+                );
+                const verMeta = j.submission_verification_status
+                  ? SUBMISSION_VERIFICATION_LABELS[j.submission_verification_status] || {
+                      label: j.submission_verification_status,
+                      tone: "slate",
+                    }
+                  : null;
                 const activeExecLabel = j.activeStep
                   ? j.activeStep.provider_id
                     ? `${j.activeStep.provider_id} / ${j.activeStep.model_id}`
@@ -1062,6 +1098,21 @@ export function JobsAndReportsModule({
                         >
                           {j.waitingForContinuation ? "در انتظار ادامه خودکار مرحله بعدی" : st.label}
                         </span>
+                        {verMeta && (
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              verMeta.tone === "emerald"
+                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                : verMeta.tone === "amber"
+                                ? "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                                : verMeta.tone === "rose"
+                                ? "bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
+                                : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            }`}
+                          >
+                            {verMeta.label}
+                          </span>
+                        )}
                         {j.status === "paused" && j.pause_reason === "manual" && (
                           <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                             توقف دستی
@@ -1082,7 +1133,9 @@ export function JobsAndReportsModule({
                       <p className="text-[11px] text-slate-500 tabular-nums">
                         دسته: {j.category_name || "خودکار"} · مرحله فعلی: {j.current_stage || "—"}
                         {activeExecLabel && !j.isStalled ? ` · اجرا: ${activeExecLabel}` : ""} · کیفیت:{" "}
-                        {j.quality_score !== null && j.quality_score !== undefined ? `${j.quality_score}/100` : "—"} ·{" "}
+                        {j.quality_score !== null && j.quality_score !== undefined ? `${j.quality_score}/100` : "—"}
+                        {j.dentalfy_post_id ? ` · شناسه دنتالفای: ${j.dentalfy_post_id}` : ""}
+                        {j.remote_post_status ? ` (${j.remote_post_status})` : ""} ·{" "}
                         {j.created_at ? new Date(j.created_at).toLocaleString("fa-IR") : ""}
                       </p>
                       {j.continuationEntry && j.status === "queued" && (
@@ -1109,6 +1162,26 @@ export function JobsAndReportsModule({
                         <Eye className="w-3.5 h-3.5" />
                         جزئیات مراحل
                       </button>
+                      {canVerifySubmission && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const r = await autoApi(`/jobs/${encodeURIComponent(j.id)}/verify-submission`, {
+                              method: "POST",
+                            });
+                            if (r.ok) {
+                              showToast(r.data?.message || "وضعیت ارسال بررسی شد.", r.data?.status === "completed" ? "success" : "info");
+                            } else {
+                              showToast(r.error || "خطا در بررسی وجود مقاله", "error");
+                            }
+                            await loadData();
+                          }}
+                          className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          تایید دنتالفای
+                        </button>
+                      )}
                       {canControl && j.status !== "paused" && (
                         <button
                           type="button"
@@ -1240,6 +1313,63 @@ export function JobsAndReportsModule({
                     <RotateCcw className="w-3.5 h-3.5 inline ml-1" />
                     تلاش مجدد از Checkpoint
                   </button>
+                </div>
+              )}
+
+              {(selectedJobDetail.job?.submission_verification_status ||
+                selectedJobDetail.job?.dentalfy_post_id ||
+                (selectedJobDetail.submissionAttempts || []).length > 0) && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black text-slate-800 dark:text-slate-100">
+                      شواهد ارسال و تایید مستقل دنتالفای
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await autoApi(`/jobs/${encodeURIComponent(selectedJobDetail.job.id)}/verify-submission`, {
+                          method: "POST",
+                        });
+                        if (r.ok) {
+                          showToast(r.data?.message || "بررسی انجام شد.", r.data?.status === "completed" ? "success" : "info");
+                          await openJobInspector(selectedJobDetail.job.id);
+                          await loadData();
+                        } else {
+                          showToast(r.error || "خطا در بررسی", "error");
+                        }
+                      }}
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      بررسی مجدد وجود در دنتالفای
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                    {selectedJobDetail.job?.dentalfy_post_id && (
+                      <span dir="ltr" className="font-mono">post_id: {selectedJobDetail.job.dentalfy_post_id}</span>
+                    )}
+                    {selectedJobDetail.job?.submission_endpoint && (
+                      <span dir="ltr" className="font-mono">endpoint: {selectedJobDetail.job.submission_endpoint}</span>
+                    )}
+                    {selectedJobDetail.job?.submission_http_status && (
+                      <span dir="ltr" className="font-mono">http: {selectedJobDetail.job.submission_http_status}</span>
+                    )}
+                    {selectedJobDetail.job?.remote_post_status && (
+                      <span>وضعیت ریموت: {selectedJobDetail.job.remote_post_status}</span>
+                    )}
+                    {selectedJobDetail.job?.submission_verified_at && (
+                      <span>زمان تایید: {new Date(selectedJobDetail.job.submission_verified_at).toLocaleString("fa-IR")}</span>
+                    )}
+                  </div>
+                  {(selectedJobDetail.submissionAttempts || []).length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-slate-700">
+                      {selectedJobDetail.submissionAttempts.slice(0, 5).map((att: any) => (
+                        <p key={att.id} dir="ltr" className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                          #{att.attempt_number} · {att.verification_status} · {att.endpoint || "—"} · HTTP {att.http_status ?? "—"} · post={att.remote_post_id || "—"}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
