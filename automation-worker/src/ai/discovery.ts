@@ -3,7 +3,11 @@ import { createProviderAdapter, ProviderApiError } from "../providers/adapters.t
 import { decryptSecret, validateHttpsEndpointUrl } from "../security/crypto.ts";
 import type { NormalizedModelInfo, WorkerEnv } from "../types.ts";
 import { hasColumn, hasTable } from "./config.ts";
-import { mapFailureToAuditClassification, mapFailureToModelHealthStatus } from "./health.ts";
+import {
+  mapFailureToAuditClassification,
+  mapFailureToModelHealthStatus,
+  mapFailureToProviderHealthStatus,
+} from "./health.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
 
 export interface ProviderDiscoveryReport {
@@ -78,7 +82,18 @@ export async function discoverProviderModels(
   }
 
   let apiKey = "";
-  if (p.protocol !== "cloudflare_ai") {
+  if (p.protocol === "cloudflare_ai") {
+    if (p.encrypted_api_key && p.key_iv) {
+      try {
+        apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
+      } catch {
+        apiKey = "";
+      }
+    }
+    if (!apiKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
+      apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+    }
+  } else {
     if (!p.encrypted_api_key || !p.key_iv) {
       return {
         providerId,
@@ -310,6 +325,16 @@ export async function discoverProviderModels(
 
     await db.prepare("UPDATE providers SET last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").bind(providerId).run();
 
+    // Never mark a provider 'healthy' solely because models were listed; only clear stale missing/auth block to 'unknown' pending live inference
+    await db
+      .prepare(
+        `UPDATE provider_health
+         SET status = 'unknown', cooldown_until = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = datetime('now')
+         WHERE provider_id = ? AND status IN ('configuration_missing', 'invalid_api_key')`
+      )
+      .bind(providerId)
+      .run();
+
     await recordActivityLog(db, {
       severity: "INFO",
       category: "ai_provider",
@@ -335,21 +360,15 @@ export async function discoverProviderModels(
     const classified =
       err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || "Discovery failed"));
 
-    const provStatus =
-      classified.category === "auth_invalid"
-        ? "invalid_api_key"
-        : classified.category === "credits_exhausted"
-          ? "credits_exhausted"
-          : classified.category === "rate_limit"
-            ? "rate_limited"
-            : "temporarily_unavailable";
+    const provStatus = mapFailureToProviderHealthStatus(classified.category);
 
     await db
       .prepare(
-        `INSERT INTO provider_health (provider_id, status, last_error_code, last_error_message, last_checked_at, updated_at)
-         VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
+        `INSERT INTO provider_health (provider_id, status, cooldown_until, last_error_code, last_error_message, last_checked_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, datetime('now'), datetime('now'))
          ON CONFLICT(provider_id) DO UPDATE SET
            status = excluded.status,
+           cooldown_until = CASE WHEN excluded.status = 'configuration_missing' THEN NULL ELSE provider_health.cooldown_until END,
            last_error_code = excluded.last_error_code,
            last_error_message = excluded.last_error_message,
            last_checked_at = datetime('now'),
@@ -362,12 +381,14 @@ export async function discoverProviderModels(
       await db
         .prepare(
           `UPDATE model_health
-           SET audit_classification = ?, health_status = ?, last_error_code = ?, last_error_category = ?, last_error_message = ?, updated_at = datetime('now')
+           SET audit_classification = ?, health_status = ?, cooldown_until = CASE WHEN ? = 'configuration_missing' THEN NULL ELSE cooldown_until END,
+               last_error_code = ?, last_error_category = ?, last_error_message = ?, updated_at = datetime('now')
            WHERE provider_id = ? AND is_archived = 0`
         )
         .bind(
           mapFailureToAuditClassification(classified.category),
           mapFailureToModelHealthStatus(classified.category),
+          classified.category,
           classified.httpStatus,
           classified.category,
           redactSensitiveString(classified.message).slice(0, 350),

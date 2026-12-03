@@ -4,7 +4,11 @@ import { decryptSecret } from "../security/crypto.ts";
 import type { CanonicalTaskType, FailureCategory, TestStatus, WorkerEnv } from "../types.ts";
 import { getAiOrchestrationConfig, hasTable } from "./config.ts";
 import { discoverProviderModels } from "./discovery.ts";
-import { recordModelFailure, recordModelSuccess } from "./health.ts";
+import {
+  mapFailureToProviderHealthStatus,
+  recordModelFailure,
+  recordModelSuccess,
+} from "./health.ts";
 import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrator.ts";
 import { getLevel3TestTasks, getTaskSpecification } from "./tasks.ts";
 
@@ -58,6 +62,7 @@ export interface ProviderConnectivityTestReport {
 }
 
 function mapFailureToTestStatus(category: FailureCategory | string): TestStatus {
+  if (category === "configuration_missing") return "CONFIGURATION_MISSING";
   if (category === "rate_limit") return "RATE_LIMITED";
   if (category === "daily_quota" || category === "monthly_quota" || category === "quota_exhausted" || category === "credits_exhausted") {
     return "QUOTA_EXHAUSTED";
@@ -70,6 +75,8 @@ function mapFailureToTestStatus(category: FailureCategory | string): TestStatus 
 
 function recommendActionForCategory(category?: string | null): string {
   switch (category) {
+    case "configuration_missing":
+      return "Cloudflare Workers AI در محیط اجرایی پیکربندی نشده است؛ سایر ارائه‌دهندگان به‌طور عادی کار می‌کنند";
     case "auth_invalid":
       return "کلید API ارائه‌دهنده را بررسی یا جایگزین کنید";
     case "credits_exhausted":
@@ -102,7 +109,18 @@ async function resolveAdapterForProvider(
   if (!p) throw new Error(`Provider ${providerId} not found`);
 
   let apiKey = "";
-  if (p.protocol !== "cloudflare_ai") {
+  if (p.protocol === "cloudflare_ai") {
+    if (p.encrypted_api_key && p.key_iv) {
+      try {
+        apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
+      } catch {
+        apiKey = "";
+      }
+    }
+    if (!apiKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
+      apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+    }
+  } else {
     if (!p.encrypted_api_key || !p.key_iv) {
       throw new ProviderApiError({
         category: "auth_invalid",
@@ -210,6 +228,22 @@ export async function runProviderConnectivityTest(
     if (!credRes.valid) {
       const cat = credRes.category || "auth_invalid";
       const status = mapFailureToTestStatus(cat);
+      const provHealth = mapFailureToProviderHealthStatus(cat);
+      await env.DB
+        .prepare(
+          `INSERT INTO provider_health (provider_id, status, cooldown_until, last_error_code, last_error_message, last_checked_at, updated_at)
+           VALUES (?, ?, NULL, ?, ?, datetime('now'), datetime('now'))
+           ON CONFLICT(provider_id) DO UPDATE SET
+             status = excluded.status,
+             cooldown_until = CASE WHEN excluded.status = 'configuration_missing' THEN NULL ELSE provider_health.cooldown_until END,
+             last_error_code = excluded.last_error_code,
+             last_error_message = excluded.last_error_message,
+             last_checked_at = datetime('now'),
+             updated_at = datetime('now')`
+        )
+        .bind(providerId, provHealth, credRes.httpStatus, redactSensitiveString(credRes.message).slice(0, 350))
+        .run();
+
       const report: ProviderConnectivityTestReport = {
         id,
         level: 1,

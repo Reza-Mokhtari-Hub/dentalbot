@@ -51,6 +51,7 @@ export function ProvidersAndModelsModule({
   showToast,
 }: ProvidersAndModelsModuleProps) {
   const [providers, setProviders] = React.useState<any[]>([]);
+  const [workersAiRuntime, setWorkersAiRuntime] = React.useState<any>(null);
   const [catalog, setCatalog] = React.useState<any[]>([]);
   const [onboardingSteps, setOnboardingSteps] = React.useState<string[]>([]);
   const [models, setModels] = React.useState<any[]>([]);
@@ -101,7 +102,10 @@ export function ProvidersAndModelsModule({
       autoApi("/models"),
       autoApi("/routes"),
     ]);
-    if (provRes.ok) setProviders(provRes.data?.providers || []);
+    if (provRes.ok) {
+      setProviders(provRes.data?.providers || []);
+      setWorkersAiRuntime(provRes.data?.workersAiRuntime || null);
+    }
     if (catRes.ok) {
       setCatalog(catRes.data?.catalog || []);
       setOnboardingSteps(catRes.data?.onboardingSteps || []);
@@ -164,7 +168,12 @@ export function ProvidersAndModelsModule({
     });
     setBusyId("");
     if (res.ok) {
-      showToast(`ارائه‌دهنده ${formName} با رمزنگاری AES-256-GCM ذخیره شد.`, "success");
+      showToast(
+        formProtocol === "cloudflare_ai"
+          ? `ارائه‌دهنده ${formName} (Cloudflare Workers AI) ثبت شد.`
+          : `ارائه‌دهنده ${formName} با رمزنگاری AES-256-GCM ذخیره شد.`,
+        "success"
+      );
       setShowAddForm(false);
       setFormApiKey("");
       await loadData();
@@ -453,6 +462,58 @@ export function ProvidersAndModelsModule({
           </div>
         </div>
 
+        {/* Explicit Encryption Key Warning Banner (Admin-Only, Never Auto-Generates or Mutates Keys) */}
+        {settings && settings.encryptionKeyConfigured === false && (
+          <div className="rounded-2xl p-4 border bg-rose-50/80 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800/70 dark:text-rose-200 flex items-start gap-3 text-xs">
+            <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-extrabold">
+                متغیر امنیتی ENCRYPTION_MASTER_KEY (&ge; 16 کاراکتر) روی Cloudflare Worker تنظیم نشده است
+              </p>
+              <p className="text-[11px] opacity-90 leading-relaxed">
+                ذخیره کلیدهای جدید یا رمزگشایی کلیدهای موجود تا زمان بازگردانی مقدار اصلی{" "}
+                <code dir="ltr" className="font-mono">ENCRYPTION_MASTER_KEY</code> در Cloudflare Worker Secrets مسدود است. لطفاً کلید اصلی قبلی را بازگردانی کنید و رکوردهای D1 را پاک یا بازنویسی نکنید.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Cloudflare Workers AI Runtime Status */}
+        {workersAiRuntime &&
+          (workersAiRuntime.bindingConfigured ||
+            workersAiRuntime.restSecretConfigured ||
+            providers.some((p) => p.protocol === "cloudflare_ai" || p.healthStatus === "configuration_missing")) && (
+            <div
+              className={`rounded-2xl p-4 border flex items-start gap-3 text-xs ${
+                workersAiRuntime.bindingConfigured || workersAiRuntime.restSecretConfigured
+                  ? "bg-emerald-50/70 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800/70 dark:text-emerald-200"
+                  : "bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800/70 dark:text-amber-200"
+              }`}
+            >
+              {workersAiRuntime.bindingConfigured || workersAiRuntime.restSecretConfigured ? (
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1">
+                <p className="font-extrabold">
+                  {workersAiRuntime.bindingConfigured
+                    ? "اتصال Cloudflare Workers AI از طریق Binding (env.AI) فعال است"
+                    : workersAiRuntime.restSecretConfigured
+                    ? "Cloudflare Workers AI از طریق متغیرهای محیطی Worker پیکربندی شده است"
+                    : "Cloudflare Workers AI پیکربندی نشده است — سایر ارائه‌دهندگان به‌طور عادی به کار خود ادامه می‌دهند"}
+                </p>
+                <p className="text-[11px] opacity-90 leading-relaxed">
+                  {workersAiRuntime.bindingConfigured
+                    ? "احراز هویت Workers AI مستقیماً از طریق env.AI انجام می‌شود و نیازی به وارد کردن توکن در داشبورد نیست."
+                    : workersAiRuntime.restSecretConfigured
+                    ? "اعتبارنامه REST از متغیرهای امنیتی Worker خوانده می‌شود و در داشبورد نمایش داده نمی‌شود."
+                    : "Cloudflare Workers AI is not configured. Other AI providers can continue operating. در صورت استفاده از Binding استاندارد Cloudflare ([ai] binding = \"AI\") نیازی به ثبت توکن دستی در داشبورد نیست."}
+                </p>
+              </div>
+            </div>
+          )}
+
         {showGuide && (
           <div className="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -561,21 +622,34 @@ export function ProvidersAndModelsModule({
                 />
               </div>
 
-              <div className="space-y-1">
-                <label htmlFor="prov-key" className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">
-                  کلید API {formProtocol === "cloudflare_ai" ? "(اختیاری برای Workers AI)" : "(الزامی)"}
-                </label>
-                <input
-                  id="prov-key"
-                  type="password"
-                  dir="ltr"
-                  required={formProtocol !== "cloudflare_ai"}
-                  value={formApiKey}
-                  onChange={(e) => setFormApiKey(e.target.value)}
-                  placeholder="AIza... / gsk_... / sk-..."
-                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
-                />
-              </div>
+              {formProtocol === "cloudflare_ai" ? (
+                <div className="space-y-1">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">
+                    روش احراز هویت Cloudflare Workers AI
+                  </span>
+                  <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] text-slate-600 dark:text-slate-300">
+                    {workersAiRuntime?.bindingConfigured
+                      ? "اتصال مستقیم با env.AI Binding فعال است (بدون نیاز به ورود توکن)."
+                      : "احراز هویت از طریق Cloudflare Worker Binding (env.AI) انجام می‌شود و نیازی به وارد کردن توکن در داشبورد نیست."}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <label htmlFor="prov-key" className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">
+                    کلید API (الزامی)
+                  </label>
+                  <input
+                    id="prov-key"
+                    type="password"
+                    dir="ltr"
+                    required
+                    value={formApiKey}
+                    onChange={(e) => setFormApiKey(e.target.value)}
+                    placeholder="AIza... / gsk_... / sk-..."
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2">
@@ -617,7 +691,9 @@ export function ProvidersAndModelsModule({
                         className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                           p.healthStatus === "healthy"
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                            : p.healthStatus === "rate_limited" || p.healthStatus === "cooldown"
+                            : p.healthStatus === "rate_limited" ||
+                              p.healthStatus === "cooldown" ||
+                              p.healthStatus === "configuration_missing"
                             ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
                             : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
                             ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
@@ -637,12 +713,55 @@ export function ProvidersAndModelsModule({
                       {" · "}
                       <span>پروتکل: {p.protocol}</span>
                       {" · "}
-                      <span dir="ltr" className="font-mono">کلید: {p.keyMask || "Workers AI Binding"}</span>
+                      <span dir="ltr" className="font-mono">
+                        {p.protocol === "cloudflare_ai"
+                          ? p.authMethod === "binding"
+                            ? "Workers AI Binding (env.AI)"
+                            : p.authMethod === "rest"
+                            ? p.keyMask || "Workers AI REST Secret"
+                            : "Workers AI (پیکربندی‌نشده)"
+                          : `کلید: ${p.keyMask || "—"}`}
+                      </span>
                       {" · "}
-                      <span className="tabular-nums">مدل‌ها: {p.enabledModels || 0}/{p.totalModels || 0}</span>
+                      <span className="tabular-nums">
+                        مدل‌ها: {p.enabledModels || 0}/{p.totalModels || 0}
+                        {typeof p.compatibleModels === "number" ? ` (متنی سازگار: ${p.compatibleModels})` : ""}
+                      </span>
                     </p>
+                    {(p.lastSuccessAt || p.lastCheckedAt || p.cooldownUntil) && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                        {p.lastSuccessAt && (
+                          <span>
+                            آخرین موفقیت:{" "}
+                            <span dir="ltr" className="font-mono">
+                              {p.lastSuccessAt}
+                              {p.lastSuccessModelId ? ` (${p.lastSuccessModelId})` : ""}
+                            </span>
+                          </span>
+                        )}
+                        {p.lastCheckedAt && (
+                          <span>
+                            آخرین بررسی: <span dir="ltr" className="font-mono">{p.lastCheckedAt}</span>
+                          </span>
+                        )}
+                        {p.cooldownUntil && (
+                          <span className="text-amber-700 dark:text-amber-400">
+                            پایان انتظار: <span dir="ltr" className="font-mono">{p.cooldownUntil}</span>
+                          </span>
+                        )}
+                      </p>
+                    )}
                     {p.lastErrorMessage && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400">آخرین خطا: {p.lastErrorMessage}</p>
+                      <p
+                        className={`text-[11px] ${
+                          p.healthStatus === "configuration_missing"
+                            ? "text-amber-700 dark:text-amber-400"
+                            : "text-rose-600 dark:text-rose-400"
+                        }`}
+                      >
+                        {p.healthStatus === "configuration_missing" ? "وضعیت: " : "آخرین خطا: "}
+                        {p.lastErrorMessage}
+                      </p>
                     )}
                   </div>
 
@@ -664,17 +783,19 @@ export function ProvidersAndModelsModule({
                       <RefreshCw className={`w-3.5 h-3.5 ${busyId === `refresh-${p.id}` ? "animate-spin" : ""}`} />
                       کشف مدل‌ها
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRotateTargetId(rotateTargetId === p.id ? "" : p.id);
-                        setRotateKeyInput("");
-                      }}
-                      className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <Key className="w-3.5 h-3.5 inline ml-1" />
-                      چرخش کلید
-                    </button>
+                    {p.protocol !== "cloudflare_ai" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRotateTargetId(rotateTargetId === p.id ? "" : p.id);
+                          setRotateKeyInput("");
+                        }}
+                        className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Key className="w-3.5 h-3.5 inline ml-1" />
+                        چرخش کلید
+                      </button>
+                    )}
                     {p.healthStatus !== "healthy" && p.healthStatus !== "unknown" && (
                       <button
                         type="button"
@@ -1431,12 +1552,29 @@ export function ProvidersAndModelsModule({
           className={`px-3 py-1.5 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 ${
             settings?.encryptionKeyConfigured
               ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-              : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+              : "bg-rose-50 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
           }`}
         >
-          {settings?.encryptionKeyConfigured ? "کلید رمزنگاری Worker فعال است" : "حالت کلید پیش‌نمایش محلی"}
+          {settings?.encryptionKeyConfigured
+            ? "کلید رمزنگاری Worker فعال است"
+            : "هشدار: ENCRYPTION_MASTER_KEY پیکربندی نشده"}
         </span>
       </div>
+
+      {settings && settings.encryptionKeyConfigured === false && (
+        <div className="rounded-2xl p-4 border bg-rose-50/80 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800/70 dark:text-rose-200 flex items-start gap-3 text-xs">
+          <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-extrabold">
+              ENCRYPTION_MASTER_KEY (&ge; 16 chars) باید در Cloudflare Worker Secrets تنظیم شود
+            </p>
+            <p className="text-[11px] opacity-90 leading-relaxed">
+              هیچ کلید پیش‌فرض یا جایگزینی وجود ندارد؛ بدون مقدار اصلی{" "}
+              <code dir="ltr" className="font-mono">ENCRYPTION_MASTER_KEY</code> ذخیره توکن جدید متوقف می‌شود و اسرار ذخیره‌شده قبلی دست‌نخورده باقی می‌مانند.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Dentalfy Restricted Writer Token Manager */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
@@ -1587,40 +1725,60 @@ export function ProvidersAndModelsModule({
                   <p className="font-black text-slate-900 dark:text-white">{p.name}</p>
                   <p className="text-[11px] text-slate-500">
                     <span dir="ltr" className="font-mono">
-                      {p.keyMask || "Workers AI Binding"}
+                      {p.protocol === "cloudflare_ai"
+                        ? p.authMethod === "binding"
+                          ? "Workers AI Binding (env.AI)"
+                          : p.authMethod === "rest"
+                          ? p.keyMask || "Workers AI REST Secret"
+                          : "پیکربندی‌نشده"
+                        : p.keyMask || "—"}
                     </span>
                     {" · "}
                     <span className="tabular-nums">نسخه کلید: v{p.keyVersion || 1}</span>
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="password"
-                    dir="ltr"
-                    aria-label={`کلید جدید برای ${p.name}`}
-                    value={rotateTargetId === p.id ? rotateKeyInput : ""}
-                    onFocus={() => {
-                      if (rotateTargetId !== p.id) {
-                        setRotateTargetId(p.id);
-                        setRotateKeyInput("");
-                      }
-                    }}
-                    onChange={(e) => {
-                      setRotateTargetId(p.id);
-                      setRotateKeyInput(e.target.value);
-                    }}
-                    placeholder="کلید جدید جهت چرخش..."
-                    className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
-                  />
-                  <button
-                    type="button"
-                    disabled={rotateTargetId !== p.id || !rotateKeyInput.trim() || busyId === `rot-${p.id}`}
-                    onClick={() => handleRotateKey(p.id)}
-                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+                {p.protocol === "cloudflare_ai" ? (
+                  <span
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold ${
+                      p.workersAiConfigured
+                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                        : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                    }`}
                   >
-                    بروزرسانی کلید
-                  </button>
-                </div>
+                    {p.workersAiConfigured
+                      ? "متصل از طریق محیط اجرایی Worker (بدون نیاز به توکن داشبورد)"
+                      : "پیکربندی‌نشده (سایر ارائه‌دهندگان فعال هستند)"}
+                  </span>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      dir="ltr"
+                      aria-label={`کلید جدید برای ${p.name}`}
+                      value={rotateTargetId === p.id ? rotateKeyInput : ""}
+                      onFocus={() => {
+                        if (rotateTargetId !== p.id) {
+                          setRotateTargetId(p.id);
+                          setRotateKeyInput("");
+                        }
+                      }}
+                      onChange={(e) => {
+                        setRotateTargetId(p.id);
+                        setRotateKeyInput(e.target.value);
+                      }}
+                      placeholder="کلید جدید جهت چرخش..."
+                      className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={rotateTargetId !== p.id || !rotateKeyInput.trim() || busyId === `rot-${p.id}`}
+                      onClick={() => handleRotateKey(p.id)}
+                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      بروزرسانی کلید
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

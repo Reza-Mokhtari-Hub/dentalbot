@@ -51,6 +51,8 @@ export function isProviderWideFailureCategory(category: FailureCategory | string
 
 export function mapFailureToProviderHealthStatus(category: FailureCategory | string): ProviderHealthStatus {
   switch (category) {
+    case "configuration_missing":
+      return "configuration_missing";
     case "auth_invalid":
       return "invalid_api_key";
     case "credits_exhausted":
@@ -74,6 +76,8 @@ export function mapFailureToProviderHealthStatus(category: FailureCategory | str
 
 export function mapFailureToModelHealthStatus(category: FailureCategory | string): string {
   switch (category) {
+    case "configuration_missing":
+      return "invalid_config";
     case "incompatible_output_modality":
       return "incompatible";
     case "auth_invalid":
@@ -106,6 +110,8 @@ export function mapFailureToModelHealthStatus(category: FailureCategory | string
 
 export function mapFailureToAuditClassification(category: FailureCategory | string): AuditClassification {
   switch (category) {
+    case "configuration_missing":
+      return "CONFIGURATION_MISSING";
     case "incompatible_output_modality":
       return "MODEL_INCOMPATIBLE";
     case "auth_invalid":
@@ -198,6 +204,7 @@ export function evaluateModelAttemptGate(params: {
   modelCooldownUntil?: string | null;
   modelResetAt?: string | null;
   modelHealthUpdatedAt?: string | null;
+  modelLastErrorCategory?: string | null;
   modelAuditClassification?: string | null;
   modelIsArchived?: number | boolean | null;
   modelIsDeprecated?: number | boolean | null;
@@ -251,6 +258,21 @@ export function evaluateModelAttemptGate(params: {
     };
   }
 
+  if (
+    params.providerHealthStatus === "configuration_missing" ||
+    params.modelAuditClassification === "CONFIGURATION_MISSING"
+  ) {
+    return {
+      allowed: false,
+      rejectionScope: "provider",
+      reasonCode: "CONFIGURATION_MISSING",
+      reasonDetail: "Cloudflare Workers AI is not configured. Other AI providers can continue operating.",
+      originalErrorCategory: "configuration_missing",
+      sourceEvent: params.providerLastError || "Configuration missing",
+      isPermanent: true,
+    };
+  }
+
   // Provider-wide hard blocks
   if (params.providerHealthStatus === "invalid_api_key" || params.modelHealthStatus === "auth_failed") {
     return {
@@ -286,11 +308,13 @@ export function evaluateModelAttemptGate(params: {
     };
   }
 
-  // Detect manual/test SQL reset on provider_health overriding older model cooldown
+  // Detect manual/test SQL reset on provider_health overriding older provider-wide cooldown
+  // Never bypass per-model circuit breakers caused by model-specific failures (e.g. 404, invalid_request, modality)
   const providerManuallyReset =
     (params.providerHealthStatus === "healthy" || params.providerHealthStatus === "unknown") &&
     !params.providerCooldownUntil &&
     Boolean(params.providerHealthUpdatedAt) &&
+    !isModelSpecificFailureCategory(params.modelLastErrorCategory || "") &&
     (!params.modelHealthUpdatedAt || params.providerHealthUpdatedAt! >= params.modelHealthUpdatedAt!);
 
   if (providerManuallyReset) {
@@ -503,14 +527,15 @@ export async function recordModelFailure(params: {
   httpStatus: number | null;
   message: string;
   retryAfterSeconds: number | null;
+  quotaScope?: "model" | "provider" | "unknown";
 }): Promise<{ cooldownUntil: string; nextRetryAt: string; consecutiveFailures: number }> {
-  const { db, providerId, modelId, category, httpStatus, message, retryAfterSeconds } = params;
+  const { db, providerId, modelId, category, httpStatus, message, retryAfterSeconds, quotaScope } = params;
   const hasMh = await hasTable(db, "model_health");
 
   const prevProv = await db
-    .prepare("SELECT consecutive_failures, daily_failures, rate_limit_events FROM provider_health WHERE provider_id = ?")
+    .prepare("SELECT status, consecutive_failures, daily_failures, rate_limit_events FROM provider_health WHERE provider_id = ?")
     .bind(providerId)
-    .first<{ consecutive_failures: number; daily_failures: number; rate_limit_events: number }>();
+    .first<{ status: string; consecutive_failures: number; daily_failures: number; rate_limit_events: number }>();
 
   let modelConsec = 1;
   if (hasMh) {
@@ -523,22 +548,23 @@ export async function recordModelFailure(params: {
     modelConsec = (prevProv?.consecutive_failures || 0) + 1;
   }
 
-  const cooldownSec = computeCooldownSeconds(category, retryAfterSeconds, modelConsec);
-  const cooldownUntil = new Date(Date.now() + cooldownSec * 1000).toISOString();
+  const isConfigMissing = category === "configuration_missing";
+  const cooldownSec = isConfigMissing ? 0 : computeCooldownSeconds(category, retryAfterSeconds, modelConsec);
+  const cooldownUntil = isConfigMissing ? "" : new Date(Date.now() + cooldownSec * 1000).toISOString();
   const modelStatus = mapFailureToModelHealthStatus(category);
   const auditClass = mapFailureToAuditClassification(category);
   const quotaState = mapFailureToQuotaState(category);
 
-  // Model-only errors on full schema must not poison sibling healthy models on the same provider
-  const isModelOnly = hasMh && isModelSpecificFailureCategory(category);
+  // Model-only errors (and explicitly model-scoped 429 quota limits) on full schema must not poison sibling healthy models on the same provider
+  const isModelOnly = hasMh && (isModelSpecificFailureCategory(category) || quotaScope === "model");
 
-  const provConsec = (prevProv?.consecutive_failures || 0) + 1;
-  const provDaily = (prevProv?.daily_failures || 0) + 1;
+  const provConsec = isConfigMissing ? (prevProv?.consecutive_failures || 0) : (prevProv?.consecutive_failures || 0) + 1;
+  const provDaily = isConfigMissing ? (prevProv?.daily_failures || 0) : (prevProv?.daily_failures || 0) + 1;
   const provRate = (prevProv?.rate_limit_events || 0) + (category === "rate_limit" ? 1 : 0);
   const provStatus = isModelOnly
     ? (prevProv ? prevProv.status || "healthy" : "healthy")
     : mapFailureToProviderHealthStatus(category);
-  const provCooldownUntil = isModelOnly ? null : cooldownUntil;
+  const provCooldownUntil = isModelOnly || isConfigMissing ? null : cooldownUntil;
 
   await db
     .prepare(
@@ -588,14 +614,15 @@ export async function recordModelFailure(params: {
     .run();
 
   if (hasMh) {
-    const circuitState =
-      category === "malformed_json" || category === "empty_response" || category === "unsupported_parameter"
+    const circuitState = isConfigMissing
+      ? "closed"
+      : category === "malformed_json" || category === "empty_response" || category === "unsupported_parameter"
         ? modelConsec >= 3
           ? "open"
           : "closed"
         : "open";
     const healthScorePenalty =
-      category === "auth_invalid" || category === "model_unavailable" || category === "model_deprecated"
+      category === "auth_invalid" || category === "model_unavailable" || category === "model_deprecated" || isConfigMissing
         ? 0
         : category === "credits_exhausted" || category === "daily_quota" || category === "monthly_quota" || category === "quota_exhausted"
           ? 10
@@ -604,6 +631,7 @@ export async function recordModelFailure(params: {
             : Math.max(15, 60 - modelConsec * 15);
     const resetAt =
       quotaState === "QUOTA_EXHAUSTED" || quotaState === "RATE_LIMITED" ? cooldownUntil : null;
+    const mhCooldown = isConfigMissing || circuitState === "closed" ? null : cooldownUntil;
 
     await db
       .prepare(
@@ -612,7 +640,7 @@ export async function recordModelFailure(params: {
            health_score, quota_state, consecutive_failures, failure_count,
            cooldown_until, retry_after_seconds, reset_at, is_deprecated,
            last_tested_at, last_failure_at, last_error_code, last_error_category, last_error_message, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?, ?, datetime('now'))
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?, ?, datetime('now'))
          ON CONFLICT(provider_id, model_id) DO UPDATE SET
            audit_classification = excluded.audit_classification,
            health_status = excluded.health_status,
@@ -620,7 +648,7 @@ export async function recordModelFailure(params: {
            health_score = excluded.health_score,
            quota_state = excluded.quota_state,
            consecutive_failures = excluded.consecutive_failures,
-           failure_count = model_health.failure_count + 1,
+           failure_count = CASE WHEN ? = 1 THEN model_health.failure_count ELSE model_health.failure_count + 1 END,
            cooldown_until = excluded.cooldown_until,
            retry_after_seconds = excluded.retry_after_seconds,
            reset_at = COALESCE(excluded.reset_at, model_health.reset_at),
@@ -640,14 +668,16 @@ export async function recordModelFailure(params: {
         circuitState,
         healthScorePenalty,
         quotaState,
-        modelConsec,
-        cooldownUntil,
+        isConfigMissing ? 0 : modelConsec,
+        isConfigMissing ? 0 : 1,
+        mhCooldown,
         retryAfterSeconds,
         resetAt,
         category === "model_deprecated" ? 1 : 0,
         httpStatus,
         category,
-        message.slice(0, 400)
+        message.slice(0, 400),
+        isConfigMissing ? 1 : 0
       )
       .run();
   }
@@ -655,7 +685,7 @@ export async function recordModelFailure(params: {
   return {
     cooldownUntil,
     nextRetryAt: cooldownUntil,
-    consecutiveFailures: modelConsec,
+    consecutiveFailures: isConfigMissing ? 0 : modelConsec,
   };
 }
 
@@ -713,18 +743,48 @@ export async function sanitizeIncorrectProviderCooldowns(
       .prepare(
         `SELECT provider_id, status, cooldown_until, last_error_message, last_error_code
          FROM provider_health
-         WHERE cooldown_until IS NOT NULL`
+         WHERE cooldown_until IS NOT NULL
+            OR status = 'configuration_missing'
+            OR last_error_message LIKE '%env.AI binding%'
+            OR last_error_message LIKE '%Workers AI%'`
       )
       .all<{
         provider_id: string;
         status: string;
-        cooldown_until: string;
+        cooldown_until: string | null;
         last_error_message: string | null;
         last_error_code: number | null;
       }>();
 
     for (const r of rows.results || []) {
       const msg = (r.last_error_message || "").toLowerCase();
+
+      const isWorkersAiConfigMissing =
+        r.status === "configuration_missing" ||
+        msg.includes("requires either env.ai binding") ||
+        msg.includes("workers ai credentials") ||
+        msg.includes("workers ai binding (env.ai) is not configured");
+
+      if (isWorkersAiConfigMissing) {
+        if (r.cooldown_until || r.status !== "configuration_missing") {
+          await db
+            .prepare(
+              `UPDATE provider_health
+               SET cooldown_until = NULL,
+                   status = 'configuration_missing',
+                   consecutive_failures = 0,
+                   updated_at = datetime('now')
+               WHERE provider_id = ?`
+            )
+            .bind(r.provider_id)
+            .run();
+          recoveredProviders.push(r.provider_id);
+        }
+        continue;
+      }
+
+      if (!r.cooldown_until) continue;
+
       const isModelSpecificError =
         msg.includes("modality") ||
         msg.includes("response modalities") ||

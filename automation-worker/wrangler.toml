@@ -28,9 +28,9 @@ migrations_dir = "migrations"
 [triggers]
 crons = ["*/15 * * * *"]
 
-# Optional Cloudflare Workers AI binding (enable if using Workers AI provider)
-# [ai]
-# binding = "AI"
+# Cloudflare Workers AI binding (preferred method; falls back safely if unbound at runtime)
+[ai]
+binding = "AI"
 
 # Optional Cloudflare Queues (available on Workers Paid plan; Worker falls back to D1 persistent job queue if omitted)
 # [[queues.producers]]

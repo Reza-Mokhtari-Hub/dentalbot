@@ -49,13 +49,16 @@ export interface RoutedExecutionResult<T = string> {
 
 export async function getEligibleRoutesForTask(
   db: D1DatabaseLike,
-  taskType: TaskType | string
+  taskType: TaskType | string,
+  options?: { workersAiAvailable?: boolean }
 ): Promise<{
   freeOnlyMode: boolean;
   allowPaidFallback: boolean;
   routes: RouteCandidate[];
 }> {
-  const plan = await selectModelCandidatesForTask(db, taskType);
+  const plan = await selectModelCandidatesForTask(db, taskType, {
+    workersAiAvailable: options?.workersAiAvailable,
+  });
   return {
     freeOnlyMode: plan.freeOnlyMode,
     allowPaidFallback: plan.allowPaidFallback,

@@ -102,6 +102,7 @@ export async function selectModelCandidatesForTask(
   options?: {
     excludeKeys?: Set<string>;
     now?: Date;
+    workersAiAvailable?: boolean;
   }
 ): Promise<ModelSelectionPlan> {
   const spec = getTaskSpecification(taskInput);
@@ -336,8 +337,25 @@ export async function selectModelCandidatesForTask(
       continue;
     }
 
-    // Credentials check
-    if (r.protocol !== "cloudflare_ai" && (!r.encryptedApiKey || !r.keyIv)) {
+    // Credentials & Workers AI binding check
+    if (r.protocol === "cloudflare_ai") {
+      const hasWorkersAiConfig =
+        Boolean(options?.workersAiAvailable) || Boolean(r.encryptedApiKey && r.keyIv);
+      if (!hasWorkersAiConfig || r.providerHealthStatus === "configuration_missing") {
+        rejectedCandidates.push({
+          providerId: String(r.providerId),
+          providerName: String(r.providerName),
+          modelId: String(r.modelId),
+          reasonCode: "CONFIGURATION_MISSING",
+          reasonDetail: "Cloudflare Workers AI is not configured. Other AI providers can continue operating.",
+          nextRetryAt: null,
+          rejectionScope: "provider",
+          originalErrorCategory: "configuration_missing",
+          isPermanent: true,
+        });
+        continue;
+      }
+    } else if (!r.encryptedApiKey || !r.keyIv) {
       rejectedCandidates.push({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
@@ -352,8 +370,21 @@ export async function selectModelCandidatesForTask(
       continue;
     }
 
-    // Output modality check: text/editorial tasks require supportsTextOutput !== 0 and not TTS/Audio-only
-    const isKnownAudioOrTts = lowerModel.includes("tts") || (lowerModel.includes("audio") && !lowerModel.includes("audio-in"));
+    // Output modality check: text/editorial tasks require supportsTextOutput !== 0 and not TTS/Audio/Image/Video/Music/Specialized non-editorial models
+    const isKnownAudioOrTts =
+      lowerModel.includes("tts") ||
+      (lowerModel.includes("audio") && !lowerModel.includes("audio-in")) ||
+      lowerModel.includes("imagen") ||
+      lowerModel.includes("veo") ||
+      lowerModel.includes("lyria") ||
+      lowerModel.includes("robotics") ||
+      lowerModel.includes("computer-use") ||
+      lowerModel.includes("flash-live") ||
+      lowerModel.includes("live-preview") ||
+      /-live-\d+/.test(lowerModel) ||
+      lowerModel.endsWith("-live") ||
+      lowerModel === "aqa" ||
+      lowerModel.startsWith("aqa-");
     if (r.supportsTextOutput === 0 || isKnownAudioOrTts) {
       rejectedCandidates.push({
         providerId: String(r.providerId),
@@ -484,6 +515,7 @@ export async function selectModelCandidatesForTask(
       modelCooldownUntil: mh?.cooldown_until,
       modelResetAt: mh?.reset_at,
       modelHealthUpdatedAt: mh?.updated_at,
+      modelLastErrorCategory: mh?.last_error_category,
       modelAuditClassification: mh?.audit_classification,
       modelIsArchived: mh?.is_archived,
       modelIsDeprecated: mh?.is_deprecated,
@@ -610,6 +642,9 @@ export async function selectModelCandidatesForTask(
   }
 
   candidates.sort((a, b) => {
+    if (fallbackPolicy === "strict_chain_only") {
+      if (a.priorityOrder !== b.priorityOrder) return a.priorityOrder - b.priorityOrder;
+    }
     if (b.selectionScore !== a.selectionScore) return b.selectionScore - a.selectionScore;
     if (a.priorityOrder !== b.priorityOrder) return a.priorityOrder - b.priorityOrder;
     return a.modelId.localeCompare(b.modelId);

@@ -20,6 +20,7 @@ export type ProviderHealthStatus =
   | "temporarily_unavailable"
   | "invalid_api_key"
   | "model_unavailable"
+  | "configuration_missing"
   | "disabled"
   | "unknown";
 
@@ -106,6 +107,7 @@ export type AuditClassification =
   | "MODEL_INCOMPATIBLE"
   | "MODEL_DUPLICATE"
   | "INVALID_CONFIGURATION"
+  | "CONFIGURATION_MISSING"
   | "UNKNOWN";
 
 export type TestStatus =
@@ -116,6 +118,7 @@ export type TestStatus =
   | "SKIPPED"
   | "RATE_LIMITED"
   | "QUOTA_EXHAUSTED"
+  | "CONFIGURATION_MISSING"
   | "NOT_TESTED";
 
 export type QuotaState =
@@ -242,9 +245,13 @@ export interface WorkersAIBindingLike {
   run(model: string, input: Record<string, unknown>): Promise<unknown>;
 }
 
+export type Ai = WorkersAIBindingLike;
+
 export interface WorkerEnv {
   DB: D1DatabaseLike;
-  AI?: WorkersAIBindingLike;
+  AI?: Ai;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_API_TOKEN?: string;
   ASSETS?: {
     fetch(request: Request | string): Promise<Response>;
   };
@@ -320,6 +327,7 @@ export type FailureCategory =
   | "malformed_json"
   | "invalid_response"
   | "incompatible_output_modality"
+  | "configuration_missing"
   | "unknown";
 
 export interface ClassifiedProviderError {
@@ -328,6 +336,7 @@ export interface ClassifiedProviderError {
   retryable: boolean;
   skipModelImmediately: boolean;
   retryAfterSeconds: number | null;
+  quotaScope?: "model" | "provider" | "unknown";
   message: string;
   unsupportedParameter?: string | null;
 }

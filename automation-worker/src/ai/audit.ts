@@ -57,6 +57,7 @@ function createEmptyCounts(): Record<AuditClassification, number> {
     MODEL_INCOMPATIBLE: 0,
     MODEL_DUPLICATE: 0,
     INVALID_CONFIGURATION: 0,
+    CONFIGURATION_MISSING: 0,
     UNKNOWN: 0,
   };
 }
@@ -182,6 +183,11 @@ export async function runGlobalModelAudit(
 
     const urlCheck = validateHttpsEndpointUrl(String(m.base_url || ""));
     const missingCreds = m.protocol !== "cloudflare_ai" && (!m.encrypted_api_key || !m.key_iv);
+    const workersAiConfigured =
+      m.protocol !== "cloudflare_ai" ||
+      Boolean(env.AI) ||
+      Boolean(m.encrypted_api_key && m.key_iv) ||
+      Boolean(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN);
 
     if (!urlCheck.ok) {
       classification = "INVALID_CONFIGURATION";
@@ -193,6 +199,14 @@ export async function runGlobalModelAudit(
       recommendedAction = "disable";
       healthScore = 0;
       issues.push("ارائه‌دهنده این مدل در تنظیمات غیرفعال است");
+    } else if (
+      m.protocol === "cloudflare_ai" &&
+      (!workersAiConfigured || disc?.errorCategory === "configuration_missing" || m.providerHealthStatus === "configuration_missing")
+    ) {
+      classification = "CONFIGURATION_MISSING";
+      recommendedAction = "inspect";
+      healthScore = 0;
+      issues.push("Cloudflare Workers AI is not configured. Other AI providers can continue operating.");
     } else if (missingCreds) {
       classification = "AUTHENTICATION_FAILED";
       recommendedAction = "check_key";
@@ -378,7 +392,7 @@ export async function runGlobalModelAudit(
         counts.MODEL_DEPRECATED,
         counts.MODEL_DUPLICATE,
         counts.MODEL_INCOMPATIBLE,
-        counts.INVALID_CONFIGURATION,
+        counts.INVALID_CONFIGURATION + counts.CONFIGURATION_MISSING,
         counts.RATE_LIMITED,
         counts.QUOTA_EXHAUSTED,
         counts.AUTHENTICATION_FAILED,

@@ -297,7 +297,12 @@ export async function orchestrateAiTask<T = string>(params: {
   // Task normalization MUST fail explicitly if unknown
   const canonicalTask = normalizeTaskKey(taskType);
   await emitProgress({ phase: "selecting_model" });
-  const plan = await selectModelCandidatesForTask(db, canonicalTask);
+  const workersAiAvailable = Boolean(
+    env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN)
+  );
+  const plan = await selectModelCandidatesForTask(db, canonicalTask, {
+    workersAiAvailable,
+  });
 
   if (plan.candidates.length === 0) {
     const reasonSummary = plan.rejectedCandidates
@@ -333,6 +338,7 @@ export async function orchestrateAiTask<T = string>(params: {
   let totalAttempts = 0;
   let lastQuotaEventId: string | null = null;
   const triedKeys = new Set<string>();
+  const skipProviderIdsInCall = new Set<string>();
   const failedModels: Array<{ providerId: string; modelId: string; category: string; message: string }> = [];
   const cooldownTimes: string[] = [];
   if (plan.earliestRetryAt) cooldownTimes.push(plan.earliestRetryAt);
@@ -352,12 +358,30 @@ export async function orchestrateAiTask<T = string>(params: {
       break;
     }
     const candidate = limitedCandidates[i];
+    if (skipProviderIdsInCall.has(candidate.providerId)) {
+      continue;
+    }
     const candidateKey = `${candidate.providerId}::${candidate.modelId}`;
     if (triedKeys.has(candidateKey)) continue;
     triedKeys.add(candidateKey);
 
     let decryptedKey = "";
-    if (candidate.protocol !== "cloudflare_ai") {
+    if (candidate.protocol === "cloudflare_ai") {
+      if (candidate.encryptedApiKey && candidate.keyIv) {
+        try {
+          decryptedKey = await decryptSecret(
+            candidate.encryptedApiKey,
+            candidate.keyIv,
+            env.ENCRYPTION_MASTER_KEY || ""
+          );
+        } catch {
+          decryptedKey = "";
+        }
+      }
+      if (!decryptedKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
+        decryptedKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+      }
+    } else {
       if (!candidate.encryptedApiKey || !candidate.keyIv) {
         continue;
       }
@@ -660,8 +684,12 @@ export async function orchestrateAiTask<T = string>(params: {
               disableJsonMode = true;
             }
           }
-          const waitSec = isOutputAdaptable ? 0 : Math.max(0, classified.retryAfterSeconds ?? Math.min(4, attempt * 2));
-          if (waitSec > 0) await sleep(waitSec * 1000);
+          const expBackoffSec = Math.min(8, Math.pow(2, attempt - 1));
+          const baseSec = isOutputAdaptable ? 0 : Math.max(0, classified.retryAfterSeconds ?? expBackoffSec);
+          const jitterMs = isOutputAdaptable || baseSec === 0 ? 0 : Math.floor(Math.random() * 600);
+          const maxWaitMs = Math.max(0, deadlineMs - Date.now() - 500);
+          const waitMs = Math.min(maxWaitMs, baseSec * 1000 + jitterMs);
+          if (waitMs > 0) await sleep(waitMs);
           continue;
         }
 
@@ -674,9 +702,28 @@ export async function orchestrateAiTask<T = string>(params: {
           httpStatus: classified.httpStatus,
           message: classified.message,
           retryAfterSeconds: classified.retryAfterSeconds,
+          quotaScope: classified.quotaScope,
         });
 
-        if (classified.category !== "auth_invalid") {
+        const shouldSkipRestOfProvider =
+          classified.category === "auth_invalid" ||
+          classified.category === "credits_exhausted" ||
+          classified.category === "configuration_missing" ||
+          ((classified.category === "rate_limit" ||
+            classified.category === "daily_quota" ||
+            classified.category === "monthly_quota" ||
+            classified.category === "quota_exhausted") &&
+            classified.quotaScope !== "model");
+
+        if (shouldSkipRestOfProvider) {
+          skipProviderIdsInCall.add(candidate.providerId);
+        }
+
+        if (
+          classified.category !== "auth_invalid" &&
+          classified.category !== "configuration_missing" &&
+          failureInfo.nextRetryAt
+        ) {
           cooldownTimes.push(failureInfo.nextRetryAt);
         }
 
@@ -687,7 +734,14 @@ export async function orchestrateAiTask<T = string>(params: {
           message: redactSensitiveString(classified.message).slice(0, 200),
         });
 
-        const nextCandidate = limitedCandidates.slice(i + 1).find((c) => !triedKeys.has(`${c.providerId}::${c.modelId}`)) || null;
+        const nextCandidate =
+          limitedCandidates
+            .slice(i + 1)
+            .find(
+              (c) =>
+                !triedKeys.has(`${c.providerId}::${c.modelId}`) &&
+                !skipProviderIdsInCall.has(c.providerId)
+            ) || null;
         const eventId = crypto.randomUUID();
         lastQuotaEventId = eventId;
         failoversCount += 1;

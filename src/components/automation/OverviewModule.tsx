@@ -300,6 +300,31 @@ export function OverviewModule({
         return null;
       })()}
 
+      {/* Cloudflare Workers AI Runtime Status Notice (Non-blocking for other providers) */}
+      {overview?.workersAiRuntime?.status === "configuration_missing" &&
+        providers.some((p) => p.protocol === "cloudflare_ai" || p.healthStatus === "configuration_missing") && (
+          <div className="bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                  Cloudflare Workers AI پیکربندی نشده است — سایر ارائه‌دهندگان به‌طور عادی به کار خود ادامه می‌دهند
+                </p>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300/90 leading-relaxed">
+                  Cloudflare Workers AI is not configured. Other AI providers can continue operating. این ارائه‌دهنده تا زمان اتصال Binding محیط اجرایی (<code dir="ltr" className="font-mono">env.AI</code>) از مسیریابی خودکار کنار گذاشته می‌شود.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("providers")}
+              className="px-4 py-2 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 dark:hover:bg-amber-900/40 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              مدیریت ارائه‌دهندگان
+            </button>
+          </div>
+        )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <StatCard
@@ -543,7 +568,10 @@ export function OverviewModule({
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold shrink-0 ${
                       p.healthStatus === "healthy"
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        : p.healthStatus === "rate_limited" || p.healthStatus === "cooldown" || p.healthStatus === "degraded"
+                        : p.healthStatus === "rate_limited" ||
+                          p.healthStatus === "cooldown" ||
+                          p.healthStatus === "degraded" ||
+                          p.healthStatus === "configuration_missing"
                         ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
                         : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
                         ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"

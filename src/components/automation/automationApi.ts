@@ -108,6 +108,7 @@ export const AUDIT_CLASSIFICATION_META: Record<string, { label: string; tone: Ba
   MODEL_INCOMPATIBLE: { label: "ناسازگار با وظایف", tone: "rose" },
   MODEL_DUPLICATE: { label: "تکراری", tone: "slate" },
   INVALID_CONFIGURATION: { label: "پیکربندی نامعتبر", tone: "rose" },
+  CONFIGURATION_MISSING: { label: "نیازمند پیکربندی (Workers AI)", tone: "amber" },
   UNKNOWN: { label: "نامشخص / نیازمند تست", tone: "slate" },
 };
 
@@ -115,6 +116,7 @@ export const TEST_STATUS_META: Record<string, { label: string; tone: BadgeTone }
   PASSED: { label: "موفق (PASSED)", tone: "emerald" },
   PARTIALLY_PASSED: { label: "موفق نسبی", tone: "amber" },
   FAILED: { label: "ناموفق", tone: "rose" },
+  CONFIGURATION_MISSING: { label: "پیکربندی‌نشده", tone: "amber" },
   UNSUPPORTED: { label: "پشتیبانی‌نشده", tone: "slate" },
   RATE_LIMITED: { label: "محدودیت نرخ", tone: "amber" },
   QUOTA_EXHAUSTED: { label: "اتمام سهمیه", tone: "rose" },
@@ -133,6 +135,7 @@ export const HEALTH_STATUS_META: Record<string, { label: string; tone: BadgeTone
   deprecated: { label: "منسوخ / حذف‌شده", tone: "rose" },
   auth_failed: { label: "خطای کلید", tone: "rose" },
   invalid_config: { label: "تنظیم نامعتبر", tone: "rose" },
+  configuration_missing: { label: "پیکربندی‌نشده", tone: "amber" },
   unknown: { label: "تست‌نشده", tone: "slate" },
 };
 

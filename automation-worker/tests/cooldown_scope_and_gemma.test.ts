@@ -1,10 +1,8 @@
+import assert from "node:assert/strict";
 import fs from "node:fs";
-import { afterEach, describe, it, expect } from "vitest";
+import { afterEach, describe, it } from "node:test";
 import { createLocalNodeD1Database, ensureAutomationSeedData } from "../src/db/d1.ts";
-import {
-  classifyHttpError,
-  createProviderAdapter,
-} from "../src/providers/adapters.ts";
+import { createProviderAdapter } from "../src/providers/adapters.ts";
 import { selectModelCandidatesForTask } from "../src/ai/selection.ts";
 import {
   evaluateModelAttemptGate,
@@ -68,10 +66,9 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       message: "The requested combination of response modalities (TEXT) is not supported by the model.",
     };
 
-    expect(isModelSpecificFailureCategory(ttsError.category)).toBe(true);
-    expect(isProviderWideFailureCategory(ttsError.category)).toBe(false);
+    assert.equal(isModelSpecificFailureCategory(ttsError.category), true);
+    assert.equal(isProviderWideFailureCategory(ttsError.category), false);
 
-    // Record the failure on the TTS model
     await recordModelFailure({
       db,
       providerId: "p_gemini",
@@ -82,19 +79,17 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       retryAfterSeconds: ttsError.retryAfterSeconds,
     });
 
-    // Verify provider_health was NOT poisoned
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_gemini'").first<any>();
-    expect(ph.status).toBe("healthy");
-    expect(ph.cooldown_until).toBe(null);
-    expect(ph.consecutive_failures).toBe(0);
+    assert.equal(ph.status, "healthy");
+    assert.equal(ph.cooldown_until, null);
+    assert.equal(ph.consecutive_failures, 0);
 
-    // Verify model_health was marked incompatible with audit classification
     const mh = await db
       .prepare("SELECT * FROM model_health WHERE provider_id = 'p_gemini' AND model_id = 'gemini-2.5-flash-preview-tts'")
       .first<any>();
-    expect(mh).toBeTruthy();
-    expect(mh.health_status).toBe("incompatible");
-    expect(mh.audit_classification).toBe("MODEL_INCOMPATIBLE");
+    assert.ok(mh);
+    assert.equal(mh.health_status, "incompatible");
+    assert.equal(mh.audit_classification, "MODEL_INCOMPATIBLE");
   });
 
   it("2. TTS models are rejected with INCOMPATIBLE_OUTPUT_MODALITY in candidate selection", async () => {
@@ -110,7 +105,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .bind(enc.ciphertext, enc.iv)
       .run();
 
-    // Insert TTS model with legacy supports_text_output = 1 to test name heuristic fallback
     await db
       .prepare(
         `INSERT INTO provider_models (id, provider_id, model_id, display_name, context_window, supports_json, supports_embeddings, is_free_tier, supports_text_output, supports_audio_output, model_purpose, is_enabled)
@@ -119,12 +113,12 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .run();
 
     const plan = await selectModelCandidatesForTask(db, "research_synthesis");
-    expect(plan.candidates.length).toBe(0);
+    assert.equal(plan.candidates.length, 0);
     const rejected = plan.rejectedCandidates.find((r) => r.modelId === "gemini-2.5-flash-preview-tts");
-    expect(rejected).toBeTruthy();
-    expect(rejected?.reasonCode).toBe("INCOMPATIBLE_OUTPUT_MODALITY");
-    expect(rejected?.rejectionScope).toBe("model");
-    expect(rejected?.isPermanent).toBe(true);
+    assert.ok(rejected);
+    assert.equal(rejected?.reasonCode, "INCOMPATIBLE_OUTPUT_MODALITY");
+    assert.equal(rejected?.rejectionScope, "model");
+    assert.equal(rejected?.isPermanent, true);
   });
 
   it("3. Sibling text models remain healthy and eligible when a TTS model fails", async () => {
@@ -149,7 +143,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       )
       .run();
 
-    // Trigger failure on the TTS model
     await recordModelFailure({
       db,
       providerId: "p_gemini",
@@ -160,11 +153,10 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       message: "The requested combination of response modalities (TEXT) is not supported",
     });
 
-    // Select candidates for research_synthesis
     const plan = await selectModelCandidatesForTask(db, "research_synthesis");
-    expect(plan.candidates.length).toBe(1);
-    expect(plan.candidates[0].modelId).toBe("gemini-2.5-flash");
-    expect(plan.candidates[0].healthStatus).toBe("healthy");
+    assert.equal(plan.candidates.length, 1);
+    assert.equal(plan.candidates[0].modelId, "gemini-2.5-flash");
+    assert.equal(plan.candidates[0].healthStatus, "healthy");
   });
 
   it("4. Gemma models are rejected from JSON tasks (NO_JSON_SUPPORT) without breaking provider health", async () => {
@@ -190,20 +182,22 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       )
       .run();
 
-    // research_synthesis requires structured JSON output
     const plan = await selectModelCandidatesForTask(db, "research_synthesis");
-    expect(plan.candidates.length).toBe(1);
-    expect(plan.candidates[0].modelId).toBe("gemini-2.5-flash");
+    assert.equal(plan.candidates.length, 1);
+    assert.equal(plan.candidates[0].modelId, "gemini-2.5-flash");
 
     const rejectedGemma1 = plan.rejectedCandidates.find((r) => r.modelId === "gemma-4-26b-a4b-it");
-    expect(rejectedGemma1).toBeTruthy();
-    expect(rejectedGemma1?.reasonCode).toBe("NO_JSON_SUPPORT");
-    expect(rejectedGemma1?.rejectionScope).toBe("model");
+    const rejectedGemma2 = plan.rejectedCandidates.find((r) => r.modelId === "gemma-4-31b-it");
+    assert.ok(rejectedGemma1);
+    assert.equal(rejectedGemma1?.reasonCode, "NO_JSON_SUPPORT");
+    assert.equal(rejectedGemma1?.rejectionScope, "model");
+    assert.equal(rejectedGemma1?.isPermanent, true);
+    assert.equal(rejectedGemma2?.reasonCode, "NO_JSON_SUPPORT");
 
-    // But for a non-JSON task (like article_drafting), Gemma is eligible
-    const plainPlan = await selectModelCandidatesForTask(db, "article_drafting");
-    const eligibleGemma = plainPlan.candidates.find((c) => c.modelId === "gemma-4-26b-a4b-it");
-    expect(eligibleGemma).toBeTruthy();
+    // Provider health remains clean across structured editorial tasks
+    const outlinePlan = await selectModelCandidatesForTask(db, "article_outline");
+    assert.equal(outlinePlan.candidates.length, 1);
+    assert.equal(outlinePlan.candidates[0].modelId, "gemini-2.5-flash");
   });
 
   it("5. Genuine 429 rate limit sets PROVIDER_RATE_LIMITED provider cooldown", async () => {
@@ -237,10 +231,9 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
     });
 
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_rate'").first<any>();
-    expect(ph.status).toBe("rate_limited");
-    expect(ph.cooldown_until).toBeTruthy();
+    assert.equal(ph.status, "rate_limited");
+    assert.ok(ph.cooldown_until);
 
-    // Gate should evaluate to PROVIDER_RATE_LIMITED
     const gate = evaluateModelAttemptGate({
       nowIso: new Date().toISOString(),
       providerEnabled: 1,
@@ -250,9 +243,9 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       providerLastError: ph.last_error_message,
       hasModelHealthTable: true,
     });
-    expect(gate.allowed).toBe(false);
-    expect(gate.reasonCode).toBe("PROVIDER_RATE_LIMITED");
-    expect(gate.rejectionScope).toBe("provider");
+    assert.equal(gate.allowed, false);
+    assert.equal(gate.reasonCode, "PROVIDER_RATE_LIMITED");
+    assert.equal(gate.rejectionScope, "provider");
   });
 
   it("6. Genuine quota exhaustion sets PROVIDER_QUOTA_EXHAUSTED and preserves reset timestamp", async () => {
@@ -279,8 +272,8 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
     });
 
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_quota'").first<any>();
-    expect(ph.status).toBe("quota_exhausted");
-    expect(ph.cooldown_until).toBeTruthy();
+    assert.equal(ph.status, "quota_exhausted");
+    assert.ok(ph.cooldown_until);
 
     const gate = evaluateModelAttemptGate({
       nowIso: new Date().toISOString(),
@@ -291,9 +284,9 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       providerLastError: ph.last_error_message,
       hasModelHealthTable: true,
     });
-    expect(gate.allowed).toBe(false);
-    expect(gate.reasonCode).toBe("PROVIDER_QUOTA_EXHAUSTED");
-    expect(gate.rejectionScope).toBe("provider");
+    assert.equal(gate.allowed, false);
+    assert.equal(gate.reasonCode, "PROVIDER_QUOTA_EXHAUSTED");
+    assert.equal(gate.rejectionScope, "provider");
   });
 
   it("7. Model 404 does not poison sibling models", async () => {
@@ -329,12 +322,12 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
     });
 
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_gem'").first<any>();
-    expect(ph?.status || "healthy").toBe("healthy");
-    expect(ph?.cooldown_until || null).toBe(null);
+    assert.equal(ph?.status || "healthy", "healthy");
+    assert.equal(ph?.cooldown_until || null, null);
 
     const plan = await selectModelCandidatesForTask(db, "article_outline");
-    expect(plan.candidates.length).toBe(1);
-    expect(plan.candidates[0].modelId).toBe("gemini-2.5-flash");
+    assert.equal(plan.candidates.length, 1);
+    assert.equal(plan.candidates[0].modelId, "gemini-2.5-flash");
   });
 
   it("8. Model-specific invalid request does not poison sibling models", async () => {
@@ -370,12 +363,12 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
     });
 
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_req'").first<any>();
-    expect(ph?.status || "healthy").toBe("healthy");
-    expect(ph?.cooldown_until || null).toBe(null);
+    assert.equal(ph?.status || "healthy", "healthy");
+    assert.equal(ph?.cooldown_until || null, null);
 
     const plan = await selectModelCandidatesForTask(db, "article_outline");
-    expect(plan.candidates.length).toBe(1);
-    expect(plan.candidates[0].modelId).toBe("gemini-2.5-flash");
+    assert.equal(plan.candidates.length, 1);
+    assert.equal(plan.candidates[0].modelId, "gemini-2.5-flash");
   });
 
   it("9. Global auth failure sets PROVIDER_AUTHENTICATION_FAILED", async () => {
@@ -387,10 +380,10 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       providerCooldownUntil: null,
       hasModelHealthTable: true,
     });
-    expect(gate.allowed).toBe(false);
-    expect(gate.reasonCode).toBe("PROVIDER_AUTHENTICATION_FAILED");
-    expect(gate.rejectionScope).toBe("provider");
-    expect(gate.isPermanent).toBe(true);
+    assert.equal(gate.allowed, false);
+    assert.equal(gate.reasonCode, "PROVIDER_AUTHENTICATION_FAILED");
+    assert.equal(gate.rejectionScope, "provider");
+    assert.equal(gate.isPermanent, true);
   });
 
   it("10. Cooldown history and failure events are preserved in database tables", async () => {
@@ -417,12 +410,12 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
     });
 
     const ph = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_hist'").first<any>();
-    expect(ph.rate_limit_events).toBeGreaterThanOrEqual(1);
-    expect(ph.daily_failures).toBeGreaterThanOrEqual(1);
+    assert.ok(ph.rate_limit_events >= 1);
+    assert.ok(ph.daily_failures >= 1);
 
     const mh = await db.prepare("SELECT * FROM model_health WHERE provider_id = 'p_hist' AND model_id = 'gemini-2.5-flash'").first<any>();
-    expect(mh.failure_count).toBeGreaterThanOrEqual(1);
-    expect(mh.circuit_state).toBe("open");
+    assert.ok(mh.failure_count >= 1);
+    assert.equal(mh.circuit_state, "open");
   });
 
   it("11. sanitizeIncorrectProviderCooldowns clears TTS/modality cooldowns but preserves genuine 429/quota cooldowns", async () => {
@@ -431,7 +424,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
 
     const futureIso = new Date(Date.now() + 3600000).toISOString();
 
-    // Insert providers first to satisfy foreign key constraints
     await db
       .prepare(
         `INSERT INTO providers (id, slug, name, protocol, base_url, billing_tier, is_enabled)
@@ -442,7 +434,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       )
       .run();
 
-    // Provider 1: Tainted by TTS modality error (Should be auto-healed)
     await db
       .prepare(
         `INSERT INTO provider_health (provider_id, status, cooldown_until, last_error_code, last_error_message)
@@ -451,7 +442,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .bind(futureIso)
       .run();
 
-    // Provider 2: Genuine 429 rate limit (Must NOT be cleared)
     await db
       .prepare(
         `INSERT INTO provider_health (provider_id, status, cooldown_until, last_error_code, last_error_message)
@@ -460,7 +450,6 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .bind(futureIso)
       .run();
 
-    // Provider 3: Genuine quota exhaustion (Must NOT be cleared)
     await db
       .prepare(
         `INSERT INTO provider_health (provider_id, status, cooldown_until, last_error_code, last_error_message)
@@ -470,20 +459,20 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .run();
 
     const result = await sanitizeIncorrectProviderCooldowns(db);
-    expect(result.recoveredCount).toBe(1);
-    expect(result.recoveredProviders).toEqual(["p_tainted_tts"]);
+    assert.equal(result.recoveredCount, 1);
+    assert.deepEqual(result.recoveredProviders, ["p_tainted_tts"]);
 
     const p1 = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_tainted_tts'").first<any>();
-    expect(p1.cooldown_until).toBe(null);
-    expect(p1.status).toBe("healthy");
+    assert.equal(p1.cooldown_until, null);
+    assert.equal(p1.status, "healthy");
 
     const p2 = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_genuine_rate'").first<any>();
-    expect(p2.cooldown_until).toBe(futureIso);
-    expect(p2.status).toBe("rate_limited");
+    assert.equal(p2.cooldown_until, futureIso);
+    assert.equal(p2.status, "rate_limited");
 
     const p3 = await db.prepare("SELECT * FROM provider_health WHERE provider_id = 'p_genuine_quota'").first<any>();
-    expect(p3.cooldown_until).toBe(futureIso);
-    expect(p3.status).toBe("quota_exhausted");
+    assert.equal(p3.cooldown_until, futureIso);
+    assert.equal(p3.status, "quota_exhausted");
   });
 
   it("12. Free-only task routing remains strictly enforced", async () => {
@@ -507,10 +496,10 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .run();
 
     const plan = await selectModelCandidatesForTask(db, "research_synthesis");
-    expect(plan.candidates.length).toBe(0);
+    assert.equal(plan.candidates.length, 0);
     const rejected = plan.rejectedCandidates.find((r) => r.modelId === "gpt-4o");
-    expect(rejected).toBeTruthy();
-    expect(rejected?.reasonCode).toBe("PAID_BLOCKED_FREE_ONLY");
+    assert.ok(rejected);
+    assert.equal(rejected?.reasonCode, "PAID_BLOCKED_FREE_ONLY");
   });
 
   it("13. Research synthesis failover succeeds across eligible text models", async () => {
@@ -538,18 +527,15 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
       .run();
 
     const plan = await selectModelCandidatesForTask(db, "research_synthesis");
-
-    // Only Flash & Pro support both Text Output AND Structured JSON
-    expect(plan.candidates.length).toBe(2);
+    assert.equal(plan.candidates.length, 2);
     const candidateIds = plan.candidates.map((c) => c.modelId);
-    expect(candidateIds).toContain("gemini-2.5-flash");
-    expect(candidateIds).toContain("gemini-2.5-pro");
+    assert.ok(candidateIds.includes("gemini-2.5-flash"));
+    assert.ok(candidateIds.includes("gemini-2.5-pro"));
 
-    // If flash was already tried in job, failover automatically selects pro
     const excludeSet = new Set(["p_multi::gemini-2.5-flash"]);
     const failoverPlan = await selectModelCandidatesForTask(db, "research_synthesis", { excludeKeys: excludeSet });
-    expect(failoverPlan.candidates.length).toBe(1);
-    expect(failoverPlan.candidates[0].modelId).toBe("gemini-2.5-pro");
+    assert.equal(failoverPlan.candidates.length, 1);
+    assert.equal(failoverPlan.candidates[0].modelId, "gemini-2.5-pro");
   });
 
   it("14. GeminiAdapter lists Gemma models with supportsJson=false and selects text-capable target in testConnection", async () => {
@@ -599,14 +585,13 @@ describe("AI Orchestration: Cooldown Scope, Modality Isolation & Gemma JSON Gate
 
     const models = await adapter.listModels();
     const gemma = models.find((m) => m.modelId === "gemma-4-26b-a4b-it");
-    expect(gemma).toBeTruthy();
-    expect(gemma?.supportsJson).toBe(false);
-    expect(gemma?.supportsTools).toBe(false);
-    expect(gemma?.modelPurpose).toBe("open_weights_text");
+    assert.ok(gemma);
+    assert.equal(gemma?.supportsJson, false);
+    assert.equal(gemma?.supportsTools, false);
+    assert.equal(gemma?.modelPurpose, "open_weights_text");
 
-    // testConnection must skip TTS model and pick a text model (not TTS!)
     const conn = await adapter.testConnection();
-    expect(conn.ok).toBe(true);
-    expect(conn.sampleModel).not.toBe("gemini-2.5-flash-preview-tts");
+    assert.equal(conn.ok, true);
+    assert.notEqual(conn.sampleModel, "gemini-2.5-flash-preview-tts");
   });
 });

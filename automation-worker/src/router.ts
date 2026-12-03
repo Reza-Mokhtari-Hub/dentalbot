@@ -8,7 +8,11 @@ import {
 } from "./ai/audit.ts";
 import { getAiOrchestrationConfig, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
 import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
-import { resetProviderAndModelHealth, sanitizeIncorrectProviderCooldowns } from "./ai/health.ts";
+import {
+  mapFailureToProviderHealthStatus,
+  resetProviderAndModelHealth,
+  sanitizeIncorrectProviderCooldowns,
+} from "./ai/health.ts";
 import { recoverWaitingJobs, runScheduledAiMaintenance } from "./ai/maintenance.ts";
 import { selectModelCandidatesForTask } from "./ai/selection.ts";
 import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
@@ -161,6 +165,25 @@ async function auditEvent(env: WorkerEnv, actor: string, action: string, target:
     .prepare("INSERT INTO audit_events (id, actor, action, target, details) VALUES (?, ?, ?, ?, ?)")
     .bind(crypto.randomUUID(), actor, action, target, details.slice(0, 400))
     .run();
+}
+
+function getWorkersAiRuntimeStatus(env: WorkerEnv) {
+  const bindingConfigured = Boolean(env.AI);
+  const restSecretConfigured = Boolean(env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim());
+  return {
+    bindingConfigured,
+    restSecretConfigured,
+    status: bindingConfigured
+      ? ("binding_configured" as const)
+      : restSecretConfigured
+      ? ("rest_configured" as const)
+      : ("configuration_missing" as const),
+    message: bindingConfigured
+      ? "Cloudflare Workers AI در محیط اجرایی پیکربندی شده است."
+      : restSecretConfigured
+      ? "Cloudflare Workers AI از طریق متغیرهای محیطی Worker پیکربندی شده است."
+      : "Cloudflare Workers AI is not configured. Other AI providers can continue operating.",
+  };
 }
 
 export async function handleWorkerRequest(
@@ -476,7 +499,7 @@ export async function handleWorkerRequest(
         db.prepare("SELECT AVG(overall_score) as avgScore FROM quality_reports").first<{ avgScore: number | null }>(),
         db
           .prepare(
-            `SELECT p.id, p.name, p.slug, p.billing_tier as billingTier, p.is_enabled as isEnabled,
+            `SELECT p.id, p.name, p.slug, p.protocol, p.billing_tier as billingTier, p.is_enabled as isEnabled,
                     COALESCE(ph.status, 'unknown') as healthStatus, ph.rate_limit_events as rateLimitEvents
              FROM providers p LEFT JOIN provider_health ph ON ph.provider_id = p.id`
           )
@@ -563,6 +586,7 @@ export async function handleWorkerRequest(
             failovers24h: Number(failovers24hRow?.cnt || 0),
             latestAudit: latestAuditRow || null,
           },
+          workersAiRuntime: getWorkersAiRuntimeStatus(env),
         },
       });
     }
@@ -590,15 +614,75 @@ export async function handleWorkerRequest(
                   p.last_synced_at as lastSyncedAt, p.last_tested_at as lastTestedAt, p.created_at as createdAt,
                   COALESCE(ph.status, 'unknown') as healthStatus,
                   ph.rate_limit_events as rateLimitEvents, ph.daily_failures as dailyFailures,
-                  ph.cooldown_until as cooldownUntil, ph.last_error_message as lastErrorMessage,
+                  ph.cooldown_until as cooldownUntil, ph.last_error_code as lastErrorCode,
+                  ph.last_error_message as lastErrorMessage, ph.last_checked_at as lastCheckedAt,
+                  ph.updated_at as healthUpdatedAt,
                   (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id) as totalModels,
-                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1) as enabledModels
+                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1) as enabledModels,
+                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1 AND COALESCE(pm.supports_text_output, 1) = 1 AND COALESCE(pm.supports_embeddings, 0) = 0) as compatibleModels,
+                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.health_status IN ('unavailable', 'deprecated', 'auth_failed', 'incompatible')) as unavailableModels
            FROM providers p
            LEFT JOIN provider_health ph ON ph.provider_id = p.id
            ORDER BY p.created_at DESC`
         )
         .all();
-      return respond({ success: true, providers: rows.results });
+
+      const successRows = await db
+        .prepare(
+          `SELECT mu.provider_id as providerId,
+                  mu.model_id as lastSuccessModelId,
+                  mu.created_at as lastSuccessAt
+           FROM model_usage mu
+           INNER JOIN (
+             SELECT provider_id, MAX(created_at) as max_created
+             FROM model_usage
+             WHERE success = 1
+             GROUP BY provider_id
+           ) latest ON latest.provider_id = mu.provider_id AND latest.max_created = mu.created_at
+           WHERE mu.success = 1`
+        )
+        .all<{ providerId: string; lastSuccessModelId: string; lastSuccessAt: string }>()
+        .catch(() => ({ results: [] as Array<{ providerId: string; lastSuccessModelId: string; lastSuccessAt: string }> }));
+
+      const lastSuccessMap = new Map<string, { lastSuccessAt: string; lastSuccessModelId: string }>();
+      for (const s of successRows.results || []) {
+        if (s.providerId && !lastSuccessMap.has(s.providerId)) {
+          lastSuccessMap.set(s.providerId, {
+            lastSuccessAt: s.lastSuccessAt,
+            lastSuccessModelId: s.lastSuccessModelId,
+          });
+        }
+      }
+
+      const workersAiRuntime = getWorkersAiRuntimeStatus(env);
+      const enrichedProviders = (rows.results || []).map((row: Record<string, any>) => {
+        const lastSuccess = lastSuccessMap.get(String(row.id));
+        const baseDiagnostics = {
+          ...row,
+          lastSuccessAt: lastSuccess?.lastSuccessAt || null,
+          lastSuccessModelId: lastSuccess?.lastSuccessModelId || null,
+          lastErrorAt: row.lastErrorMessage ? (row.healthUpdatedAt || row.lastCheckedAt || null) : null,
+        };
+        if (row.protocol === "cloudflare_ai") {
+          const hasDbRest = Boolean(row.keyMask);
+          const authMethod = workersAiRuntime.bindingConfigured
+            ? "binding"
+            : hasDbRest || workersAiRuntime.restSecretConfigured
+            ? "rest"
+            : "none";
+          return {
+            ...baseDiagnostics,
+            workersAiConfigured: authMethod !== "none",
+            authMethod,
+          };
+        }
+        return {
+          ...baseDiagnostics,
+          workersAiConfigured: undefined,
+          authMethod: "api_key",
+        };
+      });
+      return respond({ success: true, providers: enrichedProviders, workersAiRuntime });
     }
 
     if (path === "/api/v1/providers" && method === "POST") {
@@ -622,11 +706,18 @@ export async function handleWorkerRequest(
       let keyIv: string | null = null;
       let keyMask = "";
       if (rawApiKey) {
-        const masterKey = env.ENCRYPTION_MASTER_KEY || "";
-        const enc = await encryptSecret(rawApiKey, masterKey);
-        encryptedApiKey = enc.ciphertext;
-        keyIv = enc.iv;
-        keyMask = maskApiKey(rawApiKey);
+        try {
+          const masterKey = env.ENCRYPTION_MASTER_KEY || "";
+          const enc = await encryptSecret(rawApiKey, masterKey);
+          encryptedApiKey = enc.ciphertext;
+          keyIv = enc.iv;
+          keyMask = maskApiKey(rawApiKey);
+        } catch (err: any) {
+          return respond(
+            { success: false, error: String(err?.message || "ENCRYPTION_MASTER_KEY must be configured (>= 16 chars) before saving provider secrets.") },
+            400
+          );
+        }
       } else if (protocol !== "cloudflare_ai") {
         return respond({ success: false, error: "API key is required for external AI providers" }, 400);
       }
@@ -736,9 +827,17 @@ export async function handleWorkerRequest(
       const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
       if (!p) return respond({ success: false, error: "Provider not found" }, 404);
 
-      const apiKey = p.encrypted_api_key && p.key_iv
-        ? await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "")
-        : "";
+      let apiKey = "";
+      if (p.encrypted_api_key && p.key_iv) {
+        try {
+          apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
+        } catch {
+          apiKey = "";
+        }
+      }
+      if (!apiKey && p.protocol === "cloudflare_ai" && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
+        apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+      }
       const adapter = (options?.adapterFactory || createProviderAdapter)({
         id: p.id,
         slug: p.slug,
@@ -751,21 +850,26 @@ export async function handleWorkerRequest(
       });
 
       const testRes = await adapter.testConnection(body.modelId);
+      const nextHealthStatus = testRes.ok
+        ? "healthy"
+        : mapFailureToProviderHealthStatus(testRes.category || "network_error");
       await db
         .prepare("UPDATE providers SET last_tested_at = datetime('now') WHERE id = ?")
         .bind(id)
         .run();
       await db
         .prepare(
-          `INSERT INTO provider_health (provider_id, status, last_error_message, last_checked_at, updated_at)
-           VALUES (?, ?, ?, datetime('now'), datetime('now'))
+          `INSERT INTO provider_health (provider_id, status, last_error_code, last_error_message, cooldown_until, last_checked_at, updated_at)
+           VALUES (?, ?, ?, ?, NULL, datetime('now'), datetime('now'))
            ON CONFLICT(provider_id) DO UPDATE SET
              status = excluded.status,
+             last_error_code = excluded.last_error_code,
              last_error_message = excluded.last_error_message,
+             cooldown_until = CASE WHEN excluded.status = 'configuration_missing' THEN NULL ELSE provider_health.cooldown_until END,
              last_checked_at = datetime('now'),
              updated_at = datetime('now')`
         )
-        .bind(id, testRes.ok ? "healthy" : "temporarily_unavailable", testRes.ok ? null : testRes.message)
+        .bind(id, nextHealthStatus, testRes.httpStatus ?? null, testRes.ok ? null : testRes.message)
         .run();
 
       return respond({ success: testRes.ok, ...testRes });
@@ -780,7 +884,13 @@ export async function handleWorkerRequest(
       const report = await discoverProviderModels(env, id, { adapterFactory: options?.adapterFactory });
       await auditEvent(env, actorName, "models_refreshed", p.name, `${report.discoveredCount} models`);
       if (!report.ok) {
-        return respond({ success: false, error: report.errorMessage || "Model discovery failed", report }, report.httpStatus && report.httpStatus >= 400 ? report.httpStatus : 502);
+        const statusCode =
+          report.httpStatus && report.httpStatus >= 400
+            ? report.httpStatus
+            : report.errorCategory === "configuration_missing"
+            ? 400
+            : 502;
+        return respond({ success: false, error: report.errorMessage || "Model discovery failed", report }, statusCode);
       }
       return respond({
         success: true,
@@ -2540,7 +2650,8 @@ export async function handleWorkerRequest(
       if (!isKnownTaskKey(taskKeyInput)) {
         return respond({ success: false, error: `Unknown task key: ${taskKeyInput}` }, 400);
       }
-      const plan = await selectModelCandidatesForTask(db, taskKeyInput);
+      const workersAiAvailable = Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN));
+      const plan = await selectModelCandidatesForTask(db, taskKeyInput, { workersAiAvailable });
       return respond({
         success: true,
         canonicalTask: plan.canonicalTask,

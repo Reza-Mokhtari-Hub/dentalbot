@@ -56,7 +56,14 @@ export interface AIProviderAdapter {
   discoverModels?(): Promise<NormalizedModelInfo[]>;
   validateCredentials?(): Promise<CredentialValidationResult>;
   listModels(): Promise<NormalizedModelInfo[]>;
-  testConnection(modelId?: string): Promise<{ ok: boolean; latencyMs: number; message: string; sampleModel?: string }>;
+  testConnection(modelId?: string): Promise<{
+    ok: boolean;
+    latencyMs: number;
+    message: string;
+    sampleModel?: string;
+    category?: ClassifiedProviderError["category"];
+    httpStatus?: number | null;
+  }>;
   testModel?(modelId: string): Promise<ModelTestResult>;
   generate?(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse>;
   generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse>;
@@ -79,7 +86,114 @@ function parseRetryAfterSeconds(headers?: Headers): number | null {
   if (!Number.isNaN(dateMs)) {
     return Math.max(1, Math.ceil((dateMs - Date.now()) / 1000));
   }
-  return null;
+  return parseDurationStringSeconds(raw);
+}
+
+function parseDurationStringSeconds(raw: string | null | undefined): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const plainSec = /^(\d+(?:\.\d+)?)\s*s?$/i.exec(trimmed);
+  if (plainSec) {
+    const val = Number(plainSec[1]);
+    return Number.isFinite(val) && val >= 0 ? Math.ceil(val) : null;
+  }
+  const h = /(\d+(?:\.\d+)?)\s*h/i.exec(trimmed);
+  const m = /(\d+(?:\.\d+)?)\s*m/i.exec(trimmed);
+  const s = /(\d+(?:\.\d+)?)\s*s/i.exec(trimmed);
+  if (!h && !m && !s) return null;
+  const total =
+    (h ? Number(h[1]) * 3600 : 0) +
+    (m ? Number(m[1]) * 60 : 0) +
+    (s ? Number(s[1]) : 0);
+  return Number.isFinite(total) && total > 0 ? Math.ceil(total) : null;
+}
+
+function extractGeminiQuotaDetails(message: string): {
+  retryAfterSeconds: number | null;
+  quotaScope: "model" | "provider" | "unknown";
+  isDailyOrLongQuota: boolean;
+} {
+  let retryAfterSeconds: number | null = null;
+  let hasModelDimension = false;
+  let hasProjectOrAccountScope = false;
+  let isDailyOrLongQuota = false;
+
+  const trimmed = (message || "").trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { details?: unknown[]; message?: string; status?: string } };
+      const details = Array.isArray(parsed?.error?.details) ? parsed.error!.details! : [];
+      for (const item of details) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, any>;
+        const typeStr = String(rec["@type"] || "");
+        if (typeStr.endsWith("RetryInfo") && typeof rec.retryDelay === "string") {
+          const parsedDelay = parseDurationStringSeconds(rec.retryDelay);
+          if (parsedDelay !== null) {
+            retryAfterSeconds = retryAfterSeconds === null ? parsedDelay : Math.max(retryAfterSeconds, parsedDelay);
+          }
+        }
+        if (typeStr.endsWith("QuotaFailure") && Array.isArray(rec.violations)) {
+          for (const v of rec.violations as Array<Record<string, any>>) {
+            const quotaId = String(v?.quotaId || "");
+            const quotaMetric = String(v?.quotaMetric || "");
+            const dims = (v?.quotaDimensions && typeof v.quotaDimensions === "object"
+              ? v.quotaDimensions
+              : {}) as Record<string, unknown>;
+            const resetDelay = parseDurationStringSeconds(
+              typeof v?.quotaResetDelay === "string" ? v.quotaResetDelay : null
+            );
+            if (resetDelay !== null) {
+              retryAfterSeconds = retryAfterSeconds === null ? resetDelay : Math.max(retryAfterSeconds, resetDelay);
+              if (resetDelay > 600) isDailyOrLongQuota = true;
+            }
+            const idLower = `${quotaId} ${quotaMetric}`.toLowerCase();
+            if (idLower.includes("perday") || idLower.includes("per_day") || idLower.includes("daily")) {
+              isDailyOrLongQuota = true;
+            }
+            if (dims.model || idLower.includes("permodel")) {
+              hasModelDimension = true;
+            }
+            if (
+              (idLower.includes("perproject") || idLower.includes("peruser") || idLower.includes("billing")) &&
+              !dims.model
+            ) {
+              hasProjectOrAccountScope = true;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to text heuristics
+    }
+  }
+
+  const lower = (message || "").toLowerCase();
+  if (!retryAfterSeconds) {
+    const retryInMatch = /retry (?:in|after)\s+(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|h)/i.exec(message || "");
+    if (retryInMatch) {
+      const n = Number(retryInMatch[1]);
+      const unit = retryInMatch[2].toLowerCase();
+      if (Number.isFinite(n) && n > 0) {
+        retryAfterSeconds = Math.ceil(unit.startsWith("h") ? n * 3600 : unit.startsWith("m") ? n * 60 : n);
+      }
+    }
+  }
+  if (!hasProjectOrAccountScope && (lower.includes("per project") || lower.includes("project-wide") || lower.includes("account quota"))) {
+    hasProjectOrAccountScope = true;
+  }
+  if (!hasModelDimension && !hasProjectOrAccountScope && (lower.includes("per model") || lower.includes("model quota") || lower.includes("for model "))) {
+    hasModelDimension = true;
+  }
+
+  const quotaScope: "model" | "provider" | "unknown" = hasProjectOrAccountScope
+    ? "provider"
+    : hasModelDimension
+    ? "model"
+    : "unknown";
+
+  return { retryAfterSeconds, quotaScope, isDailyOrLongQuota };
 }
 
 function parseIntHeader(headers: Headers | undefined, keys: string[]): number | null {
@@ -100,7 +214,9 @@ export function classifyHttpError(
   headers?: Headers
 ): ClassifiedProviderError {
   const lower = (message || "").toLowerCase();
-  const retryAfterSeconds = parseRetryAfterSeconds(headers);
+  const headerRetryAfter = parseRetryAfterSeconds(headers);
+  const geminiDetails = extractGeminiQuotaDetails(message || "");
+  const retryAfterSeconds = headerRetryAfter ?? geminiDetails.retryAfterSeconds;
 
   if (
     httpStatus === 401 ||
@@ -116,6 +232,7 @@ export function classifyHttpError(
       retryable: false,
       skipModelImmediately: true,
       retryAfterSeconds: null,
+      quotaScope: "provider",
       message: message || "Invalid API key or unauthorized credential",
     };
   }
@@ -127,6 +244,7 @@ export function classifyHttpError(
       retryable: false,
       skipModelImmediately: true,
       retryAfterSeconds: null,
+      quotaScope: "provider",
       message: message || "Permission denied for provider credential",
     };
   }
@@ -137,7 +255,7 @@ export function classifyHttpError(
     lower.includes("insufficient credits") ||
     lower.includes("credit balance") ||
     lower.includes("payment required") ||
-    lower.includes("billing")
+    (lower.includes("billing") && httpStatus !== 429 && !lower.includes("resource_exhausted") && !lower.includes("quota"))
   ) {
     return {
       category: "credits_exhausted",
@@ -145,6 +263,7 @@ export function classifyHttpError(
       retryable: false,
       skipModelImmediately: true,
       retryAfterSeconds: null,
+      quotaScope: "provider",
       message: message || "Provider credits or billing balance exhausted",
     };
   }
@@ -156,13 +275,14 @@ export function classifyHttpError(
       retryable: false,
       skipModelImmediately: true,
       retryAfterSeconds,
+      quotaScope: "provider",
       message: message || "Monthly quota exhausted",
     };
   }
 
   if (
-    (lower.includes("daily") || lower.includes("per day") || lower.includes("rpd") || lower.includes("tpd")) &&
-    (httpStatus === 429 || lower.includes("quota") || lower.includes("limit") || lower.includes("exhausted"))
+    (lower.includes("daily") || lower.includes("per day") || lower.includes("rpd") || lower.includes("tpd") || geminiDetails.isDailyOrLongQuota) &&
+    (httpStatus === 429 || lower.includes("quota") || lower.includes("limit") || lower.includes("exhausted") || lower.includes("resource_exhausted"))
   ) {
     return {
       category: "daily_quota",
@@ -170,6 +290,7 @@ export function classifyHttpError(
       retryable: false,
       skipModelImmediately: true,
       retryAfterSeconds: retryAfterSeconds ?? 3600,
+      quotaScope: geminiDetails.quotaScope === "model" ? "model" : "provider",
       message: message || "Daily quota exhausted",
     };
   }
@@ -180,8 +301,9 @@ export function classifyHttpError(
       category: isLongCooldown ? "daily_quota" : "rate_limit",
       httpStatus,
       retryable: !isLongCooldown,
-      skipModelImmediately: isLongCooldown,
+      skipModelImmediately: isLongCooldown || geminiDetails.quotaScope === "model",
       retryAfterSeconds: retryAfterSeconds ?? 30,
+      quotaScope: geminiDetails.quotaScope === "model" ? "model" : "provider",
       message: message || "Rate limit reached",
     };
   }
@@ -277,7 +399,7 @@ export function classifyHttpError(
       httpStatus,
       retryable: true,
       skipModelImmediately: false,
-      retryAfterSeconds: 5,
+      retryAfterSeconds: retryAfterSeconds ?? 2,
       message: message || "Provider request timed out",
     };
   }
@@ -288,7 +410,7 @@ export function classifyHttpError(
       httpStatus,
       retryable: true,
       skipModelImmediately: false,
-      retryAfterSeconds: 10,
+      retryAfterSeconds: retryAfterSeconds ?? 10,
       message: message || `Provider server error (${httpStatus})`,
     };
   }
@@ -299,7 +421,7 @@ export function classifyHttpError(
       httpStatus: null,
       retryable: true,
       skipModelImmediately: false,
-      retryAfterSeconds: 5,
+      retryAfterSeconds: retryAfterSeconds ?? 2,
       message: message || "Network communication failure",
     };
   }
@@ -377,6 +499,51 @@ async function fetchWithTimeoutAndSsrfCheck(
   }
 }
 
+function extractBalancedJsonSubstring(text: string): string | null {
+  let startIdx = -1;
+  let openChar = "";
+  let closeChar = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      startIdx = i;
+      openChar = ch;
+      closeChar = ch === "{" ? "}" : "]";
+      break;
+    }
+  }
+  if (startIdx < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return text.slice(startIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
 function parseJsonSafely<T>(rawText: string): T {
   const cleaned = rawText
     .trim()
@@ -384,7 +551,15 @@ function parseJsonSafely<T>(rawText: string): T {
     .replace(/^```\s*/i, "")
     .replace(/```\s*$/i, "")
     .trim();
-  return JSON.parse(cleaned) as T;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch (err) {
+    const extracted = extractBalancedJsonSubstring(cleaned);
+    if (extracted) {
+      return JSON.parse(extracted) as T;
+    }
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -462,23 +637,45 @@ export class GeminiAdapter implements AIProviderAdapter {
       if (!supportsGen && !supportsEmbed) continue;
 
       const lower = modelId.toLowerCase();
-      const isTts = lower.includes("tts") || lower.includes("audio");
+      const isTts = lower.includes("tts") || lower.includes("native-audio") || (lower.includes("audio") && !lower.includes("audio-in"));
       const isImageGen = lower.includes("image") || lower.includes("imagen");
+      const isVideoOrMusic = lower.includes("veo") || lower.includes("lyria");
+      const isSpecializedNonText =
+        lower.includes("robotics") ||
+        lower.includes("computer-use") ||
+        lower.includes("flash-live") ||
+        lower.includes("live-preview") ||
+        /-live-\d+/.test(lower) ||
+        lower.endsWith("-live") ||
+        lower === "aqa" ||
+        lower.startsWith("aqa-");
       const isEmbed = supportsEmbed;
       const isGemma = lower.includes("gemma");
-      const supportsTextOutput = !isTts && !isImageGen && !isEmbed;
+      const supportsTextOutput = !isTts && !isImageGen && !isVideoOrMusic && !isSpecializedNonText && !isEmbed;
       const supportsAudioOutput = isTts;
       const supportsImageOutput = isImageGen;
       const modelPurpose = isTts
         ? "text_to_speech"
         : isImageGen
           ? "image_generation"
-          : isEmbed
-            ? "embeddings"
-            : isGemma
-              ? "open_weights_text"
-              : "general_text";
-      const outputModalities = isTts ? ["audio"] : isImageGen ? ["text", "image"] : isEmbed ? ["embedding"] : ["text"];
+          : isVideoOrMusic
+            ? "media_generation"
+            : isSpecializedNonText
+              ? "specialized_non_editorial"
+              : isEmbed
+                ? "embeddings"
+                : isGemma
+                  ? "open_weights_text"
+                  : "general_text";
+      const outputModalities = isTts
+        ? ["audio"]
+        : isImageGen
+          ? ["text", "image"]
+          : isVideoOrMusic
+            ? ["video"]
+            : isEmbed
+              ? ["embedding"]
+              : ["text"];
 
       normalized.push({
         modelId,
@@ -1268,6 +1465,31 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
   private lastRateLimit: RateLimitStatus = { state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null };
   constructor(private readonly config: ProviderRuntimeConfig) {}
 
+  private parseRestCredentials(): { accountId: string; token: string } | null {
+    const raw = String(this.config.apiKey || "").trim();
+    const idx = raw.indexOf(":");
+    if (idx <= 0) return null;
+    const accountId = raw.slice(0, idx).trim();
+    const token = raw.slice(idx + 1).trim();
+    if (!accountId || !token) return null;
+    return { accountId, token };
+  }
+
+  private hasBinding(): boolean {
+    return Boolean(this.config.workersAiBinding && typeof this.config.workersAiBinding.run === "function");
+  }
+
+  private missingConfigError(): ProviderApiError {
+    return new ProviderApiError({
+      category: "configuration_missing",
+      httpStatus: null,
+      retryable: false,
+      skipModelImmediately: true,
+      retryAfterSeconds: null,
+      message: "Cloudflare Workers AI binding (env.AI) and REST credentials are not configured.",
+    });
+  }
+
   getCapabilities(): ProviderCapabilities {
     return {
       supportsModelDiscovery: true,
@@ -1282,6 +1504,21 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
   }
 
   classifyError(httpStatus: number | null, message: string, headers?: Headers): ClassifiedProviderError {
+    const lower = (message || "").toLowerCase();
+    if (
+      lower.includes("not configured") ||
+      lower.includes("requires either env.ai binding") ||
+      lower.includes("workers ai credentials")
+    ) {
+      return {
+        category: "configuration_missing",
+        httpStatus: null,
+        retryable: false,
+        skipModelImmediately: true,
+        retryAfterSeconds: null,
+        message: message || "Cloudflare Workers AI binding (env.AI) and REST credentials are not configured.",
+      };
+    }
     return classifyHttpError(httpStatus, message, headers);
   }
 
@@ -1291,12 +1528,49 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
 
   async validateCredentials(): Promise<CredentialValidationResult> {
     const start = Date.now();
-    try {
-      const models = await this.listModels();
+    if (this.hasBinding()) {
       return {
         valid: true,
         httpStatus: 200,
-        message: `Workers AI verified (${models.length} models available)`,
+        message: "Cloudflare Workers AI binding (env.AI) configured",
+        latencyMs: Date.now() - start,
+      };
+    }
+
+    const rest = this.parseRestCredentials();
+    if (!rest) {
+      return {
+        valid: false,
+        httpStatus: null,
+        category: "configuration_missing",
+        message: "Cloudflare Workers AI binding (env.AI) and REST credentials are not configured.",
+        latencyMs: Date.now() - start,
+      };
+    }
+
+    try {
+      const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(rest.accountId)}/ai/models/search?per_page=1`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${rest.token}` },
+        },
+        15000
+      );
+      if (res.ok) {
+        return {
+          valid: true,
+          httpStatus: 200,
+          message: "Cloudflare Workers AI REST credentials verified",
+          latencyMs: Date.now() - start,
+        };
+      }
+      const classified = this.classifyError(res.status, rawText, res.headers);
+      return {
+        valid: false,
+        httpStatus: classified.httpStatus,
+        category: classified.category,
+        message: classified.message,
         latencyMs: Date.now() - start,
       };
     } catch (err: any) {
@@ -1345,54 +1619,59 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
   }
 
   async listModels(): Promise<NormalizedModelInfo[]> {
-    // Cloudflare Workers AI catalog requires account ID or curated binding catalog when token not provided
-    if (this.config.apiKey && this.config.apiKey.includes(":")) {
-      const [accountId, token] = this.config.apiKey.split(":", 2);
+    const rest = this.parseRestCredentials();
+    if (rest) {
       const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
-        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/models/search`,
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(rest.accountId)}/ai/models/search`,
         {
           method: "GET",
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${rest.token}` },
         },
         20000
       );
       if (res.ok) {
         const data = JSON.parse(rawText) as { result?: Array<Record<string, any>> };
-        return (data.result || []).map((m) => ({
-          modelId: String(m.name),
-          displayName: String(m.name),
-          contextWindow: null,
-          maxOutputTokens: null,
-          inputModalities: ["text"],
-          outputModalities: ["text"],
-          supportsJson: null,
-          supportsTools: null,
-          supportsReasoning: null,
-          supportsVision: String(m.task?.name || "").toLowerCase().includes("image"),
-          supportsEmbeddings: String(m.task?.name || "").toLowerCase().includes("embedding"),
-          isFreeTier: null,
-          pricingSummary: "10,000 Neurons/day free; Workers Paid beyond quota",
-        }));
+        return (data.result || []).map((m) => {
+          const taskName = String(m.task?.name || "").toLowerCase();
+          const isEmbedding = taskName.includes("embedding");
+          const isVision = taskName.includes("image");
+          const isAudio = taskName.includes("speech") || taskName.includes("audio");
+          return {
+            modelId: String(m.name),
+            displayName: String(m.name),
+            contextWindow: null,
+            maxOutputTokens: null,
+            inputModalities: ["text"],
+            outputModalities: isEmbedding ? ["embedding"] : isAudio ? ["audio"] : ["text"],
+            supportsJson: null,
+            supportsTools: null,
+            supportsReasoning: null,
+            supportsVision: isVision,
+            supportsEmbeddings: isEmbedding,
+            supportsTextOutput: !isEmbedding && !isAudio,
+            supportsAudioOutput: isAudio,
+            supportsImageOutput: isVision && taskName.includes("text-to-image"),
+            modelPurpose: isEmbedding ? "embedding" : isAudio ? "text_to_speech" : "general_text",
+            isFreeTier: true,
+            pricingSummary: "10,000 Neurons/day free; Workers Paid beyond quota",
+          };
+        });
+      }
+      if (!this.hasBinding() || res.status === 401 || res.status === 403) {
+        throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
       }
     }
 
-    if (!this.config.workersAiBinding) {
-      throw new ProviderApiError({
-        category: "auth_invalid",
-        httpStatus: 401,
-        retryable: false,
-        skipModelImmediately: true,
-        retryAfterSeconds: null,
-        message: "Cloudflare Workers AI requires either env.AI binding or accountId:apiToken credential.",
-      });
+    if (!this.hasBinding()) {
+      throw this.missingConfigError();
     }
 
     return [
       {
         modelId: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         displayName: "Llama 3.3 70B Instruct (Workers AI)",
-        contextWindow: null,
-        maxOutputTokens: null,
+        contextWindow: 128000,
+        maxOutputTokens: 8192,
         inputModalities: ["text"],
         outputModalities: ["text"],
         supportsJson: true,
@@ -1400,8 +1679,50 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
         supportsReasoning: null,
         supportsVision: false,
         supportsEmbeddings: false,
-        isFreeTier: null,
-        pricingSummary: "Workers AI Neurons quota",
+        supportsTextOutput: true,
+        supportsAudioOutput: false,
+        supportsImageOutput: false,
+        modelPurpose: "general_text",
+        isFreeTier: true,
+        pricingSummary: "Workers AI Neurons quota (env.AI binding)",
+      },
+      {
+        modelId: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        displayName: "Mistral Small 3.1 24B Instruct (Workers AI)",
+        contextWindow: 128000,
+        maxOutputTokens: 8192,
+        inputModalities: ["text", "image"],
+        outputModalities: ["text"],
+        supportsJson: true,
+        supportsTools: true,
+        supportsReasoning: null,
+        supportsVision: true,
+        supportsEmbeddings: false,
+        supportsTextOutput: true,
+        supportsAudioOutput: false,
+        supportsImageOutput: false,
+        modelPurpose: "general_text",
+        isFreeTier: true,
+        pricingSummary: "Workers AI Neurons quota (env.AI binding)",
+      },
+      {
+        modelId: "@cf/meta/llama-3.1-8b-instruct-fp8",
+        displayName: "Llama 3.1 8B Instruct FP8 (Workers AI)",
+        contextWindow: 128000,
+        maxOutputTokens: 4096,
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        supportsJson: true,
+        supportsTools: true,
+        supportsReasoning: null,
+        supportsVision: false,
+        supportsEmbeddings: false,
+        supportsTextOutput: true,
+        supportsAudioOutput: false,
+        supportsImageOutput: false,
+        modelPurpose: "general_text",
+        isFreeTier: true,
+        pricingSummary: "Workers AI Neurons quota (env.AI binding)",
       },
       {
         modelId: "@cf/baai/bge-m3",
@@ -1415,8 +1736,12 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
         supportsReasoning: false,
         supportsVision: false,
         supportsEmbeddings: true,
-        isFreeTier: null,
-        pricingSummary: "Workers AI Neurons quota",
+        supportsTextOutput: false,
+        supportsAudioOutput: false,
+        supportsImageOutput: false,
+        modelPurpose: "embedding",
+        isFreeTier: true,
+        pricingSummary: "Workers AI Neurons quota (env.AI binding)",
       },
     ];
   }
@@ -1424,11 +1749,13 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
   async testConnection(modelId = "@cf/meta/llama-3.3-70b-instruct-fp8-fast") {
     const start = Date.now();
     try {
-      if (!this.config.workersAiBinding && !this.config.apiKey.includes(":")) {
+      if (!this.hasBinding() && !this.parseRestCredentials()) {
         return {
           ok: false,
           latencyMs: Date.now() - start,
-          message: "Cloudflare AI binding is not attached and accountId:token is not configured.",
+          category: "configuration_missing" as const,
+          httpStatus: null,
+          message: "Cloudflare Workers AI is not configured. Other AI providers can continue operating.",
         };
       }
       const res = await this.generateText(modelId, {
@@ -1439,40 +1766,59 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       return {
         ok: Boolean(res.text),
         latencyMs: Date.now() - start,
+        httpStatus: 200,
         message: "Cloudflare Workers AI connected",
         sampleModel: modelId,
       };
     } catch (err: any) {
-      return { ok: false, latencyMs: Date.now() - start, message: err?.message || "Workers AI test failed" };
+      const classified = err instanceof ProviderApiError ? err.classified : this.classifyError(null, String(err?.message || ""));
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        category: classified.category,
+        httpStatus: classified.httpStatus,
+        message: classified.message || "Workers AI test failed",
+      };
     }
   }
 
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
     const start = Date.now();
-    if (this.config.workersAiBinding) {
+    if (this.hasBinding()) {
       const bindingTimeoutMs = Math.max(100, req.timeoutMs || 45000);
       let bindingTimer: ReturnType<typeof setTimeout> | undefined;
-      const result = (await Promise.race([
-        this.config.workersAiBinding.run(modelId, {
-          messages: [
-            ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
-            { role: "user", content: req.userPrompt },
-          ],
-          max_tokens: req.maxOutputTokens || 2048,
-        }),
-        new Promise<never>((_, reject) => {
-          bindingTimer = setTimeout(() => {
-            reject(
-              new ProviderApiError(
-                classifyHttpError(408, `Workers AI binding timed out after ${bindingTimeoutMs}ms`)
-              )
-            );
-          }, bindingTimeoutMs);
-        }),
-      ]).finally(() => {
+      let result: any;
+      try {
+        result = await Promise.race([
+          this.config.workersAiBinding!.run(modelId, {
+            messages: [
+              ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
+              { role: "user", content: req.userPrompt },
+            ],
+            max_tokens: req.maxOutputTokens || 2048,
+          }),
+          new Promise<never>((_, reject) => {
+            bindingTimer = setTimeout(() => {
+              reject(
+                new ProviderApiError(
+                  classifyHttpError(408, `Workers AI binding timed out after ${bindingTimeoutMs}ms`)
+                )
+              );
+            }, bindingTimeoutMs);
+          }),
+        ]);
+      } catch (err: any) {
+        if (err instanceof ProviderApiError) throw err;
+        throw new ProviderApiError(this.classifyError(null, String(err?.message || "Workers AI binding execution failed")));
+      } finally {
         if (bindingTimer) clearTimeout(bindingTimer);
-      })) as { response?: string };
-      const text = String(result?.response || "");
+      }
+
+      const text = String(
+        result?.response ??
+          result?.choices?.[0]?.message?.content ??
+          ""
+      );
       if (!text.trim()) {
         throw new ProviderApiError({
           category: "empty_response",
@@ -1494,38 +1840,42 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       };
     }
 
-    if (!this.config.apiKey.includes(":")) {
-      throw new ProviderApiError({
-        category: "auth_invalid",
-        httpStatus: 401,
-        retryable: false,
-        skipModelImmediately: true,
-        retryAfterSeconds: null,
-        message: "Workers AI credentials missing",
-      });
+    const rest = this.parseRestCredentials();
+    if (!rest) {
+      throw this.missingConfigError();
     }
 
-    const [accountId, token] = this.config.apiKey.split(":", 2);
     const { res, rawText: raw } = await fetchWithTimeoutAndSsrfCheck(
-      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${modelId}`,
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(rest.accountId)}/ai/run/${modelId}`,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${rest.token}`,
         },
         body: JSON.stringify({
           messages: [
             ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
             { role: "user", content: req.userPrompt },
           ],
+          max_tokens: req.maxOutputTokens || 2048,
         }),
       },
       req.timeoutMs || 45000
     );
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, raw, res.headers));
-    const parsed = JSON.parse(raw) as { result?: { response?: string } };
-    const text = String(parsed.result?.response || "");
+    const parsed = JSON.parse(raw) as { result?: { response?: string; choices?: Array<{ message?: { content?: string } }> } };
+    const text = String(parsed.result?.response ?? parsed.result?.choices?.[0]?.message?.content ?? "");
+    if (!text.trim()) {
+      throw new ProviderApiError({
+        category: "empty_response",
+        httpStatus: 200,
+        retryable: true,
+        skipModelImmediately: false,
+        retryAfterSeconds: 2,
+        message: "Workers AI REST API returned empty text",
+      });
+    }
     return {
       text,
       promptTokens: 0,

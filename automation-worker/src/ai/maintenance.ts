@@ -90,12 +90,14 @@ export async function runScheduledAiMaintenance(
          FROM model_health mh
          JOIN provider_models pm ON pm.provider_id = mh.provider_id AND pm.model_id = mh.model_id
          JOIN providers p ON p.id = mh.provider_id
+         LEFT JOIN provider_health ph ON ph.provider_id = p.id
          WHERE p.is_enabled = 1
            AND pm.is_enabled = 1
            AND mh.is_archived = 0
            AND mh.is_deprecated = 0
            AND COALESCE(pm.supports_embeddings, 0) = 0
-           AND mh.audit_classification NOT IN ('AUTHENTICATION_FAILED', 'INVALID_CONFIGURATION', 'MODEL_NOT_FOUND', 'MODEL_DEPRECATED', 'MODEL_DUPLICATE')
+           AND COALESCE(ph.status, 'unknown') != 'configuration_missing'
+           AND mh.audit_classification NOT IN ('AUTHENTICATION_FAILED', 'INVALID_CONFIGURATION', 'CONFIGURATION_MISSING', 'MODEL_NOT_FOUND', 'MODEL_DEPRECATED', 'MODEL_DUPLICATE')
            AND (
              (mh.circuit_state = 'open' AND (mh.cooldown_until IS NULL OR mh.cooldown_until <= ?))
              OR (mh.quota_state = 'QUOTA_EXHAUSTED' AND (mh.reset_at IS NULL OR mh.reset_at <= ?))
@@ -248,7 +250,10 @@ export async function recoverWaitingJobs(
         ? job.current_task_key
         : "article_drafting";
 
-    const plan = await selectModelCandidatesForTask(db, taskKey, { now });
+    const plan = await selectModelCandidatesForTask(db, taskKey, {
+      now,
+      workersAiAvailable: Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN)),
+    });
     const hasHealthyCandidateNow = plan.candidates.length > 0;
 
     if (!retryDue && !hasHealthyCandidateNow) {
