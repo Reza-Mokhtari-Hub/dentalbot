@@ -23,6 +23,7 @@ import {
   UserCog,
   Wifi,
   X,
+  Trash2,
 } from "lucide-react";
 import type { BotUser } from "../BotLoginView";
 import { EmptyState } from "../ui/UiPrimitives";
@@ -1224,6 +1225,29 @@ export function JobsAndReportsModule({
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {busy === "recover-waiting" ? "در حال بازیابی..." : "بازیابی کارهای منتظر و متوقف"}
+            </button>
+            <button
+              type="button"
+              disabled={busy === "purge-old"}
+              onClick={async () => {
+                if (!window.confirm("آیا از پاکسازی و حذف صف‌ها و کارهای قدیمی، تکمیل‌شده و ناموفق از دیتابیس اطمینان دارید؟")) {
+                  return;
+                }
+                setBusy("purge-old");
+                const res = await autoApi("/jobs/purge-old", { method: "POST" });
+                setBusy("");
+                if (res.ok) {
+                  showToast(`صف‌ها و کارهای قدیمی با موفقیت پاکسازی شدند (${res.data?.purgedCount || 0} کار حذف شد).`, "success");
+                  await loadData();
+                  await onRefreshOverview();
+                } else {
+                  showToast(res.error || "خطا در پاکسازی کارهای قدیمی", "error");
+                }
+              }}
+              className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {busy === "purge-old" ? "در حال پاکسازی..." : "پاکسازی کارهای قدیمی و خاتمه‌یافته"}
             </button>
             <button
               type="button"

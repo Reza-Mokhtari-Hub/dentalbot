@@ -2041,6 +2041,42 @@ export async function handleWorkerRequest(
       return respond({ success: true, jobId, status: "queued", dispatchedVia: "background" }, 202);
     }
 
+    if (path === "/api/v1/jobs/purge-old" && method === "POST") {
+      const jobRows = await db
+        .prepare(
+          `SELECT id FROM article_jobs WHERE status IN ('completed', 'submitted', 'cancelled', 'failed', 'failed_quality_threshold', 'submission_failed', 'submission_verification_failed')`
+        )
+        .all<{ id: string }>();
+
+      const jobIds = (jobRows.results || []).map((r) => r.id);
+      let deletedCount = 0;
+
+      if (jobIds.length > 0) {
+        for (const jid of jobIds) {
+          await db.prepare("DELETE FROM job_steps WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM job_logs WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM job_orchestration_state WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM model_failure_history WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM job_continuation_queue WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM submission_attempts WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM quality_reports WHERE job_id = ?").bind(jid).run().catch(() => {});
+          await db.prepare("DELETE FROM article_jobs WHERE id = ?").bind(jid).run().catch(() => {});
+          deletedCount++;
+        }
+      }
+
+      const hasQ = await hasTable(db, "job_continuation_queue");
+      if (hasQ) {
+        await db
+          .prepare("DELETE FROM job_continuation_queue WHERE status IN ('completed', 'cancelled', 'failed', 'dispatched')")
+          .run()
+          .catch(() => {});
+      }
+
+      await auditEvent(env, actorName, "jobs_purged", "article_jobs", `Purged ${deletedCount} old/finished jobs and queues`);
+      return respond({ success: true, purgedCount: deletedCount });
+    }
+
     const jobActionMatch = /^\/api\/v1\/jobs\/([^/]+)\/(pause|resume|retry|cancel)$/.exec(path);
     if (jobActionMatch && method === "POST") {
       const [, id, action] = jobActionMatch;
