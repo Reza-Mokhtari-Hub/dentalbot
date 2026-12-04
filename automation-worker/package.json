@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "db:migrate:local": "wrangler d1 migrations apply dentalfy-automation-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply dentalfy-automation-db --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply dentalfy-automation-db --remote",
+    "db:preflight:local": "tsx scripts/migration-preflight.ts",
+    "db:preflight:remote": "tsx scripts/migration-preflight.ts --remote --print-sql"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250411.0",
