@@ -22,6 +22,8 @@ export type AutomationSubTab =
   | "activity_logs"
   | "weekly_reports"
   | "monitoring"
+  | "storage_cleanup"
+  | "cleanup_settings"
   | "security";
 
 export const AUTOMATION_TABS: Array<{
@@ -51,7 +53,9 @@ export const AUTOMATION_TABS: Array<{
   { id: "activity_logs", number: 19, label: "گزارش فعالیت و لاگ سیستم", group: "reliability" },
   { id: "weekly_reports", number: 20, label: "گزارش هفتگی عملکرد ربات", group: "reliability" },
   { id: "monitoring", number: 21, label: "مصرف مدل و Failover", group: "reliability" },
-  { id: "security", number: 22, label: "احراز هویت و امنیت ربات", group: "reliability" },
+  { id: "storage_cleanup", number: 22, label: "فضای دیتابیس و پاکسازی", group: "reliability" },
+  { id: "cleanup_settings", number: 23, label: "تنظیمات پاکسازی و نگهداری", group: "reliability" },
+  { id: "security", number: 24, label: "احراز هویت و امنیت ربات", group: "reliability" },
 ];
 
 export const SECTION_GROUPS: Array<{ id: AutomationSubTab | string; group: string; title: string }> = [
@@ -59,7 +63,7 @@ export const SECTION_GROUPS: Array<{ id: AutomationSubTab | string; group: strin
   { id: "g2", group: "ai", title: "موتور AI، ممیزی و تست" },
   { id: "g3", group: "editorial", title: "راهبرد تحریریه" },
   { id: "g4", group: "pipeline", title: "تولید، پژوهش و کیفیت" },
-  { id: "g5", group: "reliability", title: "لاگ‌ها، گزارش هفتگی و امنیت" },
+  { id: "g5", group: "reliability", title: "لاگ‌ها، فضا، پاکسازی و امنیت" },
 ];
 
 export const TASK_TYPE_LABELS: Record<string, { label: string; desc: string }> = {

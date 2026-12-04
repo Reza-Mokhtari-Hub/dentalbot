@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Coins,
+  Database,
   FileCheck2,
   FlaskConical,
   PauseCircle,
@@ -409,8 +410,8 @@ export function OverviewModule({
         </div>
       </div>
 
-      {/* Activity Logs & Weekly Report Quick Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {/* Activity Logs, Weekly Report & Database Storage Quick Strip */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <button
           type="button"
           onClick={() => onNavigateTab("activity_logs")}
@@ -459,6 +460,27 @@ export function OverviewModule({
             </div>
           </div>
           <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 shrink-0">گزارش هفتگی</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigateTab("storage_cleanup")}
+          className="text-right bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-700 rounded-2xl p-4 flex items-center justify-between gap-3 cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-black text-slate-900 dark:text-white">
+                فضای دیتابیس D1 و پاکسازی
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                پایش حجم جداول، پیش‌نمایش ایمن، نگهداری خودکار و تاریخچه پاکسازی
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 shrink-0">مدیریت فضا</span>
         </button>
       </div>
 

@@ -1,6 +1,7 @@
 import {
   detectAndRecoverStalledJobs,
   processQueuedJobs,
+  verifyOrRecoverJobSubmission,
 } from "../jobs/pipeline.ts";
 import { recordActivityLog } from "../logging/logger.ts";
 import type { WorkerEnv } from "../types.ts";
@@ -190,6 +191,21 @@ export async function recoverWaitingJobs(
     console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
     return { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] };
   });
+
+  // 2b. Reconcile any async-accepted / 503-pending submission verification jobs (read-only verification only)
+  const pendingVerifyRows = await db
+    .prepare(
+      `SELECT id FROM article_jobs
+       WHERE status = 'submission_pending_verification'
+       ORDER BY updated_at ASC
+       LIMIT 2`
+    )
+    .all<{ id: string }>()
+    .catch(() => ({ results: [] as Array<{ id: string }> }));
+
+  for (const pv of pendingVerifyRows.results) {
+    await verifyOrRecoverJobSubmission(env, pv.id).catch(() => null);
+  }
 
   const settings = await db
     .prepare("SELECT max_concurrent_jobs FROM automation_settings WHERE id = 'default'")

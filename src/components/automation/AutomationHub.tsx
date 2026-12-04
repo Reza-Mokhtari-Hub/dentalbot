@@ -12,6 +12,7 @@ import {
   FileSearch,
   FileText,
   FlaskConical,
+  HardDrive,
   History,
   Key,
   Layers,
@@ -43,6 +44,7 @@ import { EditorialStrategyModule } from "./EditorialStrategyModule";
 import { JobsAndReportsModule } from "./JobsAndReportsModule";
 import { ActivityLogsModule } from "./ActivityLogsModule";
 import { WeeklyReportsModule } from "./WeeklyReportsModule";
+import { StorageCleanupModule } from "./StorageCleanupModule";
 
 export interface AutomationHubProps {
   currentUser: BotUser;
@@ -75,6 +77,8 @@ const TAB_ICONS: Record<AutomationSubTab, React.ComponentType<{ className?: stri
   activity_logs: ClipboardList,
   weekly_reports: BarChart3,
   monitoring: Activity,
+  storage_cleanup: HardDrive,
+  cleanup_settings: SlidersHorizontal,
   security: Shield,
 };
 
@@ -134,8 +138,8 @@ export function AutomationHub({
         </button>
       </div>
 
-      {/* 22 Sections Navigation */}
-      <nav aria-label="بخش‌های ۲۲گانه ربات اتوماسیون" className="flex-1 overflow-y-auto p-3 space-y-4">
+      {/* 24 Sections Navigation */}
+      <nav aria-label="بخش‌های ۲۴گانه ربات اتوماسیون" className="flex-1 overflow-y-auto p-3 space-y-4">
         {SECTION_GROUPS.map((grp) => {
           const items = AUTOMATION_TABS.filter((t) => t.group === grp.group);
           return (
@@ -236,7 +240,7 @@ export function AutomationHub({
                 {activeTabMeta.label}
               </h1>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                بخش {activeTabMeta.number.toLocaleString("fa-IR")} از ۲۲ · اتصال: {settings?.dentalfy_base_url || "https://dentalfy.ir"}
+                بخش {activeTabMeta.number.toLocaleString("fa-IR")} از {AUTOMATION_TABS.length.toLocaleString("fa-IR")} · اتصال: {settings?.dentalfy_base_url || "https://dentalfy.ir"}
               </p>
             </div>
           </div>
@@ -343,6 +347,15 @@ export function AutomationHub({
           {subTab === "weekly_reports" && (
             <WeeklyReportsModule
               onRefreshOverview={refreshAll}
+              showToast={showToast}
+            />
+          )}
+
+          {(subTab === "storage_cleanup" || subTab === "cleanup_settings") && (
+            <StorageCleanupModule
+              mode={subTab}
+              onRefreshOverview={refreshAll}
+              onNavigateTab={handleSelectTab}
               showToast={showToast}
             />
           )}

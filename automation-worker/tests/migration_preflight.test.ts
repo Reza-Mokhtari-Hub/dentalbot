@@ -104,9 +104,9 @@ async function createSeeded0001To0003Db(): Promise<{
 }
 
 describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", () => {
-  it("1. All migrations 0001-0009 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
+  it("1. All migrations 0001-0010 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
     const migrations = loadAllMigrations();
-    assert.equal(migrations.length, 9);
+    assert.equal(migrations.length, 10);
 
     const m0007Contract = parseMigrationContract(migrations[6].name, migrations[6].sql);
     assert.equal(
@@ -133,12 +133,12 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
     raw.close();
   });
 
-  it("2. Production shape A (0001-0003 applied, 0004-0009 unapplied): preflight reports pending_clean and preserves all existing data", async () => {
+  it("2. Production shape A (0001-0003 applied, 0004-0010 unapplied): preflight reports pending_clean and preserves all existing data", async () => {
     const { db, migrations } = await createSeeded0001To0003Db();
 
     const preflight = await runSchemaPreflight(db, migrations);
     assert.equal(preflight.summary.appliedAndVerified, 3);
-    assert.equal(preflight.summary.pendingClean, 6);
+    assert.equal(preflight.summary.pendingClean, migrations.length - 3);
     assert.equal(preflight.summary.partiallyApplied, 0);
     assert.equal(preflight.summary.safeForDirectWranglerApply, true);
 
@@ -148,7 +148,7 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
       execRes.recordedMigrations,
       migrations.slice(3).map((m) => m.name)
     );
-    assert.equal(execRes.after.summary.appliedAndVerified, 9);
+    assert.equal(execRes.after.summary.appliedAndVerified, migrations.length);
 
     await ensureAutomationSeedData(db);
     const settings = await db.prepare("SELECT quality_threshold, is_enabled FROM automation_settings WHERE id = 'default'").first<any>();
@@ -235,7 +235,7 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
     // Execute verified additive plan — must NOT fail on already-existing columns
     const execRes = await applyVerifiedMigrationPlan(db, migrations);
     assert.equal(execRes.foreignKeyErrors.length, 0);
-    assert.equal(execRes.after.summary.appliedAndVerified, 9);
+    assert.equal(execRes.after.summary.appliedAndVerified, migrations.length);
     assert.equal(
       execRes.executedStatements.some((s) => s.sql.includes("supports_text_output")),
       false,
@@ -272,7 +272,7 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
     assert.equal(preflight.summary.safeForDirectWranglerApply, false);
 
     const execRes = await applyVerifiedMigrationPlan(db, migrations);
-    assert.equal(execRes.after.summary.appliedAndVerified, 9);
+    assert.equal(execRes.after.summary.appliedAndVerified, migrations.length);
     const cols = await db.prepare("PRAGMA table_info('model_health')").all<{ name: string }>();
     assert.ok(cols.results.some((c) => c.name === "quota_state"));
   });
@@ -291,13 +291,13 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
       assert.equal(item.status, "unrecorded_fully_applied");
       assert.equal(item.remediationStatements.length, 0);
     }
-    for (const prefix of ["0007_", "0008_", "0009_"]) {
+    for (const prefix of ["0007_", "0008_", "0009_", "0010_"]) {
       const item = preflight.items.find((i) => i.name.startsWith(prefix))!;
       assert.equal(item.status, "pending_clean");
     }
 
     const execRes = await applyVerifiedMigrationPlan(db, migrations);
-    assert.equal(execRes.after.summary.appliedAndVerified, 9);
+    assert.equal(execRes.after.summary.appliedAndVerified, migrations.length);
     assert.equal(execRes.foreignKeyErrors.length, 0);
   });
 

@@ -37,6 +37,21 @@ import {
   resolveDentalfyToken,
   verifyDentalfyConnection,
 } from "./dentalfy/client.ts";
+import {
+  cancelCleanupExecution,
+  captureStorageSnapshot,
+  CLEANUP_CATEGORY_KEYS,
+  ensureCleanupSettings,
+  evaluateScheduledCleanupCron,
+  getCleanupStatusAndHistory,
+  getStorageOverview,
+  getStorageTrends,
+  pauseCleanupExecution,
+  previewDatabaseCleanup,
+  resumeCleanupExecution,
+  startDatabaseCleanup,
+  updateCleanupSettings,
+} from "./db/cleanup.ts";
 import { ensureAutomationSeedData } from "./db/d1.ts";
 import { computeCategoryBalance } from "./editorial/balancing.ts";
 import { evaluateDuplicateContent } from "./editorial/dedupe.ts";
@@ -773,6 +788,16 @@ export async function handleWorkerRequest(
     }
 
     if (path === "/api/v1/providers" && method === "GET") {
+      const [hasTextOutCol, hasHealthStatusCol] = await Promise.all([
+        hasColumn(db, "provider_models", "supports_text_output"),
+        hasColumn(db, "provider_models", "health_status"),
+      ]);
+      const compatibleExpr = hasTextOutCol
+        ? `(SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1 AND COALESCE(pm.supports_text_output, 1) = 1 AND COALESCE(pm.supports_embeddings, 0) = 0)`
+        : `(SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1 AND COALESCE(pm.supports_embeddings, 0) = 0)`;
+      const unavailableExpr = hasHealthStatusCol
+        ? `(SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.health_status IN ('unavailable', 'deprecated', 'auth_failed', 'incompatible'))`
+        : `0`;
       const rows = await db
         .prepare(
           `SELECT p.id, p.slug, p.name, p.category, p.protocol, p.base_url as baseUrl,
@@ -789,8 +814,8 @@ export async function handleWorkerRequest(
                   ph.updated_at as healthUpdatedAt,
                   (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id) as totalModels,
                   (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1) as enabledModels,
-                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1 AND COALESCE(pm.supports_text_output, 1) = 1 AND COALESCE(pm.supports_embeddings, 0) = 0) as compatibleModels,
-                  (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.health_status IN ('unavailable', 'deprecated', 'auth_failed', 'incompatible')) as unavailableModels
+                  ${compatibleExpr} as compatibleModels,
+                  ${unavailableExpr} as unavailableModels
            FROM providers p
            LEFT JOIN provider_health ph ON ph.provider_id = p.id
            ORDER BY p.created_at DESC`
@@ -2028,23 +2053,19 @@ export async function handleWorkerRequest(
       }
 
       if (action === "pause") {
-        const hasPauseReasonCol = await hasColumn(db, "article_jobs", "pause_reason");
-        if (hasPauseReasonCol) {
-          await db
-            .prepare(
-              `UPDATE article_jobs
-               SET status = 'paused', pause_reason = 'manual', lease_owner = NULL, lease_expires_at = NULL,
-                   execution_id = NULL, worker_id = NULL, updated_at = datetime('now')
-               WHERE id = ?`
-            )
-            .bind(id)
-            .run();
-        } else {
-          await db
-            .prepare("UPDATE article_jobs SET status = 'paused', lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now') WHERE id = ?")
-            .bind(id)
-            .run();
-        }
+        const [hasPauseReasonCol, hasExecCol] = await Promise.all([
+          hasColumn(db, "article_jobs", "pause_reason"),
+          hasColumn(db, "article_jobs", "execution_id"),
+        ]);
+        const extraCols = `${hasPauseReasonCol ? "pause_reason = 'manual', " : ""}${hasExecCol ? "execution_id = NULL, worker_id = NULL, " : ""}`;
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'paused', ${extraCols}lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(id)
+          .run();
         await cancelJobContinuations(db, id, "manual_pause");
         await recordActivityLog(db, {
           severity: "INFO",
@@ -2057,8 +2078,14 @@ export async function handleWorkerRequest(
         return respond({ success: true, status: "paused", pauseReason: "manual" });
       }
       if (action === "cancel") {
+        const hasExecCol = await hasColumn(db, "article_jobs", "execution_id");
+        const extraCols = hasExecCol ? "execution_id = NULL, worker_id = NULL, " : "";
         await db
-          .prepare("UPDATE article_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL, updated_at = datetime('now') WHERE id = ?")
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, ${extraCols}updated_at = datetime('now')
+             WHERE id = ?`
+          )
           .bind(id)
           .run();
         await cancelJobContinuations(db, id, "manual_cancel");
@@ -2938,6 +2965,178 @@ export async function handleWorkerRequest(
       });
     }
 
+    // -----------------------------------------------------------------------
+    // 16. DATABASE STORAGE, RETENTION & CLEANUP MANAGEMENT (ADMIN ONLY)
+    // -----------------------------------------------------------------------
+    if (path.startsWith("/api/v1/storage")) {
+      if (currentSession && currentSession.user.role !== "admin") {
+        return respond(
+          { success: false, error: "فقط مدیر سیستم (Admin) مجاز به دسترسی به مدیریت فضا و پاکسازی دیتابیس است." },
+          403
+        );
+      }
+
+      if (path === "/api/v1/storage/overview" && method === "GET") {
+        const overview = await getStorageOverview(db, {
+          captureSnapshotIfStale: url.searchParams.get("snapshot") !== "0",
+        });
+        return respond({ success: true, overview });
+      }
+
+      if (path === "/api/v1/storage/trends" && method === "GET") {
+        const days = url.searchParams.get("days") ? Number(url.searchParams.get("days")) : 30;
+        const trends = await getStorageTrends(db, days);
+        return respond({ success: true, ...trends });
+      }
+
+      if (path === "/api/v1/storage/snapshots" && method === "POST") {
+        const snapshotId = await captureStorageSnapshot(db, {
+          cleanupDeletedRecords: Number(body.cleanupDeletedRecords || 0),
+        });
+        return respond({ success: true, snapshotId });
+      }
+
+      if (path === "/api/v1/storage/cleanup/settings" && method === "GET") {
+        const cleanupSettings = await ensureCleanupSettings(db);
+        return respond({ success: true, settings: cleanupSettings });
+      }
+
+      if (path === "/api/v1/storage/cleanup/settings" && method === "PUT") {
+        const updated = await updateCleanupSettings(db, body, actorName);
+        if (!updated.ok) {
+          return respond({ success: false, error: updated.error }, 400);
+        }
+        return respond({ success: true, settings: updated.settings });
+      }
+
+      if (path === "/api/v1/storage/cleanup/preview" && method === "POST") {
+        const preview = await previewDatabaseCleanup(db, {
+          categories: Array.isArray(body.categories) ? body.categories.map(String) : undefined,
+          retentionOverrides:
+            body.retentionOverrides && typeof body.retentionOverrides === "object"
+              ? body.retentionOverrides
+              : undefined,
+        });
+        return respond({ success: true, preview });
+      }
+
+      if (path === "/api/v1/storage/cleanup/start" && method === "POST") {
+        if (body.confirmed !== true) {
+          return respond(
+            { success: false, error: "اجرای پاکسازی دستی نیازمند تایید صریح در مودال تایید است." },
+            400
+          );
+        }
+
+        const mode = String(body.mode || "selected");
+        let categories: string[] = Array.isArray(body.categories) ? body.categories.map(String) : [];
+        if (mode === "all") {
+          if (String(body.confirmationPhrase || "").trim() !== "CLEANUP") {
+            return respond(
+              {
+                success: false,
+                error: "برای پاکسازی کامل تمام دسته‌های مجاز، وارد کردن عبارت «CLEANUP» الزامی است.",
+              },
+              400
+            );
+          }
+          categories = [...CLEANUP_CATEGORY_KEYS];
+        } else if (categories.length >= CLEANUP_CATEGORY_KEYS.length) {
+          if (String(body.confirmationPhrase || "").trim() !== "CLEANUP") {
+            return respond(
+              {
+                success: false,
+                error: "برای پاکسازی کامل همه دسته‌ها، وارد کردن عبارت «CLEANUP» الزامی است.",
+              },
+              400
+            );
+          }
+        }
+
+        const idempotencyKey =
+          request.headers.get("Idempotency-Key") ||
+          (body.idempotencyKey ? String(body.idempotencyKey) : undefined);
+
+        const result = await startDatabaseCleanup(db, {
+          executionType: "manual",
+          categories,
+          retentionOverrides:
+            body.retentionOverrides && typeof body.retentionOverrides === "object"
+              ? body.retentionOverrides
+              : undefined,
+          batchSize: body.batchSize !== undefined ? Number(body.batchSize) : undefined,
+          maxRecordsPerRun: body.maxRecordsPerRun !== undefined ? Number(body.maxRecordsPerRun) : undefined,
+          maxBatchesPerRun: body.maxBatchesPerRun !== undefined ? Number(body.maxBatchesPerRun) : undefined,
+          idempotencyKey,
+          actorUsername: actorName,
+          actorUserId: currentSession?.user?.id || null,
+        });
+
+        if (!result.ok) {
+          return respond({ success: false, error: result.error }, result.statusCode);
+        }
+        return respond({
+          success: true,
+          deduplicated: Boolean(result.deduplicated),
+          execution: result.execution,
+        });
+      }
+
+      if (path === "/api/v1/storage/cleanup/status" && method === "GET") {
+        const statusData = await getCleanupStatusAndHistory(db, { limit: 15 });
+        return respond({ success: true, ...statusData });
+      }
+
+      if (path === "/api/v1/storage/cleanup/pause" && method === "POST") {
+        const res = await pauseCleanupExecution(
+          db,
+          body.executionId ? String(body.executionId) : undefined,
+          actorName
+        );
+        if (!res.ok) return respond({ success: false, error: res.error }, res.statusCode);
+        return respond({ success: true, execution: res.execution });
+      }
+
+      if (path === "/api/v1/storage/cleanup/resume" && method === "POST") {
+        const res = await resumeCleanupExecution(
+          db,
+          body.executionId ? String(body.executionId) : undefined,
+          actorName,
+          {
+            maxRecordsPerRun: body.maxRecordsPerRun !== undefined ? Number(body.maxRecordsPerRun) : undefined,
+            maxBatchesPerRun: body.maxBatchesPerRun !== undefined ? Number(body.maxBatchesPerRun) : undefined,
+          }
+        );
+        if (!res.ok) return respond({ success: false, error: res.error }, res.statusCode);
+        return respond({ success: true, execution: res.execution });
+      }
+
+      if (path === "/api/v1/storage/cleanup/cancel" && method === "POST") {
+        const res = await cancelCleanupExecution(
+          db,
+          body.executionId ? String(body.executionId) : undefined,
+          actorName
+        );
+        if (!res.ok) return respond({ success: false, error: res.error }, res.statusCode);
+        return respond({ success: true, execution: res.execution });
+      }
+
+      if (path === "/api/v1/storage/cleanup/history" && method === "GET") {
+        const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 30;
+        const statusData = await getCleanupStatusAndHistory(db, { limit });
+        return respond({ success: true, executions: statusData.executions });
+      }
+
+      const historyDetailMatch = /^\/api\/v1\/storage\/cleanup\/history\/([^/]+)$/.exec(path);
+      if (historyDetailMatch && method === "GET") {
+        const res = await getCleanupStatusAndHistory(db, { executionId: historyDetailMatch[1] });
+        if (!res.execution) {
+          return respond({ success: false, error: "سابقه اجرای پاکسازی یافت نشد." }, 404);
+        }
+        return respond({ success: true, execution: res.execution });
+      }
+    }
+
     return respond({ success: false, error: `Endpoint not found: ${method} ${path}` }, 404);
   } catch (err: any) {
     const safeError = redactSensitiveString(String(err?.message || "Worker internal error"));
@@ -2962,6 +3161,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
   weeklyReportId?: string;
   aiMaintenance?: { discoveryRan: boolean; probedModelsCount: number; recoveredHealthyCount: number };
   waitingRecovery?: { waitingJobsChecked: number; waitingJobsResumed: number; resumedJobIds: string[] };
+  storageCleanup?: { executed: boolean; reason: string; executionId?: string; deletedRecords?: number };
 }> {
   await ensureAutomationSeedData(env.DB, {
     dentalfyBaseUrl: env.DENTALFY_BASE_URL,
@@ -2988,6 +3188,12 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
     reportId: undefined,
   }));
 
+  // 1b. Evaluate Scheduled Database Storage Cleanup & Growth Monitoring (if migration 0010 applied)
+  const storageCleanupTick = await evaluateScheduledCleanupCron(env.DB, now).catch(() => ({
+    executed: false,
+    reason: "Storage cleanup evaluation error",
+  }));
+
   const settings = await env.DB
     .prepare("SELECT * FROM automation_settings WHERE id = 'default'")
     .first<ScheduleSettingsRow>();
@@ -2999,6 +3205,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       weeklyReportId: weeklyTick.reportId,
       aiMaintenance,
       waitingRecovery,
+      storageCleanup: storageCleanupTick,
     };
   }
 
@@ -3017,6 +3224,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       weeklyReportId: weeklyTick.reportId,
       aiMaintenance,
       waitingRecovery,
+      storageCleanup: storageCleanupTick,
     };
   }
 
@@ -3028,6 +3236,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       weeklyReportId: weeklyTick.reportId,
       aiMaintenance,
       waitingRecovery,
+      storageCleanup: storageCleanupTick,
     };
   }
 
@@ -3056,6 +3265,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
         weeklyReportId: weeklyTick.reportId,
         aiMaintenance,
         waitingRecovery,
+        storageCleanup: storageCleanupTick,
       };
     }
   }
@@ -3073,6 +3283,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       weeklyReportId: weeklyTick.reportId,
       aiMaintenance,
       waitingRecovery,
+      storageCleanup: storageCleanupTick,
     };
   }
 
@@ -3131,5 +3342,6 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
     weeklyReportId: weeklyTick.reportId,
     aiMaintenance,
     waitingRecovery,
+    storageCleanup: storageCleanupTick,
   };
 }

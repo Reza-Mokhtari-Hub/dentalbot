@@ -443,7 +443,8 @@ export function exportActivityLogsToJson(rows: ActivityLogRecord[]): string {
 }
 
 /**
- * Deletes operational logs older than `retentionDays` WITHOUT EVER deleting `weekly_reports`.
+ * Deletes operational logs older than `retentionDays` WITHOUT EVER deleting `weekly_reports`,
+ * active/paused job logs, or security-sensitive `audit_events`.
  */
 export async function cleanupExpiredLogs(
   db: D1DatabaseLike,
@@ -458,12 +459,53 @@ export async function cleanupExpiredLogs(
 }> {
   const safeDays = Math.min(3650, Math.max(1, Math.round(retentionDays)));
   const cutoffUtc = new Date(now.getTime() - safeDays * 86400_000).toISOString();
+  const activeJobsSubquery = `SELECT id FROM article_jobs WHERE status NOT IN ('completed','submitted','failed','cancelled','failed_quality_threshold','submission_failed','submission_verification_failed')`;
 
   const [r1, r2, r3, r4] = await Promise.all([
-    db.prepare("DELETE FROM activity_logs WHERE timestamp_utc < ?").bind(cutoffUtc).run(),
-    db.prepare("DELETE FROM error_logs WHERE timestamp_utc < ?").bind(cutoffUtc).run(),
-    db.prepare("DELETE FROM job_logs WHERE created_at < ?").bind(cutoffUtc).run(),
-    db.prepare("DELETE FROM audit_events WHERE created_at < ?").bind(cutoffUtc).run(),
+    db
+      .prepare(
+        `DELETE FROM activity_logs
+         WHERE datetime(timestamp_utc) < datetime(?)
+           AND (job_id IS NULL OR job_id NOT IN (${activeJobsSubquery}))`
+      )
+      .bind(cutoffUtc)
+      .run(),
+    db
+      .prepare(
+        `DELETE FROM error_logs
+         WHERE datetime(timestamp_utc) < datetime(?)
+           AND NOT (severity = 'CRITICAL' AND is_resolved = 0)
+           AND (job_id IS NULL OR job_id NOT IN (${activeJobsSubquery}))`
+      )
+      .bind(cutoffUtc)
+      .run(),
+    db
+      .prepare(
+        `DELETE FROM job_logs
+         WHERE datetime(created_at) < datetime(?)
+           AND (job_id IS NULL OR job_id NOT IN (${activeJobsSubquery}))`
+      )
+      .bind(cutoffUtc)
+      .run(),
+    db
+      .prepare(
+        `DELETE FROM audit_events
+         WHERE datetime(created_at) < datetime(?)
+           AND NOT (
+             LOWER(action) LIKE 'bot_%'
+             OR LOWER(action) LIKE 'auth_%'
+             OR LOWER(action) LIKE 'author_%'
+             OR LOWER(action) LIKE '%password%'
+             OR LOWER(action) LIKE '%credential%'
+             OR LOWER(action) LIKE '%token%'
+             OR LOWER(action) LIKE '%secret%'
+             OR LOWER(action) LIKE '%security%'
+             OR LOWER(action) LIKE '%admin%'
+             OR LOWER(action) LIKE 'cleanup_%'
+           )`
+      )
+      .bind(cutoffUtc)
+      .run(),
   ]);
 
   return {
@@ -474,3 +516,4 @@ export async function cleanupExpiredLogs(
     deletedAuditEvents: Number(r4.meta?.changes || 0),
   };
 }
+

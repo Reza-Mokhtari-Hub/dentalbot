@@ -64,6 +64,9 @@ export interface DentalfySubmitPostPayload {
 export class DentalfyClientError extends Error {
   public readonly validationCode?: string;
   public readonly validationErrors?: unknown[];
+  public readonly endpoint?: string;
+  public readonly authMode?: AuthorAuthMode;
+  public readonly responseDetails?: string;
 
   constructor(
     message: string,
@@ -76,12 +79,21 @@ export class DentalfyClientError extends Error {
       | "rate_limited"
       | "unavailable"
       | "timeout",
-    extra?: { validationCode?: string; validationErrors?: unknown[] }
+    extra?: {
+      validationCode?: string;
+      validationErrors?: unknown[];
+      endpoint?: string;
+      authMode?: AuthorAuthMode;
+      responseDetails?: string;
+    }
   ) {
     super(message);
     this.name = "DentalfyClientError";
     this.validationCode = extra?.validationCode;
     this.validationErrors = extra?.validationErrors;
+    this.endpoint = extra?.endpoint;
+    this.authMode = extra?.authMode;
+    this.responseDetails = extra?.responseDetails;
   }
 }
 
@@ -171,15 +183,18 @@ async function dentalfyFetchWithMeta(
   const baseUrl = await resolveBaseUrl(env);
   const fullUrl = `${baseUrl}${path}`;
 
+  const method = String(init.method || "GET").toUpperCase();
+  const endpointLabel = `${method} ${path}`;
   try {
     return await fetchDentalfyWithSameSiteRedirects(fullUrl, init, timeoutMs);
   } catch (err: any) {
     const msg = redactSensitiveString(String(err?.message || err || ""));
     const isTimeout = msg.toLowerCase().includes("abort") || msg.toLowerCase().includes("timeout");
     throw new DentalfyClientError(
-      isTimeout ? "Dentalfy API request timed out" : `Dentalfy network error: ${msg}`,
+      isTimeout ? `Dentalfy API request timed out (${endpointLabel})` : `Dentalfy network error (${endpointLabel}): ${msg}`,
       isTimeout ? 408 : null,
-      isTimeout ? "timeout" : "unavailable"
+      isTimeout ? "timeout" : "unavailable",
+      { endpoint: endpointLabel, responseDetails: msg }
     );
   }
 }
@@ -194,20 +209,46 @@ async function dentalfyFetch(
   return response;
 }
 
-function classifyDentalfyHttpError(status: number, bodyText: string): DentalfyClientError {
-  let msg = bodyText;
+function classifyDentalfyHttpError(
+  status: number,
+  bodyText: string,
+  extra?: { endpoint?: string; authMode?: AuthorAuthMode }
+): DentalfyClientError {
+  const sanitizedBody = redactSensitiveString(String(bodyText || "")).trim();
+  let msg = sanitizedBody;
+  let validationCode: string | undefined;
+  let validationErrors: unknown[] | undefined;
   try {
-    const j = JSON.parse(bodyText);
-    if (j?.error) msg = String(j.error);
+    const j = sanitizedBody ? JSON.parse(sanitizedBody) : null;
+    if (j && typeof j === "object") {
+      if (j.error) msg = String(j.error);
+      else if (j.message) msg = String(j.message);
+      else if (j.detail) msg = String(j.detail);
+      if (typeof j.code === "string") validationCode = j.code;
+      if (Array.isArray(j.errors)) {
+        validationErrors = j.errors;
+        if (!j.error && !j.message && j.errors.length > 0) {
+          msg = j.errors.map((e: any) => (typeof e === "string" ? e : String(e?.message || e?.msg || JSON.stringify(e)))).join(" | ");
+        }
+      }
+    }
   } catch {
-    // keep raw text
+    // keep sanitized raw text
   }
-  if (status === 401) return new DentalfyClientError(msg || "احراز هویت دنتالفای نامعتبر یا منقضی است", 401, "unauthorized");
-  if (status === 403) return new DentalfyClientError(msg || "عدم دسترسی در حساب دنتالفای", 403, "forbidden");
-  if (status === 409) return new DentalfyClientError(msg || "تضاد یا مقاله تکراری در دنتالفای", 409, "conflict");
-  if (status === 429) return new DentalfyClientError(msg || "محدودیت نرخ درخواست در دنتالفای", 429, "rate_limited");
-  if (status === 400) return new DentalfyClientError(msg || "خطای اعتبارسنجی ورودی دنتالفای", 400, "validation");
-  return new DentalfyClientError(msg || `HTTP ${status}`, status, "unavailable");
+  msg = redactSensitiveString(msg).slice(0, 600);
+  const detailsExtra = {
+    endpoint: extra?.endpoint,
+    authMode: extra?.authMode,
+    validationCode,
+    validationErrors,
+    responseDetails: sanitizedBody ? sanitizedBody.slice(0, 600) : undefined,
+  };
+  if (status === 401) return new DentalfyClientError(msg || "احراز هویت دنتالفای نامعتبر یا منقضی است", 401, "unauthorized", detailsExtra);
+  if (status === 403) return new DentalfyClientError(msg || "عدم دسترسی در حساب دنتالفای", 403, "forbidden", detailsExtra);
+  if (status === 409) return new DentalfyClientError(msg || "تضاد یا مقاله تکراری در دنتالفای", 409, "conflict", detailsExtra);
+  if (status === 429) return new DentalfyClientError(msg || "محدودیت نرخ درخواست در دنتالفای", 429, "rate_limited", detailsExtra);
+  if (status === 400 || status === 422) return new DentalfyClientError(msg || "خطای اعتبارسنجی ورودی دنتالفای", status, "validation", detailsExtra);
+  return new DentalfyClientError(msg || `HTTP ${status}`, status, "unavailable", detailsExtra);
 }
 
 async function getAuthorHeadersIfAvailable(env: WorkerEnv): Promise<Record<string, string>> {
@@ -293,14 +334,17 @@ export async function fetchDentalfyContentIndex(env: WorkerEnv): Promise<Dentalf
   const authorHeaders = await getAuthorHeadersIfAvailable(env);
   const fallback = await dentalfyFetch(env, "/api/posts", { method: "GET", headers: authorHeaders });
   if (!fallback.ok) {
-    throw classifyDentalfyHttpError(fallback.status, await fallback.text());
+    throw classifyDentalfyHttpError(fallback.status, await fallback.text(), {
+      endpoint: "GET /api/posts",
+      authMode,
+    });
   }
-  const posts = (await fallback.json()) as Array<Record<string, any>>;
-  if (!Array.isArray(posts)) return [];
+  const postsRaw = await fallback.json().catch(() => null);
+  const posts = extractPostList(postsRaw);
 
   const combined = new Map<string, DentalfyContentIndexItem>();
   for (const item of mapRawPostsToIndex(posts)) {
-    combined.set(item._id, item);
+    if (item._id) combined.set(item._id, item);
   }
 
   // When authenticated as author/editor/admin, also fetch pending & draft posts to prevent duplicates
@@ -311,11 +355,9 @@ export async function fetchDentalfyContentIndex(env: WorkerEnv): Promise<Dentalf
         headers: authorHeaders,
       }).catch(() => null);
       if (extraRes?.ok) {
-        const arr = (await extraRes.json().catch(() => [])) as Array<Record<string, any>>;
-        if (Array.isArray(arr)) {
-          for (const item of mapRawPostsToIndex(arr)) {
-            if (!combined.has(item._id)) combined.set(item._id, item);
-          }
+        const parsedExtra = await extraRes.json().catch(() => null);
+        for (const item of mapRawPostsToIndex(extractPostList(parsedExtra))) {
+          if (item._id && !combined.has(item._id)) combined.set(item._id, item);
         }
       }
     }
@@ -429,12 +471,25 @@ export async function fetchDentalfyMediaLibrary(
   if (authMode === "author_session") {
     const authorHeaders = await getAuthorHeadersIfAvailable(env);
     if (!authorHeaders.Authorization) return [];
-    const res = await dentalfyFetch(env, "/api/media/list", {
-      method: "GET",
-      headers: authorHeaders,
-    }).catch(() => null);
+    const res = await dentalfyFetch(
+      env,
+      "/api/media/list",
+      {
+        method: "GET",
+        headers: authorHeaders,
+      },
+      6_000
+    ).catch(() => null);
     if (!res?.ok) return [];
-    const list = (await res.json().catch(() => [])) as Array<{ _id?: string; title?: string; url?: string; filename?: string }>;
+    const parsedMedia = await res.json().catch(() => null);
+    const list: Array<{ _id?: string; title?: string; url?: string; filename?: string }> = Array.isArray(parsedMedia)
+      ? parsedMedia
+      : parsedMedia && typeof parsedMedia === "object"
+      ? ((parsedMedia as any).items ||
+        (parsedMedia as any).media ||
+        (parsedMedia as any).assets ||
+        (Array.isArray((parsedMedia as any).data) ? (parsedMedia as any).data : []))
+      : [];
     if (!Array.isArray(list)) return [];
     return list
       .filter((m) => m?.url)
@@ -447,10 +502,15 @@ export async function fetchDentalfyMediaLibrary(
 
   const token = await resolveDentalfyToken(env);
   if (!token) return [];
-  const res = await dentalfyFetch(env, "/api/automation/media", {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}` },
-  }).catch(() => null);
+  const res = await dentalfyFetch(
+    env,
+    "/api/automation/media",
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    6_000
+  ).catch(() => null);
   if (!res?.ok) return [];
   const data = (await res.json().catch(() => ({}))) as { assets?: Array<{ _id: string; title: string; url: string }> };
   return data.assets || [];
@@ -473,26 +533,51 @@ export interface DentalfyVerificationResult {
 }
 
 function parseSingleDentalfyPost(raw: any): { _id: string; slug?: string; status: string; title?: string; author?: unknown } | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   if (raw.success === false || raw.ok === false) return null;
-  const candidate = raw.post && typeof raw.post === "object" ? raw.post : raw;
-  const id = String(candidate._id || candidate.id || "").trim();
-  if (!id) return null;
-  return {
-    _id: id,
-    slug: candidate.slug ? String(candidate.slug) : undefined,
-    status: String(candidate.status || "pending"),
-    title: candidate.title ? String(candidate.title) : undefined,
-    author: candidate.author,
-  };
+
+  const candidates = [
+    raw.post,
+    raw.article,
+    raw.createdPost,
+    raw.data?.post,
+    raw.data?.article,
+    raw.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? raw.data : null,
+    raw.result && typeof raw.result === "object" && !Array.isArray(raw.result) ? raw.result : null,
+    raw,
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    const id = String(candidate._id || candidate.id || candidate.postId || candidate.insertedId || "").trim();
+    if (!id) continue;
+    return {
+      _id: id,
+      slug: candidate.slug ? String(candidate.slug) : undefined,
+      status: String(candidate.status || "pending"),
+      title: candidate.title ? String(candidate.title) : undefined,
+      author: candidate.author,
+    };
+  }
+  return null;
 }
 
 function extractPostList(raw: any): Array<Record<string, any>> {
   if (Array.isArray(raw)) return raw;
   if (raw && typeof raw === "object") {
     if (Array.isArray(raw.posts)) return raw.posts;
+    if (Array.isArray(raw.articles)) return raw.articles;
     if (Array.isArray(raw.data)) return raw.data;
     if (Array.isArray(raw.items)) return raw.items;
+    if (Array.isArray(raw.docs)) return raw.docs;
+    if (Array.isArray(raw.results)) return raw.results;
+    if (raw.data && typeof raw.data === "object") {
+      if (Array.isArray(raw.data.posts)) return raw.data.posts;
+      if (Array.isArray(raw.data.articles)) return raw.data.articles;
+      if (Array.isArray(raw.data.items)) return raw.data.items;
+      if (Array.isArray(raw.data.docs)) return raw.data.docs;
+      if (Array.isArray(raw.data.results)) return raw.data.results;
+    }
   }
   return [];
 }
@@ -760,12 +845,16 @@ export async function verifyDentalfyPostExists(
       ? ["/api/posts?status=draft", "/api/posts?status=pending", "/api/posts"]
       : ["/api/posts?status=pending", "/api/posts?status=draft", "/api/posts"];
 
-  for (const listPath of listPaths) {
+  const probeListPath = async (listPath: string, isOptionalEndpoint = false): Promise<DentalfyVerificationResult | null> => {
     try {
       const { response, finalUrl } = await fetchWithAuthorRetry(listPath);
-      lastHttpStatus = response.status;
-      lastEndpoint = `GET ${finalUrl}`;
+      const endpointUsed = `GET ${finalUrl}`;
       const bodyText = await response.text().catch(() => "");
+
+      if (!isOptionalEndpoint || response.ok || response.status >= 500 || response.status === 429) {
+        lastHttpStatus = response.status;
+        lastEndpoint = endpointUsed;
+      }
 
       if (response.ok) {
         let parsed: any = null;
@@ -773,7 +862,7 @@ export async function verifyDentalfyPostExists(
           parsed = bodyText ? JSON.parse(bodyText) : null;
         } catch {
           sawInconclusive = true;
-          continue;
+          return null;
         }
         const items = extractPostList(parsed);
         for (const item of items) {
@@ -782,7 +871,7 @@ export async function verifyDentalfyPostExists(
               verificationStatus: "verified",
               exists: true,
               httpStatus: response.status,
-              endpointUsed: lastEndpoint,
+              endpointUsed,
               post: {
                 _id: String(item._id || item.id),
                 slug: item.slug ? String(item.slug) : params.slug,
@@ -795,12 +884,30 @@ export async function verifyDentalfyPostExists(
           }
         }
       } else if (response.status >= 500 || response.status === 429 || response.status === 401 || response.status === 403) {
-        sawInconclusive = true;
-        lastErrorReason = `پاسخ غیرقطعی ${response.status} در ${listPath}`;
+        if (!isOptionalEndpoint || (response.status >= 500 || response.status === 429)) {
+          sawInconclusive = true;
+          lastErrorReason = `پاسخ غیرقطعی ${response.status} در ${listPath}`;
+        }
       }
     } catch (err: any) {
-      sawInconclusive = true;
-      lastErrorReason = redactSensitiveString(String(err?.message || "خطای ارتباط در بررسی فهرست"));
+      if (!isOptionalEndpoint) {
+        sawInconclusive = true;
+        lastErrorReason = redactSensitiveString(String(err?.message || "خطای ارتباط در بررسی فهرست"));
+      }
+    }
+    return null;
+  };
+
+  for (const listPath of listPaths) {
+    const hit = await probeListPath(listPath, false);
+    if (hit) return hit;
+  }
+
+  // Fallback author/CMS listing routes in case /api/posts only returns published articles
+  if (authHeaders.Authorization) {
+    for (const optionalPath of ["/api/posts/my", "/api/admin/posts"]) {
+      const hit = await probeListPath(optionalPath, true);
+      if (hit) return hit;
     }
   }
 
@@ -921,20 +1028,42 @@ export async function checkDentalfySubmissionStatus(
     }
   }
 
-  // 2. Query remote Dentalfy endpoints via author session
+  // 2. Query remote Dentalfy endpoints via active author session (with auto-refresh on missing/401)
   let sawInconclusive = false;
   let lastErr: string | undefined;
+  let lastEndpointUsed: string | undefined;
   if (candidatePostId || lookupHints?.slug || lookupHints?.title || lookupHints?.automationJobId) {
     try {
-      const authorHeaders = await getAuthorHeadersIfAvailable(env);
+      let authorHeaders = await getAuthorHeadersIfAvailable(env);
+      if (!authorHeaders.Authorization) {
+        try {
+          const active = await ensureActiveAuthorSession(env, false);
+          authorHeaders = { Authorization: `Bearer ${active.session.token}` };
+          if (active.session.cookieHeader) authorHeaders.Cookie = active.session.cookieHeader;
+        } catch {
+          authorHeaders = {};
+        }
+      }
+
+      const fetchStatusWithAuthorRetry = async (path: string) => {
+        let res = await dentalfyFetch(env, path, { method: "GET", headers: authorHeaders }, 10_000);
+        if (res.status === 401 && authorHeaders.Authorization) {
+          try {
+            const refreshed = await ensureActiveAuthorSession(env, true);
+            authorHeaders = { Authorization: `Bearer ${refreshed.session.token}` };
+            if (refreshed.session.cookieHeader) authorHeaders.Cookie = refreshed.session.cookieHeader;
+            res = await dentalfyFetch(env, path, { method: "GET", headers: authorHeaders }, 10_000);
+          } catch {
+            // keep 401
+          }
+        }
+        return res;
+      };
+
       if (authorHeaders.Authorization) {
         if (candidatePostId) {
-          const directRes = await dentalfyFetch(
-            env,
-            `/api/posts/${encodeURIComponent(candidatePostId)}`,
-            { method: "GET", headers: authorHeaders },
-            10_000
-          ).catch(() => null);
+          lastEndpointUsed = `GET /api/posts/${candidatePostId}`;
+          const directRes = await fetchStatusWithAuthorRetry(`/api/posts/${encodeURIComponent(candidatePostId)}`).catch(() => null);
           if (!directRes) {
             sawInconclusive = true;
             lastErr = "خطای شبکه هنگام استعلام شناسه مقاله از دنتالفای";
@@ -944,7 +1073,7 @@ export async function checkDentalfySubmissionStatus(
               return {
                 exists: true,
                 verificationStatus: "verified",
-                endpointUsed: `GET /api/posts/${candidatePostId}`,
+                endpointUsed: lastEndpointUsed,
                 post,
               };
             }
@@ -954,14 +1083,16 @@ export async function checkDentalfySubmissionStatus(
           }
         }
 
-        for (const path of ["/api/posts?status=pending", "/api/posts?status=draft", "/api/posts"]) {
-          const res = await dentalfyFetch(env, path, { method: "GET", headers: authorHeaders }, 10_000).catch(() => null);
+        for (const path of ["/api/posts?status=pending", "/api/posts?status=draft", "/api/posts", "/api/posts/my"]) {
+          const isOptional = path === "/api/posts/my";
+          const res = await fetchStatusWithAuthorRetry(path).catch(() => null);
           if (!res) {
-            sawInconclusive = true;
+            if (!isOptional) sawInconclusive = true;
             continue;
           }
+          if (!isOptional) lastEndpointUsed = `GET ${path}`;
           if (!res.ok) {
-            if (res.status >= 500 || res.status === 429 || res.status === 401 || res.status === 403) {
+            if (!isOptional && (res.status >= 500 || res.status === 429 || res.status === 401 || res.status === 403)) {
               sawInconclusive = true;
               lastErr = `پاسخ غیرقطعی ${res.status} در ${path}`;
             }
@@ -1003,6 +1134,7 @@ export async function checkDentalfySubmissionStatus(
   return {
     exists: false,
     verificationStatus: sawInconclusive ? "submission_pending_verification" : "submission_verification_failed",
+    endpointUsed: lastEndpointUsed,
     error: lastErr,
   };
 }
@@ -1045,6 +1177,7 @@ export async function submitArticleToDentalfy(
   const authMode = await resolveActiveDentalfyAuthMode(env);
 
   if (authMode === "author_session") {
+    const authorCreateEndpoint = "POST /api/posts/create";
     let activeAuth: Awaited<ReturnType<typeof ensureActiveAuthorSession>>;
     try {
       activeAuth = await ensureActiveAuthorSession(env, false);
@@ -1059,7 +1192,10 @@ export async function submitArticleToDentalfy(
           : err instanceof AuthorAuthError && err.code === "forbidden"
           ? "forbidden"
           : "unauthorized";
-      throw new DentalfyClientError(msg, status, code);
+      throw new DentalfyClientError(msg, status, code, {
+        endpoint: authorCreateEndpoint,
+        authMode: "author_session",
+      });
     }
 
     const desiredStatus: "draft" | "pending" | "published" =
@@ -1094,10 +1230,12 @@ export async function submitArticleToDentalfy(
             content: normalizedPayload.content,
             references: normalizedPayload.references,
             coverImage: normalizedPayload.coverImage || "",
+            coverImageAlt: normalizedPayload.coverImageAlt || normalizedPayload.title,
             seoTitle: normalizedPayload.seoTitle,
             seoDescription: normalizedPayload.seoDescription,
             seoKeywords: normalizedPayload.seoKeywords,
             status: desiredStatus,
+            automationSource: normalizedPayload.automationSource,
             automationJobId: normalizedPayload.automationJobId,
             idempotencyKey: normalizedPayload.idempotencyKey,
           }),
@@ -1128,7 +1266,10 @@ export async function submitArticleToDentalfy(
           finalUrl = retried.finalUrl;
         } catch (reauthErr: any) {
           const msg = reauthErr instanceof Error ? reauthErr.message : "تمدید نشست نویسنده ناموفق بود";
-          throw new DentalfyClientError(msg, 401, "unauthorized");
+          throw new DentalfyClientError(msg, 401, "unauthorized", {
+            endpoint: authorCreateEndpoint,
+            authMode: "author_session",
+          });
         }
       }
 
@@ -1143,61 +1284,78 @@ export async function submitArticleToDentalfy(
             .run()
             .catch(() => {});
         }
-        throw classifyDentalfyHttpError(res.status, text);
+        throw classifyDentalfyHttpError(res.status, text, {
+          endpoint: authorCreateEndpoint,
+          authMode: "author_session",
+        });
       }
 
       let parsed: any;
       try {
         parsed = text ? JSON.parse(text) : null;
       } catch {
-        throw new DentalfyClientError("پاسخ نامعتبر (غیرJSON) از سرور دنتالفای هنگام ثبت مقاله", 502, "unavailable");
+        throw new DentalfyClientError("پاسخ نامعتبر (غیرJSON) از سرور دنتالفای هنگام ثبت مقاله", 502, "unavailable", {
+          endpoint: authorCreateEndpoint,
+          authMode: "author_session",
+          responseDetails: redactSensitiveString(text).slice(0, 400),
+        });
       }
 
       if (!parsed || typeof parsed !== "object" || parsed.success === false || parsed.ok === false) {
-        const errMsg = String(parsed?.error || parsed?.message || "سرور دنتالفای درخواست ثبت مقاله را رد کرد.");
-        throw new DentalfyClientError(errMsg, res.status >= 400 ? res.status : 502, "unavailable");
+        const errMsg = redactSensitiveString(
+          String(parsed?.error || parsed?.message || "سرور دنتالفای درخواست ثبت مقاله را رد کرد.")
+        );
+        throw new DentalfyClientError(errMsg, res.status >= 400 ? res.status : 502, "unavailable", {
+          endpoint: authorCreateEndpoint,
+          authMode: "author_session",
+          responseDetails: redactSensitiveString(text).slice(0, 400),
+        });
       }
 
+      const parsedPostCandidate = parseSingleDentalfyPost(parsed);
       const isAsyncAck =
         res.status === 202 ||
         parsed.accepted === true ||
         parsed.queued === true ||
-        (parsed.status === "queued" && !parsed?.post?._id && !parsed?.post?.id) ||
-        (Boolean(parsed.jobId) && !parsed?.post?._id && !parsed?.post?.id);
+        (parsed.status === "queued" && !parsedPostCandidate) ||
+        (Boolean(parsed.jobId) && !parsedPostCandidate);
 
       if (isAsyncAck) {
-        const asyncPostId = String(parsed?.post?._id || parsed?.post?.id || parsed?.postId || parsed?.id || "");
+        const asyncPostId = parsedPostCandidate?._id || String(parsed?.postId || parsed?.id || "");
         return {
           post: {
             _id: asyncPostId,
-            slug: parsed?.post?.slug ? String(parsed.post.slug) : normalizedPayload.slug,
-            status: String(parsed?.post?.status || parsed?.status || "queued"),
-            title: String(parsed?.post?.title || normalizedPayload.title),
-            author: parsed?.post?.author ?? activeAuth.connection.authorId,
+            slug: parsedPostCandidate?.slug || (parsed?.post?.slug ? String(parsed.post.slug) : normalizedPayload.slug),
+            status: parsedPostCandidate?.status || String(parsed?.post?.status || parsed?.status || "queued"),
+            title: parsedPostCandidate?.title || String(parsed?.post?.title || normalizedPayload.title),
+            author: parsedPostCandidate?.author ?? parsed?.post?.author ?? activeAuth.connection.authorId,
           },
           asyncAccepted: true,
           authModeUsed: "author_session",
-          endpointUsed: "POST /api/posts/create",
+          endpointUsed: authorCreateEndpoint,
           finalUrl,
           httpStatus: res.status,
         };
       }
 
-      const parsedPost = parseSingleDentalfyPost(parsed);
-      if (!parsedPost) {
-        throw new DentalfyClientError("سرور دنتالفای شناسه مقاله ایجادشده را بازنگرداند.", 502, "unavailable");
+      if (!parsedPostCandidate) {
+        throw new DentalfyClientError("سرور دنتالفای شناسه مقاله ایجادشده را بازنگرداند.", 502, "unavailable", {
+          endpoint: authorCreateEndpoint,
+          authMode: "author_session",
+          responseDetails: redactSensitiveString(text).slice(0, 400),
+        });
       }
 
       return {
         post: {
-          _id: parsedPost._id,
-          slug: parsedPost.slug || normalizedPayload.slug,
-          status: parsedPost.status || desiredStatus,
-          title: parsedPost.title || normalizedPayload.title,
-          author: parsedPost.author ?? activeAuth.connection.authorId,
+          _id: parsedPostCandidate._id,
+          slug: parsedPostCandidate.slug || normalizedPayload.slug,
+          status: parsedPostCandidate.status || desiredStatus,
+          title: parsedPostCandidate.title || normalizedPayload.title,
+          author: parsedPostCandidate.author ?? activeAuth.connection.authorId,
         },
         authModeUsed: "author_session",
-        endpointUsed: "POST /api/posts/create",
+        endpointUsed: authorCreateEndpoint,
         finalUrl,
         httpStatus: res.status,
       };
@@ -1217,10 +1375,19 @@ export async function submitArticleToDentalfy(
             post: { ...check.post, title: normalizedPayload.title },
             idempotentReplay: true,
             authModeUsed: "author_session",
-            endpointUsed: "POST /api/posts/create",
+            endpointUsed: authorCreateEndpoint,
             httpStatus: 200,
           };
         }
+      }
+      if (err instanceof DentalfyClientError && (!err.endpoint || !err.authMode)) {
+        throw new DentalfyClientError(err.message, err.status, err.code, {
+          validationCode: err.validationCode,
+          validationErrors: err.validationErrors,
+          endpoint: err.endpoint || authorCreateEndpoint,
+          authMode: err.authMode || "author_session",
+          responseDetails: err.responseDetails,
+        });
       }
       throw err;
     }
@@ -1229,9 +1396,13 @@ export async function submitArticleToDentalfy(
   // -------------------------------------------------------------------------
   // Explicit Automation Token Mode (POST /api/automation/posts)
   // -------------------------------------------------------------------------
+  const automationEndpoint = "POST /api/automation/posts";
   const token = await resolveDentalfyToken(env);
   if (!token) {
-    throw new DentalfyClientError("Dentalfy author API token missing", 401, "unauthorized");
+    throw new DentalfyClientError("Dentalfy author API token missing", 401, "unauthorized", {
+      endpoint: automationEndpoint,
+      authMode: "automation_token",
+    });
   }
 
   // Enforce strict pending/draft policy on automation token endpoint
@@ -1258,61 +1429,78 @@ export async function submitArticleToDentalfy(
 
     const text = await res.text();
     if (!res.ok) {
-      throw classifyDentalfyHttpError(res.status, text);
+      throw classifyDentalfyHttpError(res.status, text, {
+        endpoint: automationEndpoint,
+        authMode: "automation_token",
+      });
     }
 
     let parsed: any;
     try {
       parsed = text ? JSON.parse(text) : null;
     } catch {
-      throw new DentalfyClientError("پاسخ نامعتبر (غیرJSON) از endpoint اتوماسیون دنتالفای", 502, "unavailable");
+      throw new DentalfyClientError("پاسخ نامعتبر (غیرJSON) از endpoint اتوماسیون دنتالفای", 502, "unavailable", {
+        endpoint: automationEndpoint,
+        authMode: "automation_token",
+        responseDetails: redactSensitiveString(text).slice(0, 400),
+      });
     }
 
     if (!parsed || typeof parsed !== "object" || parsed.success === false || parsed.ok === false) {
-      const errMsg = String(parsed?.error || parsed?.message || "endpoint اتوماسیون دنتالفای ثبت مقاله را رد کرد.");
-      throw new DentalfyClientError(errMsg, res.status >= 400 ? res.status : 502, "unavailable");
+      const errMsg = redactSensitiveString(
+        String(parsed?.error || parsed?.message || "endpoint اتوماسیون دنتالفای ثبت مقاله را رد کرد.")
+      );
+      throw new DentalfyClientError(errMsg, res.status >= 400 ? res.status : 502, "unavailable", {
+        endpoint: automationEndpoint,
+        authMode: "automation_token",
+        responseDetails: redactSensitiveString(text).slice(0, 400),
+      });
     }
 
+    const parsedPostCandidate = parseSingleDentalfyPost(parsed);
     const isAsyncAck =
       res.status === 202 ||
       parsed.accepted === true ||
       parsed.queued === true ||
-      (parsed.status === "queued" && !parsed?.post?._id && !parsed?.post?.id) ||
-      (Boolean(parsed.jobId) && !parsed?.post?._id && !parsed?.post?.id);
+      (parsed.status === "queued" && !parsedPostCandidate) ||
+      (Boolean(parsed.jobId) && !parsedPostCandidate);
 
     if (isAsyncAck) {
-      const asyncPostId = String(parsed?.post?._id || parsed?.post?.id || parsed?.postId || parsed?.id || "");
+      const asyncPostId = parsedPostCandidate?._id || String(parsed?.postId || parsed?.id || "");
       return {
         post: {
           _id: asyncPostId,
-          slug: parsed?.post?.slug ? String(parsed.post.slug) : normalizedPayload.slug,
-          status: String(parsed?.post?.status || parsed?.status || "queued"),
-          title: String(parsed?.post?.title || normalizedPayload.title),
+          slug: parsedPostCandidate?.slug || (parsed?.post?.slug ? String(parsed.post.slug) : normalizedPayload.slug),
+          status: parsedPostCandidate?.status || String(parsed?.post?.status || parsed?.status || "queued"),
+          title: parsedPostCandidate?.title || String(parsed?.post?.title || normalizedPayload.title),
         },
         asyncAccepted: true,
         authModeUsed: "automation_token",
-        endpointUsed: "POST /api/automation/posts",
+        endpointUsed: automationEndpoint,
         finalUrl,
         httpStatus: res.status,
       };
     }
 
-    const parsedPost = parseSingleDentalfyPost(parsed);
-    if (!parsedPost) {
-      throw new DentalfyClientError("پاسخ دنتالفای فاقد شناسه واقعی مقاله ذخیره‌شده است.", 502, "unavailable");
+    if (!parsedPostCandidate) {
+      throw new DentalfyClientError("پاسخ دنتالفای فاقد شناسه واقعی مقاله ذخیره‌شده است.", 502, "unavailable", {
+        endpoint: automationEndpoint,
+        authMode: "automation_token",
+        responseDetails: redactSensitiveString(text).slice(0, 400),
+      });
     }
 
     return {
       post: {
-        _id: parsedPost._id,
-        slug: parsedPost.slug || normalizedPayload.slug,
-        status: parsedPost.status || safeStatus,
-        title: parsedPost.title || normalizedPayload.title,
-        author: parsedPost.author,
+        _id: parsedPostCandidate._id,
+        slug: parsedPostCandidate.slug || normalizedPayload.slug,
+        status: parsedPostCandidate.status || safeStatus,
+        title: parsedPostCandidate.title || normalizedPayload.title,
+        author: parsedPostCandidate.author,
       },
       idempotentReplay: Boolean(parsed.idempotentReplay),
       authModeUsed: "automation_token",
-      endpointUsed: "POST /api/automation/posts",
+      endpointUsed: automationEndpoint,
       finalUrl,
       httpStatus: res.status,
     };
@@ -1332,10 +1520,19 @@ export async function submitArticleToDentalfy(
           post: { ...check.post, title: normalizedPayload.title },
           idempotentReplay: true,
           authModeUsed: "automation_token",
-          endpointUsed: "POST /api/automation/posts",
+          endpointUsed: automationEndpoint,
           httpStatus: 200,
         };
       }
+    }
+    if (err instanceof DentalfyClientError && (!err.endpoint || !err.authMode)) {
+      throw new DentalfyClientError(err.message, err.status, err.code, {
+        validationCode: err.validationCode,
+        validationErrors: err.validationErrors,
+        endpoint: err.endpoint || automationEndpoint,
+        authMode: err.authMode || "automation_token",
+        responseDetails: err.responseDetails,
+      });
     }
     throw err;
   }

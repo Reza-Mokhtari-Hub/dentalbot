@@ -1385,7 +1385,20 @@ export function JobsAndReportsModule({
                         </p>
                       )}
                       {j.error_summary && (
-                        <p className="text-[11px] text-rose-600 dark:text-rose-400">{j.error_summary}</p>
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                          {j.error_summary}
+                          {(j.submission_endpoint || j.submission_http_status || j.last_error_code) && (
+                            <span dir="ltr" className="font-mono text-[10px] mr-1.5 opacity-85">
+                              ({[
+                                j.last_error_code,
+                                j.submission_endpoint,
+                                j.submission_http_status ? `HTTP ${j.submission_http_status}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")})
+                            </span>
+                          )}
+                        </p>
                       )}
                     </div>
 
@@ -1554,6 +1567,9 @@ export function JobsAndReportsModule({
 
               {(selectedJobDetail.job?.submission_verification_status ||
                 selectedJobDetail.job?.dentalfy_post_id ||
+                selectedJobDetail.job?.submission_endpoint ||
+                selectedJobDetail.job?.submission_error_details ||
+                selectedJobDetail.job?.status === "submission_failed" ||
                 (selectedJobDetail.submissionAttempts || []).length > 0) && (
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1597,12 +1613,30 @@ export function JobsAndReportsModule({
                       <span>زمان تایید: {new Date(selectedJobDetail.job.submission_verified_at).toLocaleString("fa-IR")}</span>
                     )}
                   </div>
+                  {selectedJobDetail.job?.submission_error_details && (
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-lg px-2.5 py-1.5">
+                      جزئیات خطای ارسال: {selectedJobDetail.job.submission_error_details}
+                    </p>
+                  )}
                   {(selectedJobDetail.submissionAttempts || []).length > 0 && (
-                    <div className="space-y-1 pt-1 border-t border-slate-200 dark:border-slate-700">
+                    <div className="space-y-1.5 pt-1 border-t border-slate-200 dark:border-slate-700">
                       {selectedJobDetail.submissionAttempts.slice(0, 5).map((att: any) => (
-                        <p key={att.id} dir="ltr" className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                          #{att.attempt_number} · {att.verification_status} · {att.endpoint || "—"} · HTTP {att.http_status ?? "—"} · post={att.remote_post_id || "—"}
-                        </p>
+                        <div key={att.id} className="space-y-0.5">
+                          <p dir="ltr" className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                            #{att.attempt_number} · {att.verification_status}
+                            {att.auth_mode ? ` · ${att.auth_mode}` : ""}
+                            {att.endpoint ? ` · ${att.endpoint}` : " · —"}
+                            {` · HTTP ${att.http_status ?? "—"}`}
+                            {att.duration_ms ? ` · ${att.duration_ms}ms` : ""}
+                            {` · post=${att.remote_post_id || "—"}`}
+                          </p>
+                          {(att.error_code || att.error_message) && (
+                            <p className="text-[10px] text-rose-600 dark:text-rose-400">
+                              {att.error_code ? `[${att.error_code}] ` : ""}
+                              {att.error_message || ""}
+                            </p>
+                          )}
+                        </div>
                       ))}
                     </div>
                   )}

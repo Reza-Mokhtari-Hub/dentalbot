@@ -5,6 +5,7 @@ import {
   fetchDentalfyCategories,
   fetchDentalfyContentIndex,
   fetchDentalfyMediaLibrary,
+  resolveActiveDentalfyAuthMode,
   submitArticleToDentalfy,
   verifyDentalfyPostExists,
   type DentalfyVerificationResult,
@@ -163,7 +164,7 @@ export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
-  dentalfy_submission: 10_000,
+  dentalfy_submission: 18_000,
 };
 
 interface SchemaCapabilities {
@@ -233,6 +234,7 @@ async function recordSubmissionAttempt(
     id: string;
     jobId: string;
     attemptNumber: number;
+    idempotencyKey?: string | null;
     authMode?: string | null;
     endpoint?: string | null;
     finalUrl?: string | null;
@@ -255,16 +257,17 @@ async function recordSubmissionAttempt(
     await db
       .prepare(
         `INSERT INTO submission_attempts (
-           id, job_id, attempt_number, auth_mode, endpoint, final_url, http_status,
+           id, job_id, attempt_number, idempotency_key, auth_mode, endpoint, final_url, http_status,
            async_accepted, remote_post_id, remote_post_status, requested_status,
            verification_status, verified_via_endpoint, duration_ms, error_code,
            error_message, attempted_at, verified_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         entry.id,
         entry.jobId,
         entry.attemptNumber,
+        entry.idempotencyKey || null,
         entry.authMode || null,
         entry.endpoint || null,
         entry.finalUrl ? redactSensitiveString(entry.finalUrl).slice(0, 500) : null,
@@ -2118,32 +2121,32 @@ export async function prepareJobForCheckpointRetry(
       await db
         .prepare(
           `UPDATE article_jobs
-           SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+           SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
                execution_id = NULL, worker_id = NULL, next_retry_at = NULL,
                pause_reason = NULL, last_error_code = NULL, continuation_hop = 0, updated_at = ?
            WHERE id = ?`
         )
-        .bind(nowIso, jobId)
+        .bind(nextStepToRun, nowIso, jobId)
         .run();
     } else {
       await db
         .prepare(
           `UPDATE article_jobs
-           SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+           SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
                execution_id = NULL, worker_id = NULL, next_retry_at = NULL, updated_at = ?
            WHERE id = ?`
         )
-        .bind(nowIso, jobId)
+        .bind(nextStepToRun, nowIso, jobId)
         .run();
     }
   } else {
     await db
       .prepare(
         `UPDATE article_jobs
-         SET status = 'queued', error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+         SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
          WHERE id = ?`
       )
-      .bind(jobId)
+      .bind(nextStepToRun, jobId)
       .run();
   }
 
@@ -2291,7 +2294,16 @@ export async function runArticleJobPipeline(params: {
         .bind(jobId, executionId)
         .run()
         .catch(() => {});
-      // Never leave a step stuck in 'running' owned by this finished execution
+    } else {
+      await db
+        .prepare("UPDATE article_jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?")
+        .bind(jobId, workerId)
+        .run()
+        .catch(() => {});
+    }
+
+    // Never leave a step stuck in 'running' owned by this finished execution
+    if (caps.hasStepVisibilityCols) {
       await db
         .prepare(
           `UPDATE job_steps
@@ -2308,8 +2320,13 @@ export async function runArticleJobPipeline(params: {
         .catch(() => {});
     } else {
       await db
-        .prepare("UPDATE article_jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?")
-        .bind(jobId, workerId)
+        .prepare(
+          `UPDATE job_steps
+           SET status = 'failed',
+               error_message = COALESCE(error_message, 'اجرای این مرحله ناتمام ماند و برای بازیابی آماده شد.')
+           WHERE job_id = ? AND status = 'running'`
+        )
+        .bind(jobId)
         .run()
         .catch(() => {});
     }
@@ -2337,6 +2354,9 @@ export async function runArticleJobPipeline(params: {
 
   let currentStep = String(job.current_stage || "topic_selection");
   const pipelineStartMs = Date.now();
+  let stage11StartMs = Date.now();
+  let stage11AuthMode: string | null = null;
+  let stage11ExpectedEndpoint: string | null = null;
   let stepsExecutedThisRun = 0;
   const scheduledStepsInRun = new Set<string>();
   let stepAbortedReason: string | null = null;
@@ -2486,36 +2506,44 @@ export async function runArticleJobPipeline(params: {
   };
 
   try {
-    // Ensure fresh Dentalfy sync & fail-closed index check before topic selection
-    let indexOk = false;
-    try {
-      const syncRes = await syncCategoriesAndArticleIndex(env);
-      indexOk = syncRes.indexAvailable;
-    } catch {
-      indexOk = false;
-    }
+    // Ensure fresh Dentalfy sync & fail-closed index check before topic selection / duplicate check.
+    // Skip redundant sync when resuming later stages (quality_evaluation / dentalfy_submission) after Stage 1 & Stage 9 already completed,
+    // preserving invocation wall-clock budget for Stage 11 HTTP submission & remote verification.
+    const [hasTopicDone, hasDedupeDone] = await Promise.all([
+      getCompletedStepOutput(db, jobId, "topic_selection"),
+      getCompletedStepOutput(db, jobId, "duplicate_check"),
+    ]);
+    if (!hasTopicDone || !hasDedupeDone) {
+      let indexOk = false;
+      try {
+        const syncRes = await syncCategoriesAndArticleIndex(env);
+        indexOk = syncRes.indexAvailable;
+      } catch {
+        indexOk = false;
+      }
 
-    if (!indexOk && settings?.fail_closed_on_index_error) {
-      const idxCount = await db.prepare("SELECT COUNT(*) as cnt FROM article_index").first<{ cnt: number }>();
-      if (!idxCount || Number(idxCount.cnt) === 0) {
-        await db
-          .prepare(
-            `UPDATE article_jobs
-             SET status = 'paused', ${caps.hasJobContinuationCols ? "pause_reason = 'fail_closed_index'," : ""} error_summary = ?, lease_owner = NULL, lease_expires_at = NULL
-             WHERE id = ?`
-          )
-          .bind("Fail-closed pause: Dentalfy article index unavailable for duplicate verification.", jobId)
-          .run();
-        leaseReleased = true;
-        await createNotification(
-          db,
-          "index_unavailable",
-          "warning",
-          "توقف خودکار برای جلوگیری از محتوای تکراری",
-          "دسترسی به فهرست مقالات دنتالفای برقرار نشد؛ جاب جهت جلوگیری از تکرار متوقف شد.",
-          jobId
-        );
-        return { status: "paused", error: "Article index unavailable (fail-closed)" };
+      if (!indexOk && settings?.fail_closed_on_index_error) {
+        const idxCount = await db.prepare("SELECT COUNT(*) as cnt FROM article_index").first<{ cnt: number }>();
+        if (!idxCount || Number(idxCount.cnt) === 0) {
+          await db
+            .prepare(
+              `UPDATE article_jobs
+               SET status = 'paused', ${caps.hasJobContinuationCols ? "pause_reason = 'fail_closed_index'," : ""} error_summary = ?, lease_owner = NULL, lease_expires_at = NULL
+               WHERE id = ?`
+            )
+            .bind("Fail-closed pause: Dentalfy article index unavailable for duplicate verification.", jobId)
+            .run();
+          leaseReleased = true;
+          await createNotification(
+            db,
+            "index_unavailable",
+            "warning",
+            "توقف خودکار برای جلوگیری از محتوای تکراری",
+            "دسترسی به فهرست مقالات دنتالفای برقرار نشد؛ جاب جهت جلوگیری از تکرار متوقف شد.",
+            jobId
+          );
+          return { status: "paused", error: "Article index unavailable (fail-closed)" };
+        }
       }
     }
 
@@ -3732,6 +3760,11 @@ export async function runArticleJobPipeline(params: {
     currentStep = "dentalfy_submission";
     let submissionOut = await getCompletedStepOutput<{ postId: string; postUrl: string; status: string }>(db, jobId, currentStep);
     if (!submissionOut) {
+      stage11StartMs = Date.now();
+      stage11AuthMode = await resolveActiveDentalfyAuthMode(env).catch(() => "author_session");
+      stage11ExpectedEndpoint =
+        stage11AuthMode === "automation_token" ? "POST /api/automation/posts" : "POST /api/posts/create";
+
       await markStepRunning(db, caps, jobId, currentStep, "submitting", execCtx);
 
       // Strict pre-submission content normalization & validation
@@ -3809,6 +3842,7 @@ export async function runArticleJobPipeline(params: {
       }).catch(() => {});
 
       const submitStartMs = Date.now();
+      stage11StartMs = submitStartMs;
       const submittedAtIso = new Date().toISOString();
       const attemptId = `sub-${crypto.randomUUID().slice(0, 12)}`;
       const attemptNumber = await getNextSubmissionAttemptNumber(db, caps, jobId);
@@ -3820,8 +3854,8 @@ export async function runArticleJobPipeline(params: {
         event: "SUBMISSION_STARTED",
         executionId,
         workerId,
-        message: `Starting Dentalfy submission attempt #${attemptNumber} (requested status: ${finalStatus})`,
-        details: { attemptId, requestedStatus: finalStatus },
+        message: `Starting Dentalfy submission attempt #${attemptNumber} via ${stage11ExpectedEndpoint} (requested status: ${finalStatus})`,
+        details: { attemptId, requestedStatus: finalStatus, authMode: stage11AuthMode, endpoint: stage11ExpectedEndpoint },
       });
 
       const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
@@ -4010,6 +4044,7 @@ export async function runArticleJobPipeline(params: {
           id: attemptId,
           jobId,
           attemptNumber,
+          idempotencyKey: job.idempotency_key ? String(job.idempotency_key) : null,
           authMode: submissionExecution.authModeUsed,
           endpoint: submissionExecution.endpointUsed,
           finalUrl: submissionExecution.finalUrl || null,
@@ -4157,6 +4192,7 @@ export async function runArticleJobPipeline(params: {
         id: attemptId,
         jobId,
         attemptNumber,
+        idempotencyKey: job.idempotency_key ? String(job.idempotency_key) : null,
         authMode: submissionExecution.authModeUsed,
         endpoint: submissionExecution.endpointUsed,
         finalUrl: submissionExecution.finalUrl || null,
@@ -4484,26 +4520,41 @@ export async function runArticleJobPipeline(params: {
     if (isSubmissionHttpFailure) {
       const attemptId = `sub-${crypto.randomUUID().slice(0, 12)}`;
       const attemptNum = await getNextSubmissionAttemptNumber(db, caps, jobId);
-      const failEndpoint = err instanceof DentalfyClientError ? "dentalfy_api" : null;
+      const failDurationMs = Math.max(1, Date.now() - stage11StartMs);
+      const failAuthMode =
+        err instanceof DentalfyClientError ? err.authMode || stage11AuthMode : stage11AuthMode;
+      const failEndpoint =
+        err instanceof DentalfyClientError
+          ? err.endpoint || stage11ExpectedEndpoint || "dentalfy_api"
+          : stage11ExpectedEndpoint || null;
+      const failHttpStatus = err instanceof DentalfyClientError ? err.status : isTimeout ? 408 : null;
+      const sanitizedDetails =
+        err instanceof DentalfyClientError && err.responseDetails
+          ? redactSensitiveString(`${msg} | ${err.responseDetails}`).slice(0, 1000)
+          : msg;
+
       await recordSubmissionAttempt(db, caps, {
         id: attemptId,
         jobId,
         attemptNumber: attemptNum,
+        idempotencyKey: job.idempotency_key ? String(job.idempotency_key) : null,
+        authMode: failAuthMode,
         endpoint: failEndpoint,
-        httpStatus: err instanceof DentalfyClientError ? err.status : null,
+        httpStatus: failHttpStatus,
         asyncAccepted: false,
         requestedStatus: job.requested_submission_status || null,
         verificationStatus: "submission_failed",
+        durationMs: failDurationMs,
         errorCode: resolvedErrorCode,
-        errorMessage: msg,
+        errorMessage: sanitizedDetails,
       });
       await persistSubmissionEvidence(db, caps, jobId, {
         attemptId,
         endpoint: failEndpoint,
-        httpStatus: err instanceof DentalfyClientError ? err.status : null,
+        httpStatus: failHttpStatus,
         submittedAt: new Date().toISOString(),
         verificationStatus: "submission_failed",
-        errorDetails: msg,
+        errorDetails: sanitizedDetails,
       });
     }
 
