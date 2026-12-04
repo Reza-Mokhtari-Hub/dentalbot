@@ -55,6 +55,268 @@ export interface JobsAndReportsModuleProps {
   showToast: (text: string, type?: "success" | "error" | "info") => void;
 }
 
+const QUALITY_DIMENSION_FALLBACK_ORDER: Array<{ key: string; labelFa: string; defaultWeight: number }> = [
+  { key: "scientificAccuracy", labelFa: "دقت علمی و استناد بالینی", defaultWeight: 25 },
+  { key: "practicalUsefulness", labelFa: "کاربرد بالینی و عملی", defaultWeight: 20 },
+  { key: "originality", labelFa: "اصالت و زاویه تحلیلی", defaultWeight: 15 },
+  { key: "completeness", labelFa: "جامعیت پوشش موضوع", defaultWeight: 10 },
+  { key: "educationalClarity", labelFa: "وضوح آموزشی و انتقال مفاهیم", defaultWeight: 10 },
+  { key: "logicalStructure", labelFa: "ساختار منطقی و انسجام", defaultWeight: 10 },
+  { key: "persianQuality", labelFa: "کیفیت نگارش فارسی تخصصی", defaultWeight: 5 },
+  { key: "seoQuality", labelFa: "کیفیت سئو و ساختار جستجو", defaultWeight: 5 },
+];
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (!raw) return fallback;
+  if (typeof raw !== "string") return raw as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function QualityBreakdownPanel({ qr, compact = false }: { qr: any; compact?: boolean }) {
+  const [expanded, setExpanded] = React.useState(!compact);
+  const rawDims = safeJsonParse<Record<string, number>>(qr?.dimensions_json, {});
+  const storedBreakdown = safeJsonParse<Array<any>>(qr?.dimension_breakdown_json, []);
+  const categorizedIssues = safeJsonParse<Array<any>>(qr?.categorized_issues_json, []);
+  const gateFailureReasons = safeJsonParse<Array<string>>(qr?.gate_failure_reasons_json, []);
+  const normalization = safeJsonParse<Record<string, any>>(qr?.normalization_json, {});
+  const legacyNotes = safeJsonParse<Array<string>>(qr?.revision_notes_json, []);
+  const safetyFlags = safeJsonParse<Array<string>>(qr?.safety_flags_json, []);
+
+  const rows =
+    storedBreakdown.length > 0
+      ? storedBreakdown
+      : QUALITY_DIMENSION_FALLBACK_ORDER.map((meta) => {
+          const val = typeof rawDims[meta.key] === "number" ? rawDims[meta.key] : 0;
+          const contribution = Number(((val * meta.defaultWeight) / 100).toFixed(2));
+          return {
+            dimension: meta.key,
+            labelFa: meta.labelFa,
+            maxScore: 100,
+            actualScore: val,
+            weight: meta.defaultWeight,
+            weightedContribution: contribution,
+            explanation: "گزارش تاریخی ثبت‌شده با نسخه پیشین ارزیاب (فاقد شرح تفصیلی بُعد).",
+            evidence: "",
+            recommendation: "",
+            penaltiesApplied: [],
+          };
+        });
+
+  const computedSum = Number(
+    rows.reduce((sum, item) => sum + Number(item?.weightedContribution || 0), 0).toFixed(1)
+  );
+  const criticalOrSerious = categorizedIssues.filter(
+    (c) => c.severity === "critical" || c.severity === "serious"
+  );
+  const moderateOrMinor = categorizedIssues.filter(
+    (c) => c.severity === "moderate" || c.severity === "minor"
+  );
+
+  const scaleLabels: Record<string, string> = {
+    percentage_0_100: "مقیاس مستقیم ۰ تا ۱۰۰",
+    scale_0_10: "نرمال‌سازی خودکار از مقیاس ۰ تا ۱۰",
+    fractional_0_1: "نرمال‌سازی خودکار از مقیاس اعشاری ۰ تا ۱",
+    weighted_share: "نرمال‌سازی خودکار از سهم وزنی",
+    mixed_or_malformed: "اصلاح‌شده از مقیاس نامتعارف",
+    deterministic_fallback: "ارزیابی قطعی ساختاری (بدون نمره مدل)",
+  };
+
+  return (
+    <div className="space-y-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-black text-slate-900 dark:text-white">
+              {qr.jobTitle ? qr.jobTitle : "نتیجه ارزیابی ۸ بعدی کیفیت"}
+            </span>
+            <span className="text-[11px] text-slate-500 tabular-nums">
+              حد نصاب: {qr.threshold_used}/۱۰۰ · منابع تاییدشده: {qr.verified_references_count ?? 0}
+              {Number(qr.unverified_references_count || 0) > 0
+                ? ` · منابع نامعتبر: ${qr.unverified_references_count}`
+                : ""}
+            </span>
+          </div>
+          {qr.reviewer_summary && (
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              {qr.reviewer_summary}
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className={`px-2.5 py-1 rounded-lg font-black tabular-nums ${
+              qr.passed
+                ? "bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900"
+                : "bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900"
+            }`}
+          >
+            {qr.overall_score} / ۱۰۰ ({qr.passed ? "قبول" : "مسدود زیر حد نصاب"})
+          </span>
+          {compact && (
+            <button
+              type="button"
+              onClick={() => setExpanded((prev) => !prev)}
+              className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer"
+            >
+              {expanded ? "بستن جدول ۸ بعدی" : "نمایش جزئیات ۸ بعدی"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {gateFailureReasons.length > 0 && (
+        <div className="p-3 rounded-lg bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 space-y-1">
+          <p className="font-black text-rose-800 dark:text-rose-200">
+            علت‌های مسدودسازی گیت کیفیت:
+          </p>
+          <ul className="list-disc pr-4 space-y-0.5 text-[11px] text-rose-700 dark:text-rose-300">
+            {gateFailureReasons.map((reason, idx) => (
+              <li key={idx}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {expanded && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              مجموع سهم وزنی ابعاد:{" "}
+              <strong className="text-slate-800 dark:text-slate-200 tabular-nums">
+                {computedSum} / ۱۰۰
+              </strong>{" "}
+              (نمره نهایی ثبت‌شده:{" "}
+              <strong className="text-slate-800 dark:text-slate-200 tabular-nums">
+                {qr.overall_score}
+              </strong>
+              )
+            </span>
+            <span className="tabular-nums">
+              {normalization?.detectedScale
+                ? scaleLabels[String(normalization.detectedScale)] || String(normalization.detectedScale)
+                : "مقیاس استاندارد ۰-۱۰۰"}
+              {qr.word_count ? ` · ${Number(qr.word_count).toLocaleString("fa-IR")} کلمه` : ""}
+              {typeof qr.persian_ratio === "number" && qr.persian_ratio > 0
+                ? ` · ${Math.round(qr.persian_ratio * 100)}٪ فارسی`
+                : ""}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+            <table className="w-full text-right border-collapse text-[11px]">
+              <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 px-3 font-black">بُعد ارزیابی</th>
+                  <th className="py-2 px-2 font-black text-center">نمره / ۱۰۰</th>
+                  <th className="py-2 px-2 font-black text-center">وزن</th>
+                  <th className="py-2 px-2 font-black text-center">سهم وزنی</th>
+                  <th className="py-2 px-3 font-black">توضیح، شواهد و پیشنهاد اصلاحی</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {rows.map((dim) => {
+                  const penalties: Array<any> = Array.isArray(dim.penaltiesApplied) ? dim.penaltiesApplied : [];
+                  return (
+                    <tr key={dim.dimension} className="align-top">
+                      <td className="py-2.5 px-3 font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {dim.labelFa}
+                      </td>
+                      <td className="py-2.5 px-2 text-center font-black tabular-nums">
+                        <span
+                          className={
+                            Number(dim.actualScore) >= 75
+                              ? "text-emerald-700 dark:text-emerald-300"
+                              : Number(dim.actualScore) >= 50
+                              ? "text-amber-700 dark:text-amber-300"
+                              : "text-rose-700 dark:text-rose-300"
+                          }
+                        >
+                          {dim.actualScore}
+                        </span>
+                        <span className="text-slate-400 font-normal">/{dim.maxScore || 100}</span>
+                      </td>
+                      <td className="py-2.5 px-2 text-center text-slate-600 dark:text-slate-400 tabular-nums">
+                        {dim.weight}٪
+                      </td>
+                      <td className="py-2.5 px-2 text-center font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                        {dim.weightedContribution}
+                      </td>
+                      <td className="py-2.5 px-3 space-y-1 text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {dim.explanation && <p>{dim.explanation}</p>}
+                        {dim.evidence && (
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            شواهد: {dim.evidence}
+                          </p>
+                        )}
+                        {dim.recommendation && (
+                          <p className="text-[10px] text-indigo-700 dark:text-indigo-300">
+                            پیشنهاد: {dim.recommendation}
+                          </p>
+                        )}
+                        {penalties.length > 0 && (
+                          <p className="text-[10px] text-rose-600 dark:text-rose-400">
+                            کسورات اعمال‌شده:{" "}
+                            {penalties
+                              .map((p) => `${p.reason} (-${p.pointsDeducted})`)
+                              .join(" | ")}
+                          </p>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {(criticalOrSerious.length > 0 || moderateOrMinor.length > 0 || legacyNotes.length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {(criticalOrSerious.length > 0 || safetyFlags.length > 0) && (
+                <div className="p-3 rounded-lg bg-rose-50/60 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900 space-y-1">
+                  <p className="font-bold text-rose-800 dark:text-rose-200">
+                    ایرادات اساسی و هشدارهای علمی ({criticalOrSerious.length + safetyFlags.length})
+                  </p>
+                  <ul className="list-disc pr-4 space-y-0.5 text-[11px] text-rose-700 dark:text-rose-300">
+                    {criticalOrSerious.map((issue, idx) => (
+                      <li key={`cs-${idx}`}>
+                        {issue.message} (-{issue.pointsDeducted})
+                      </li>
+                    ))}
+                    {safetyFlags.map((flag, idx) => (
+                      <li key={`sf-${idx}`}>{flag}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {(moderateOrMinor.length > 0 || (categorizedIssues.length === 0 && legacyNotes.length > 0)) && (
+                <div className="p-3 rounded-lg bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900 space-y-1">
+                  <p className="font-bold text-amber-900 dark:text-amber-200">
+                    نکات ویرایشی و بهبود جزئی (اثر محدود بر نمره)
+                  </p>
+                  <ul className="list-disc pr-4 space-y-0.5 text-[11px] text-amber-800 dark:text-amber-300">
+                    {(moderateOrMinor.length > 0
+                      ? moderateOrMinor.map((m) => `${m.message}${m.pointsDeducted ? ` (-${m.pointsDeducted})` : ""}`)
+                      : legacyNotes
+                    ).map((txt, idx) => (
+                      <li key={`mm-${idx}`}>{txt}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function JobsAndReportsModule({
   mode,
   settings,
@@ -685,41 +947,15 @@ export function JobsAndReportsModule({
             description="پس از ارزیابی اولین مقاله در پایپلاین ۱۱ مرحله‌ای، نمرات ۸گانه دقت علمی و سئو اینجا نمایش داده می‌شود."
           />
         ) : (
-          <div className="space-y-3">
-            {qualityReports.map((qr) => {
-              let dims: Record<string, number> = {};
-              try {
-                dims = qr.dimensions_json ? JSON.parse(qr.dimensions_json) : {};
-              } catch {
-                dims = {};
-              }
-              return (
-                <div key={qr.id} className="p-4 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-black">{qr.jobTitle || qr.job_id}</span>
-                    <span
-                      className={`px-2.5 py-0.5 rounded font-black tabular-nums ${
-                        qr.passed
-                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                          : "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
-                      }`}
-                    >
-                      {qr.overall_score} / ۱۰۰ ({qr.passed ? "قبول" : "زیر حد نصاب"})
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                    <span>دقت علمی: {dims.scientificAccuracy ?? "—"}</span>
-                    <span>کاربرد بالینی: {dims.practicalUsefulness ?? "—"}</span>
-                    <span>اصالت محتوا: {dims.originality ?? "—"}</span>
-                    <span>جامعیت: {dims.completeness ?? "—"}</span>
-                    <span>وضوح آموزشی: {dims.educationalClarity ?? "—"}</span>
-                    <span>ساختار منطقی: {dims.logicalStructure ?? "—"}</span>
-                    <span>زبان فارسی: {dims.persianQuality ?? "—"}</span>
-                    <span>کیفیت سئو: {dims.seoQuality ?? "—"}</span>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="space-y-4">
+            {qualityReports.map((qr) => (
+              <div
+                key={qr.id}
+                className="p-4 border border-slate-200 dark:border-slate-800 rounded-xl bg-slate-50/40 dark:bg-slate-900/60"
+              >
+                <QualityBreakdownPanel qr={qr} />
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -1370,6 +1606,12 @@ export function JobsAndReportsModule({
                       ))}
                     </div>
                   )}
+                </div>
+              )}
+
+              {selectedJobDetail.qualityReport && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                  <QualityBreakdownPanel qr={selectedJobDetail.qualityReport} compact />
                 </div>
               )}
 

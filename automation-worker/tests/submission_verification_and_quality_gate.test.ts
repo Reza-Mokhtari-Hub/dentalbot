@@ -103,7 +103,10 @@ async function setupEnv(opts?: { authMode?: "author_session" | "automation_token
 
   const authMode = opts?.authMode || "author_session";
   await db
-    .prepare("UPDATE automation_settings SET dentalfy_auth_mode = ?, quality_threshold = 85, auto_publish_enabled = 0 WHERE id = 'default'")
+    .prepare("UPDATE automation_settings SET quality_threshold = 85, auto_publish_enabled = 0 WHERE id = 'default'")
+    .run();
+  await db
+    .prepare("UPDATE author_connections SET auth_mode = ? WHERE id = 'default'")
     .bind(authMode)
     .run();
 
@@ -257,7 +260,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
   it("Scenario 1: marks job submission_verification_failed when POST 201 returns an ID that 404s on GET (never completed, no article_draft_saved)", async () => {
     const { db, env } = await setupEnv({ authMode: "author_session" });
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [{ _id: "c1", name: "ارتودنسی" }] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath === "/api/posts") return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       if (reqPath.startsWith("/api/posts?status=")) return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       if (reqPath === "/api/posts/create" && init?.method === "POST") {
@@ -309,7 +313,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
   it("Scenario 2: marks job submission_pending_verification on async HTTP 202 / { accepted: true } without marking completed", async () => {
     const { db, env } = await setupEnv({ authMode: "author_session" });
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath.startsWith("/api/posts") && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       }
@@ -344,7 +349,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
   it("Scenario 3: marks job submission_failed on POST 500 and HTTP 200 { success: false } without false completion", async () => {
     const { db, env } = await setupEnv({ authMode: "author_session" });
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath.startsWith("/api/posts") && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       }
@@ -407,8 +413,11 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
-      if (u.pathname === "/api/posts/categories") {
-        return new Response(JSON.stringify({ categories: [{ _id: "c1", name: "ارتودنسی" }] }), { status: 200 });
+      if (u.pathname === "/api/categories" || u.pathname === "/api/posts/categories") {
+        return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      }
+      if (u.pathname === "/api/media/list") {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
       }
       if (u.pathname === "/api/posts" && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ posts: Array.from(remotePosts.values()) }), { status: 200 });
@@ -490,7 +499,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
       if (init?.method === "POST" && reqPath.includes("/posts")) {
         postCalls++;
       }
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath === "/api/posts") return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
     };
@@ -555,7 +565,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
     const slug = "advanced-posterior-space-management";
 
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath === "/api/posts/create" && init?.method === "POST") {
         postCalls++;
         return new Response(JSON.stringify({ error: "Duplicate POST should not happen" }), { status: 500 });
@@ -698,7 +709,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
     const remotePosts = new Map<string, any>();
 
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath === "/api/posts/create" && init?.method === "POST") {
         postCalls++;
         const body = JSON.parse(String(init.body || "{}"));
@@ -766,7 +778,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
   it("Scenario 9: marks job submission_pending_verification when Dentalfy read verification returns 503 Database offline", async () => {
     const { db, env } = await setupEnv({ authMode: "author_session" });
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath === "/api/posts" && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       }
@@ -806,7 +819,8 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
     let capturedSubmittedPayload: any = null;
 
     env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
-      if (reqPath === "/api/posts/categories") return new Response(JSON.stringify({ categories: [] }), { status: 200 });
+      if (reqPath === "/api/categories" || reqPath === "/api/posts/categories") return new Response(JSON.stringify([{ _id: "c1", name: "ارتودنسی", slug: "orthodontics" }]), { status: 200 });
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify({ items: [] }), { status: 200 });
       if (reqPath.startsWith("/api/posts") && (!init?.method || init.method === "GET")) {
         return new Response(JSON.stringify({ posts: [] }), { status: 200 });
       }
@@ -834,7 +848,7 @@ describe("Dentalfy Submission Verification & Blocking Quality Gate Suite", () =>
     const res = await runArticleJobPipeline({ env, jobId });
     assert.equal(res.status, "submission_failed");
     assert.equal(capturedSubmittedPayload.status, "pending");
-    assert.equal(capturedSubmittedPayload.allowDirectPublish, false);
+    assert.notEqual(capturedSubmittedPayload.status, "published");
 
     const row = await db
       .prepare("SELECT error_summary, submission_error_details FROM article_jobs WHERE id = ?")

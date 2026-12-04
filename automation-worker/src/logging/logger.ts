@@ -15,7 +15,7 @@ export function redactSensitiveString(input: string): string {
   return input
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]")
     .replace(/\b(dfy_live_|dfybot_|sk-(?:proj-|or-v1-|ant-|live-|test-)?|AIza|gsk_|nvapi-)[A-Za-z0-9._-]{4,}\b/g, "$1[REDACTED]")
-    .replace(/(dentalfy_sid=)[^;\s]+/gi, "$1[REDACTED]")
+    .replace(/\b((?:dentalfy_sid|session|session_id|sid|connect\.sid|auth_token|access_token|refresh_token|token|secret|password)\s*[=:]\s*)[^;\s,"']+/gi, "$1[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g, "[REDACTED_JWT]")
     .replace(/\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g, "[REDACTED_TOKEN]");
 }

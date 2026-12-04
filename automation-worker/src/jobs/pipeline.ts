@@ -174,6 +174,7 @@ interface SchemaCapabilities {
   hasStepCheckpointCols: boolean;
   hasSubmissionEvidenceCols: boolean;
   hasSubmissionAttemptsTable: boolean;
+  hasQualityExplainabilityCols: boolean;
 }
 
 async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabilities> {
@@ -185,6 +186,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasStepCheckpointCols,
     hasSubmissionEvidenceCols,
     hasSubmissionAttemptsTable,
+    hasQualityExplainabilityCols,
   ] = await Promise.all([
     hasColumn(db, "job_steps", "execution_type"),
     hasColumn(db, "article_jobs", "last_heartbeat_at"),
@@ -193,6 +195,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasColumn(db, "job_steps", "input_json"),
     hasColumn(db, "article_jobs", "submission_verification_status"),
     hasTable(db, "submission_attempts"),
+    hasColumn(db, "quality_reports", "dimension_breakdown_json"),
   ]);
   return {
     hasStepVisibilityCols,
@@ -202,6 +205,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasStepCheckpointCols,
     hasSubmissionEvidenceCols,
     hasSubmissionAttemptsTable,
+    hasQualityExplainabilityCols,
   };
 }
 
@@ -336,19 +340,97 @@ function buildQualityGateFailureMessage(audit: {
   unverifiedReferencesCount?: number;
   safetyFlags?: string[];
   revisionNotes?: string[];
+  gateFailureReasons?: string[];
+  criticalFailures?: string[];
 }): string {
-  const reasons: string[] = [
-    `امتیاز کیفیت (${audit.overallScore}/100) کمتر از حداقل حد نصاب (${audit.thresholdUsed}/100) است`,
-  ];
-  if (Number(audit.unverifiedReferencesCount || 0) > 0) {
-    reasons.push(`${audit.unverifiedReferencesCount} منبع نامعتبر/تأییدنشده`);
+  const reasons: string[] = [];
+  if (Array.isArray(audit.gateFailureReasons) && audit.gateFailureReasons.length > 0) {
+    reasons.push(...audit.gateFailureReasons.slice(0, 3));
+  } else {
+    reasons.push(`امتیاز کیفیت (${audit.overallScore}/100) کمتر از حداقل حد نصاب (${audit.thresholdUsed}/100) است`);
+    if (Number(audit.unverifiedReferencesCount || 0) > 0) {
+      reasons.push(`${audit.unverifiedReferencesCount} منبع نامعتبر/تأییدنشده`);
+    }
+    if (Array.isArray(audit.safetyFlags) && audit.safetyFlags.length > 0) {
+      reasons.push(`هشدارها: ${audit.safetyFlags.slice(0, 3).join("، ")}`);
+    } else if (Array.isArray(audit.revisionNotes) && audit.revisionNotes.length > 0) {
+      reasons.push(String(audit.revisionNotes[0]));
+    }
   }
-  if (Array.isArray(audit.safetyFlags) && audit.safetyFlags.length > 0) {
-    reasons.push(`هشدارها: ${audit.safetyFlags.slice(0, 3).join("، ")}`);
-  } else if (Array.isArray(audit.revisionNotes) && audit.revisionNotes.length > 0) {
-    reasons.push(String(audit.revisionNotes[0]));
+  if (
+    Array.isArray(audit.criticalFailures) &&
+    audit.criticalFailures.length > 0 &&
+    !reasons.some((r) => r.includes(audit.criticalFailures![0]))
+  ) {
+    reasons.push(`ایراد بحرانی: ${audit.criticalFailures[0]}`);
   }
   return `ارسال به دنتالفای توسط گیت کیفیت مسدود شد: ${reasons.join(" | ")}`;
+}
+
+async function insertQualityReportRecord(
+  db: D1DatabaseLike,
+  caps: SchemaCapabilities,
+  jobId: string,
+  audit: ReturnType<typeof evaluateArticleQuality>
+): Promise<void> {
+  const id = crypto.randomUUID();
+  if (caps.hasQualityExplainabilityCols) {
+    await db
+      .prepare(
+        `INSERT INTO quality_reports (
+           id, job_id, overall_score, passed, threshold_used, dimensions_json,
+           safety_flags_json, verified_references_count, unverified_references_count,
+           reviewer_summary, revision_notes_json,
+           dimension_breakdown_json, categorized_issues_json, gate_failure_reasons_json,
+           normalization_json, evaluator_mode, word_count, persian_ratio
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        jobId,
+        audit.overallScore,
+        audit.passed ? 1 : 0,
+        audit.thresholdUsed,
+        JSON.stringify(audit.dimensions),
+        JSON.stringify(audit.safetyFlags),
+        audit.verifiedReferencesCount,
+        audit.unverifiedReferencesCount,
+        audit.reviewerSummary,
+        JSON.stringify(audit.revisionNotes),
+        JSON.stringify(audit.dimensionBreakdown || []),
+        JSON.stringify(audit.categorizedIssues || []),
+        JSON.stringify(audit.gateFailureReasons || []),
+        JSON.stringify(audit.normalization || {}),
+        audit.evaluatorMode || "ai_plus_deterministic",
+        Number(audit.wordCount || 0),
+        Number(audit.persianRatio || 0)
+      )
+      .run();
+    return;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO quality_reports (
+         id, job_id, overall_score, passed, threshold_used, dimensions_json,
+         safety_flags_json, verified_references_count, unverified_references_count,
+         reviewer_summary, revision_notes_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      jobId,
+      audit.overallScore,
+      audit.passed ? 1 : 0,
+      audit.thresholdUsed,
+      JSON.stringify(audit.dimensions),
+      JSON.stringify(audit.safetyFlags),
+      audit.verifiedReferencesCount,
+      audit.unverifiedReferencesCount,
+      audit.reviewerSummary,
+      JSON.stringify(audit.revisionNotes)
+    )
+    .run();
 }
 
 async function logJob(
@@ -2999,17 +3081,33 @@ export async function runArticleJobPipeline(params: {
       unsupportedClaims: string[];
       persianIssues: string[];
       seoIssues: string[];
+      criticalFailures?: string[];
+      moderateIssues?: string[];
+      minorImprovements?: string[];
       rubricScores: Partial<QualityWeights>;
+      dimensionDetails?: Partial<Record<keyof QualityWeights, {
+        score?: unknown;
+        explanation?: string;
+        evidence?: string;
+        recommendation?: string;
+      }>>;
+      overallScore?: unknown;
       summary: string;
     }>(db, jobId, currentStep);
 
     if (!reviewReport) {
       await markStepRunning(db, caps, jobId, currentStep, "reviewing", execCtx);
+      const targetAudienceLabel = String(job.target_audience || "دندانپزشکان و دانشجویان دندانپزشکی");
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "medical_evidence_review",
         taskInstructions:
-          "Critically review the Persian dental draft against the verified references and medical safety rules. Return JSON: { needsRevision: boolean, issues: string[], unsupportedClaims: string[], persianIssues: string[], seoIssues: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, summary: string }.",
+          `Critically and holistically review the Persian dental draft against verified references, clinical safety rules, and target audience (${targetAudienceLabel}). ` +
+          "SCORING SCALE RULE: Every score in rubricScores MUST be an INTEGER on a 0-100 percentage scale (0 = unusable, 50 = minimum acceptable, 75 = solid clinical standard, 90+ = exemplary). " +
+          "NEVER output 0-1 decimals, 0-10 scores, or weighted shares. " +
+          "TERMINOLOGY & SEVERITY RULE: Recognize accepted Persian dental equivalents (e.g., 'تحلیل ریشه' and 'رزورپشن ریشه', 'پالپیت', 'پریودنتیت'). " +
+          "Do NOT give an overall low score to a strong clinical draft for a minor glossary/definition note; place minor clarifications in minorImprovements and apply only small localized deductions on educationalClarity. " +
+          "Return ONLY JSON: { needsRevision: boolean, criticalFailures: string[], unsupportedClaims: string[], moderateIssues: string[], minorImprovements: string[], issues: string[], persianIssues: string[], seoIssues: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, dimensionDetails?: { [dimension]: { score, explanation, evidence, recommendation } }, overallScore?: number, summary: string }.",
       });
       const hooks = makeStageAiHooks(currentStep);
       const res = await executeWithFailover<typeof reviewReport>({
@@ -3025,8 +3123,8 @@ export async function runArticleJobPipeline(params: {
         shouldAbort: hooks.shouldAbort,
         request: {
           systemPrompt: sysPrompt,
-          userPrompt: `Draft: ${JSON.stringify(draftArticle)}\nVerified References: ${JSON.stringify(researchResult.references.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
-          maxOutputTokens: 1500,
+          userPrompt: `Target Audience: ${targetAudienceLabel}\nDraft: ${JSON.stringify(draftArticle)}\nVerified References: ${JSON.stringify(researchResult.references.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
+          maxOutputTokens: 1800,
         },
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
@@ -3057,7 +3155,15 @@ export async function runArticleJobPipeline(params: {
     currentStep = "revision";
     let revisedArticle = await getCompletedStepOutput<ArticleDraftPayload>(db, jobId, currentStep);
     const resolvedReviewReport = reviewReport!;
+    let wasRevisedAfterReview = false;
     if (!revisedArticle) {
+      const hasAnyReviewFeedback =
+        Boolean(resolvedReviewReport.needsRevision) ||
+        (Array.isArray(resolvedReviewReport.issues) && resolvedReviewReport.issues.length > 0) ||
+        (Array.isArray(resolvedReviewReport.criticalFailures) && resolvedReviewReport.criticalFailures.length > 0) ||
+        (Array.isArray(resolvedReviewReport.moderateIssues) && resolvedReviewReport.moderateIssues.length > 0) ||
+        (Array.isArray(resolvedReviewReport.minorImprovements) && resolvedReviewReport.minorImprovements.length > 0);
+
       const revisionInputCheckpoint = {
         needsRevision: Boolean(resolvedReviewReport.needsRevision),
         reviewIssuesCount: Array.isArray(resolvedReviewReport.issues) ? resolvedReviewReport.issues.length : 0,
@@ -3070,12 +3176,12 @@ export async function runArticleJobPipeline(params: {
         stepInput: revisionInputCheckpoint,
       });
 
-      if (resolvedReviewReport.needsRevision || (resolvedReviewReport.issues && resolvedReviewReport.issues.length > 0)) {
+      if (hasAnyReviewFeedback) {
         const sysPrompt = await composeLayeredSystemPrompt({
           db,
           taskType: "article_editing",
           taskInstructions:
-            `Revise the Persian dental article draft to fix all reviewer issues, remove unsupported claims, improve Persian clarity, and return valid JSON with blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
+            `Revise the Persian dental article draft to fix all reviewer issues (critical, moderate, and minor), remove unsupported claims, improve Persian clarity, and ensure every specialized dental term has a concise inline Persian explanation on first mention (e.g., 'تحلیل ریشه (رزورپشن ریشه)'). Return valid JSON with blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
         });
         const hooks = makeStageAiHooks(currentStep);
         const res = await executeWithFailover<ArticleDraftPayload>({
@@ -3091,7 +3197,7 @@ export async function runArticleJobPipeline(params: {
           shouldAbort: hooks.shouldAbort,
           request: {
             systemPrompt: sysPrompt,
-            userPrompt: `Original Draft: ${JSON.stringify(draftArticle)}\nReviewer Issues: ${JSON.stringify(resolvedReviewReport.issues)}\nUnsupported Claims: ${JSON.stringify(resolvedReviewReport.unsupportedClaims)}\nPersian Issues: ${JSON.stringify(resolvedReviewReport.persianIssues)}`,
+            userPrompt: `Target Audience: ${String(job.target_audience || "دندانپزشکان و دانشجویان دندانپزشکی")}\nOriginal Draft: ${JSON.stringify(draftArticle)}\nCritical Failures: ${JSON.stringify(resolvedReviewReport.criticalFailures || [])}\nReviewer Issues: ${JSON.stringify(resolvedReviewReport.issues || [])}\nModerate Issues: ${JSON.stringify(resolvedReviewReport.moderateIssues || [])}\nMinor Improvements: ${JSON.stringify(resolvedReviewReport.minorImprovements || [])}\nUnsupported Claims: ${JSON.stringify(resolvedReviewReport.unsupportedClaims || [])}\nPersian Issues: ${JSON.stringify(resolvedReviewReport.persianIssues || [])}\nSEO Issues: ${JSON.stringify(resolvedReviewReport.seoIssues || [])}`,
             maxOutputTokens: 4500,
           },
         });
@@ -3107,6 +3213,7 @@ export async function runArticleJobPipeline(params: {
           ...res.output,
           blocks: normalizedRevision.blocks,
         };
+        wasRevisedAfterReview = true;
         const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_revision", async () => {
           return await markStepCompleted(db, caps, jobId, currentStep, revisedArticle, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
         });
@@ -3129,6 +3236,13 @@ export async function runArticleJobPipeline(params: {
         hop: currentHop,
         scheduledStepsInRun,
       });
+    } else {
+      const revStepMeta = await db
+        .prepare("SELECT provider_id FROM job_steps WHERE job_id = ? AND step_name = 'revision'")
+        .bind(jobId)
+        .first<{ provider_id: string | null }>()
+        .catch(() => null);
+      wasRevisedAfterReview = Boolean(revStepMeta?.provider_id && revStepMeta.provider_id !== "none");
     }
 
     const pauseCheck7 = await checkCancelledOrPaused();
@@ -3139,7 +3253,7 @@ export async function runArticleJobPipeline(params: {
     const yieldAfterRevision = await yieldForContinuationIfBudgetReached("reference_check");
     if (yieldAfterRevision) return yieldAfterRevision;
 
-    const finalArticle = revisedArticle!;
+    let finalArticle = revisedArticle!;
 
     // -----------------------------------------------------------------------
     // STAGE 8: REFERENCE VERIFICATION
@@ -3273,47 +3387,175 @@ export async function runArticleJobPipeline(params: {
       }
       const threshold = Number(settings?.quality_threshold || 85);
 
-      qualityAudit = evaluateArticleQuality({
-        title: finalArticle.title,
-        summary: finalArticle.summary,
-        category: topicResult.categoryName,
-        blocks: finalArticle.blocks || [],
-        references: verifiedUsedRefs,
-        expectedVerifiedRefs: researchResult.references,
-        seoTitle: finalArticle.seoTitle,
-        seoDescription: finalArticle.seoDescription,
-        weights,
-        threshold,
-        aiRubricScores: resolvedReviewReport?.rubricScores,
-        aiReviewerSummary: resolvedReviewReport?.summary,
-        aiRevisionNotes: resolvedReviewReport?.issues,
-      });
+      let evalRubricScores = resolvedReviewReport?.rubricScores;
+      let evalDimensionDetails = resolvedReviewReport?.dimensionDetails;
+      let evalReportedOverall = resolvedReviewReport?.overallScore;
+      let evalSummary = resolvedReviewReport?.summary;
+      let evalRevisionNotes = resolvedReviewReport?.issues;
+      let evalUnsupportedClaims = resolvedReviewReport?.unsupportedClaims;
+      let evalPersianIssues = resolvedReviewReport?.persianIssues;
+      let evalSeoIssues = resolvedReviewReport?.seoIssues;
+      let evalCriticalFailures = resolvedReviewReport?.criticalFailures;
+      let evalModerateIssues = resolvedReviewReport?.moderateIssues;
+      let evalMinorImprovements = resolvedReviewReport?.minorImprovements;
+      let aiReportedFreshPostRevision = false;
+
+      // If Stage 7 revised the article and an explicit content_review/quality_evaluation route exists,
+      // perform a fresh post-revision AI evaluation on finalArticle so pre-revision scores aren't stale.
+      if (wasRevisedAfterReview) {
+        try {
+          const explicitQualRoute = await db
+            .prepare(
+              "SELECT COUNT(*) as cnt FROM task_model_routes WHERE task_type IN ('quality_evaluation', 'content_review') AND is_enabled = 1"
+            )
+            .first<{ cnt: number }>();
+          if (Number(explicitQualRoute?.cnt || 0) > 0) {
+            const evalSysPrompt = await composeLayeredSystemPrompt({
+              db,
+              taskType: "content_review",
+              taskInstructions:
+                "Perform a fresh post-revision 8-dimension quality evaluation of this Persian dental article. " +
+                "All scores in rubricScores MUST be integers 0-100 (never 0-1, 0-10, or weighted shares). " +
+                "Return JSON: { criticalFailures: string[], unsupportedClaims: string[], moderateIssues: string[], minorImprovements: string[], issues: string[], persianIssues: string[], seoIssues: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, dimensionDetails?: { [dim]: { score, explanation, evidence, recommendation } }, overallScore?: number, summary: string }.",
+            });
+            const hooks = makeStageAiHooks(currentStep);
+            const postRevRes = await executeWithFailover<typeof resolvedReviewReport>({
+              env,
+              taskType: "content_review",
+              jobId,
+              structured: true,
+              adapterFactory,
+              sleepMs: params.sleepMs,
+              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 25_000),
+              heartbeatIntervalMs,
+              onProgress: hooks.onProgress,
+              shouldAbort: hooks.shouldAbort,
+              request: {
+                systemPrompt: evalSysPrompt,
+                userPrompt: `Revised Article: ${JSON.stringify(finalArticle)}\nVerified References: ${JSON.stringify(verifiedUsedRefs.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
+                maxOutputTokens: 1600,
+              },
+            });
+            if (postRevRes?.output?.rubricScores) {
+              modelsUsed.add(`${postRevRes.providerName}:${postRevRes.modelId}`);
+              evalRubricScores = postRevRes.output.rubricScores;
+              evalDimensionDetails = postRevRes.output.dimensionDetails;
+              evalReportedOverall = postRevRes.output.overallScore;
+              evalSummary = postRevRes.output.summary;
+              evalRevisionNotes = postRevRes.output.issues;
+              evalUnsupportedClaims = postRevRes.output.unsupportedClaims;
+              evalPersianIssues = postRevRes.output.persianIssues;
+              evalSeoIssues = postRevRes.output.seoIssues;
+              evalCriticalFailures = postRevRes.output.criticalFailures;
+              evalModerateIssues = postRevRes.output.moderateIssues;
+              evalMinorImprovements = postRevRes.output.minorImprovements;
+              aiReportedFreshPostRevision = true;
+            }
+          }
+        } catch {
+          // Non-fatal: fall back cleanly to normalized Stage 6 + post-revision deterministic evaluation
+        }
+      }
+
+      const runQualityAudit = (revisedFlag: boolean, freshAiFlag: boolean) =>
+        evaluateArticleQuality({
+          title: finalArticle.title,
+          summary: finalArticle.summary,
+          category: topicResult.categoryName,
+          targetAudience: job.target_audience || undefined,
+          blocks: finalArticle.blocks || [],
+          references: verifiedUsedRefs,
+          expectedVerifiedRefs: researchResult.references,
+          seoTitle: finalArticle.seoTitle,
+          seoDescription: finalArticle.seoDescription,
+          weights,
+          threshold,
+          aiRubricScores: evalRubricScores,
+          aiDimensionDetails: evalDimensionDetails,
+          aiReportedOverallScore: evalReportedOverall,
+          aiReviewerSummary: evalSummary,
+          aiRevisionNotes: evalRevisionNotes,
+          aiUnsupportedClaims: evalUnsupportedClaims,
+          aiPersianIssues: evalPersianIssues,
+          aiSeoIssues: evalSeoIssues,
+          aiCriticalFailures: evalCriticalFailures,
+          aiModerateIssues: evalModerateIssues,
+          aiMinorImprovements: evalMinorImprovements,
+          wasRevisedAfterReview: revisedFlag,
+          aiReportedFreshPostRevision: freshAiFlag,
+        });
+
+      qualityAudit = runQualityAudit(wasRevisedAfterReview, aiReportedFreshPostRevision);
+
+      // Bounded recovery pass: if Stage 7 was skipped and article only missed threshold by minor/moderate polish
+      // (no critical failures, valid refs, valid Persian, valid length), attempt ONE targeted revision pass
+      // when an explicit article_editing route is configured, without restarting Stages 1-6.
+      if (
+        !qualityAudit.passed &&
+        !wasRevisedAfterReview &&
+        qualityAudit.criticalFailures.length === 0 &&
+        qualityAudit.unverifiedReferencesCount === 0 &&
+        qualityAudit.persianRatio >= 0.35 &&
+        qualityAudit.wordCount >= 250 &&
+        qualityAudit.overallScore >= Math.max(30, qualityAudit.thresholdUsed - 25) &&
+        Number(job.revision_attempts || 0) < Number(job.max_revision_attempts || 2)
+      ) {
+        try {
+          const explicitEditRoute = await db
+            .prepare(
+              "SELECT COUNT(*) as cnt FROM task_model_routes WHERE task_type IN ('article_editing', 'article_rewriting') AND is_enabled = 1"
+            )
+            .first<{ cnt: number }>();
+          if (Number(explicitEditRoute?.cnt || 0) > 0) {
+            const targetPrompt = await composeLayeredSystemPrompt({
+              db,
+              taskType: "article_editing",
+              taskInstructions:
+                `Perform a targeted editorial polish to address the remaining minor/moderate quality evaluation notes and improve Persian clarity and inline term definitions. ${BLOCK_FORMAT_INSTRUCTIONS}`,
+            });
+            const hooks = makeStageAiHooks("quality_evaluation");
+            const revRes = await executeWithFailover<ArticleDraftPayload>({
+              env,
+              taskType: "article_editing",
+              jobId,
+              structured: true,
+              adapterFactory,
+              sleepMs: params.sleepMs,
+              maxTotalDurationMs: Math.min(getStepTimeout("revision"), 35_000),
+              heartbeatIntervalMs,
+              onProgress: hooks.onProgress,
+              shouldAbort: hooks.shouldAbort,
+              request: {
+                systemPrompt: targetPrompt,
+                userPrompt: `Article: ${JSON.stringify(finalArticle)}\nGate Notes: ${JSON.stringify(qualityAudit.revisionNotes)}\nWeak Dimensions: ${JSON.stringify(qualityAudit.dimensionBreakdown.filter((d) => d.actualScore < threshold).map((d) => ({ dimension: d.dimension, score: d.actualScore, recommendation: d.recommendation })))}`,
+                maxOutputTokens: 4500,
+              },
+            });
+            if (revRes?.output?.blocks) {
+              const normTarget = normalizeAndValidateDentalfyContent(revRes.output.blocks, { allowEmpty: false });
+              if (normTarget.ok) {
+                modelsUsed.add(`${revRes.providerName}:${revRes.modelId}`);
+                finalArticle = { ...revRes.output, blocks: normTarget.blocks };
+                wasRevisedAfterReview = true;
+                await db
+                  .prepare("UPDATE article_jobs SET revision_attempts = revision_attempts + 1, updated_at = datetime('now') WHERE id = ?")
+                  .bind(jobId)
+                  .run()
+                  .catch(() => {});
+                await markStepCompleted(db, caps, jobId, "revision", finalArticle, revRes.providerId, revRes.modelId, revRes.raw.latencyMs, execCtx).catch(() => {});
+                qualityAudit = runQualityAudit(true, false);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: proceed to standard blocking quality gate below if targeted revision failed
+        }
+      }
 
       if (!qualityAudit.passed) {
         const blockMsg = buildQualityGateFailureMessage(qualityAudit);
         const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_gate_block", async () => {
-          await db
-            .prepare(
-              `INSERT INTO quality_reports (
-                 id, job_id, overall_score, passed, threshold_used, dimensions_json,
-                 safety_flags_json, verified_references_count, unverified_references_count,
-                 reviewer_summary, revision_notes_json
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              crypto.randomUUID(),
-              jobId,
-              qualityAudit!.overallScore,
-              0,
-              qualityAudit!.thresholdUsed,
-              JSON.stringify(qualityAudit!.dimensions),
-              JSON.stringify(qualityAudit!.safetyFlags),
-              qualityAudit!.verifiedReferencesCount,
-              qualityAudit!.unverifiedReferencesCount,
-              qualityAudit!.reviewerSummary,
-              JSON.stringify(qualityAudit!.revisionNotes)
-            )
-            .run();
+          await insertQualityReportRecord(db, caps, jobId, qualityAudit!);
 
           await db
             .prepare("UPDATE job_steps SET output_json = ? WHERE job_id = ? AND step_name = ?")
@@ -3378,6 +3620,9 @@ export async function runArticleJobPipeline(params: {
             overallScore: qualityAudit.overallScore,
             thresholdUsed: qualityAudit.thresholdUsed,
             unverifiedReferencesCount: qualityAudit.unverifiedReferencesCount,
+            detectedScale: qualityAudit.normalization.detectedScale,
+            gateFailureReasons: qualityAudit.gateFailureReasons,
+            criticalFailures: qualityAudit.criticalFailures,
           },
         });
         await recordActivityLog(db, {
@@ -3392,6 +3637,8 @@ export async function runArticleJobPipeline(params: {
             overallScore: qualityAudit.overallScore,
             thresholdUsed: qualityAudit.thresholdUsed,
             safetyFlags: qualityAudit.safetyFlags,
+            gateFailureReasons: qualityAudit.gateFailureReasons,
+            detectedScale: qualityAudit.normalization.detectedScale,
           },
         }).catch(() => {});
         await createNotification(
@@ -3410,31 +3657,9 @@ export async function runArticleJobPipeline(params: {
       }
 
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_report", async () => {
-        const c = await markStepCompleted(db, caps, jobId, currentStep, qualityAudit, "quality_rubric", "8-dim-evaluator", 10, execCtx);
+        const c = await markStepCompleted(db, caps, jobId, currentStep, qualityAudit, "quality_rubric", "8-dim-evaluator-v2", 10, execCtx);
         if (!c.committed) return c;
-        await db
-          .prepare(
-            `INSERT INTO quality_reports (
-               id, job_id, overall_score, passed, threshold_used, dimensions_json,
-               safety_flags_json, verified_references_count, unverified_references_count,
-               reviewer_summary, revision_notes_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .bind(
-            crypto.randomUUID(),
-            jobId,
-            qualityAudit!.overallScore,
-            1,
-            qualityAudit!.thresholdUsed,
-            JSON.stringify(qualityAudit!.dimensions),
-            JSON.stringify(qualityAudit!.safetyFlags),
-            qualityAudit!.verifiedReferencesCount,
-            qualityAudit!.unverifiedReferencesCount,
-            qualityAudit!.reviewerSummary,
-            JSON.stringify(qualityAudit!.revisionNotes)
-          )
-          .run();
-
+        await insertQualityReportRecord(db, caps, jobId, qualityAudit!);
         await db.prepare("UPDATE article_jobs SET quality_score = ? WHERE id = ?").bind(qualityAudit!.overallScore, jobId).run();
         return c;
       });

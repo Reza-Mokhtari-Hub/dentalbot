@@ -32,5 +32,5 @@ ALTER TABLE article_jobs ADD COLUMN pause_reason TEXT;
 ALTER TABLE article_jobs ADD COLUMN continuation_hop INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE article_jobs ADD COLUMN last_error_code TEXT;
 
-ALTER TABLE job_steps ADD COLUMN input_json TEXT;
+-- Note: job_steps.input_json is already defined in 0001_init.sql.
 ALTER TABLE job_steps ADD COLUMN recovery_metadata_json TEXT;
