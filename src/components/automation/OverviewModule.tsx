@@ -23,6 +23,22 @@ import {
 import { StatCard } from "../ui/UiPrimitives";
 import { HEALTH_STATUS_META, autoApi, type AutomationSubTab } from "./automationApi";
 
+function formatDateTimeInTz(iso: string, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("fa-IR", {
+      timeZone: timeZone || "Asia/Tehran",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(iso));
+  } catch {
+    return new Date(iso).toLocaleString("fa-IR");
+  }
+}
+
 export interface OverviewModuleProps {
   overview: any;
   settings: any;
@@ -331,7 +347,15 @@ export function OverviewModule({
         <StatCard
           title="تولیدشده امروز / این ماه"
           value={`${Number(overview?.articlesToday || 0).toLocaleString("fa-IR")} / ${Number(overview?.articlesThisMonth || 0).toLocaleString("fa-IR")}`}
-          subtitle={overview?.nextRunAt ? `اجرای بعدی: ${new Date(overview.nextRunAt).toLocaleString("fa-IR")}` : "زمان‌بندی خودکار غیرفعال"}
+          subtitle={
+            overview?.robotEnabled
+              ? overview?.isPaused
+                ? "ربات موقتاً متوقف است"
+                : overview?.nextRunAt
+                ? `اجرای بعدی: ${formatDateTimeInTz(overview.nextRunAt, overview?.timezone || "Asia/Tehran")}`
+                : "در انتظار محاسبه نوبت بعدی"
+              : "زمان‌بندی خودکار غیرفعال"
+          }
           icon={CalendarClock}
           tone="indigo"
           onClick={() => onNavigateTab("schedule")}

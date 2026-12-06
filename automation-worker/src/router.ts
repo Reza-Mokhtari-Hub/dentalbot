@@ -100,9 +100,14 @@ import {
 } from "./research/sources.ts";
 import {
   computeNextScheduledRunIso,
+  computeUpcomingScheduledRuns,
   evaluateScheduleAt,
   getScheduleCounts,
   isValidIanaTimezone,
+  normalizeCustomWindows,
+  normalizePostingTimes,
+  normalizeTimeStr,
+  normalizeWeekdayArray,
   type ScheduleSettingsRow,
 } from "./scheduler/engine.ts";
 import {
@@ -742,7 +747,7 @@ export async function handleWorkerRequest(
           autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
           scheduleMode: settings?.schedule_mode || "daily",
           timezone: settings?.timezone || "Asia/Tehran",
-          nextRunAt: settings?.next_run_at || null,
+          nextRunAt: settings?.is_enabled ? (settings?.next_run_at || null) : null,
           lastRunAt: settings?.last_run_at || null,
           articlesToday: counts.todayCount,
           articlesThisMonth: counts.monthCount,
@@ -1615,10 +1620,15 @@ export async function handleWorkerRequest(
       const authorConnection = toPublicAuthorConnection(await getAuthorConnectionRow(env));
       const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
 
+      const upcomingRuns = settings
+        ? computeUpcomingScheduledRuns(settings as unknown as ScheduleSettingsRow, 5)
+        : [];
+
       return respond({
         success: true,
         settings: {
           ...settings,
+          upcomingRuns,
           autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
           encryptionKeyConfigured: Boolean(env.ENCRYPTION_MASTER_KEY && env.ENCRYPTION_MASTER_KEY.trim().length >= 16),
           envDentalfyTokenConfigured: envTokenConfigured,
@@ -1688,6 +1698,62 @@ export async function handleWorkerRequest(
           ? "pending"
           : current.default_submission_status || "pending";
 
+      const nextScheduleMode = String(body.scheduleMode ?? current.schedule_mode ?? "daily");
+      if (!["daily", "interval", "weekly", "custom"].includes(nextScheduleMode)) {
+        return respond({ success: false, error: `حالت زمان‌بندی نامعتبر است: ${nextScheduleMode}` }, 400);
+      }
+
+      let nextPostingTimesJson = String(current.posting_times_json || '["09:00"]');
+      let normalizedPostingTimes = normalizePostingTimes(
+        (() => {
+          try {
+            return JSON.parse(nextPostingTimesJson);
+          } catch {
+            return ["09:00"];
+          }
+        })(),
+        ["09:00"]
+      );
+      if (body.postingTimes !== undefined) {
+        normalizedPostingTimes = normalizePostingTimes(body.postingTimes);
+        if ((nextScheduleMode === "daily" || nextScheduleMode === "weekly") && normalizedPostingTimes.length === 0) {
+          return respond({ success: false, error: "حداقل یک ساعت معتبر (HH:MM) برای اجرای خودکار انتخاب کنید." }, 400);
+        }
+        if (normalizedPostingTimes.length > 0) {
+          nextPostingTimesJson = JSON.stringify(normalizedPostingTimes);
+        }
+      }
+
+      let nextCustomWindowsJson = String(current.custom_windows_json || "[]");
+      if (body.customWindows !== undefined) {
+        const normalizedWindows = normalizeCustomWindows(body.customWindows);
+        if (nextScheduleMode === "custom" && normalizedWindows.length === 0) {
+          return respond({ success: false, error: "حداقل یک بازه زمانی معتبر (شروع و پایان متفاوت) برای حالت سفارشی ثبت کنید." }, 400);
+        }
+        nextCustomWindowsJson = JSON.stringify(normalizedWindows);
+      }
+
+      const nextWeeklyDaysJson =
+        body.weeklyDays !== undefined
+          ? JSON.stringify(normalizeWeekdayArray(body.weeklyDays, [1, 3, 5]))
+          : current.weekly_days_json;
+      const nextActiveDaysJson =
+        body.activeDays !== undefined
+          ? JSON.stringify(normalizeWeekdayArray(body.activeDays, [0, 1, 2, 3, 4, 5, 6]))
+          : current.active_days_json;
+
+      const rawQuietStart = body.quietHoursStart !== undefined ? body.quietHoursStart : current.quiet_hours_start;
+      const rawQuietEnd = body.quietHoursEnd !== undefined ? body.quietHoursEnd : current.quiet_hours_end;
+      const normQuietStart = rawQuietStart ? normalizeTimeStr(rawQuietStart) : null;
+      const normQuietEnd = rawQuietEnd ? normalizeTimeStr(rawQuietEnd) : null;
+      const effectiveQuietStart = normQuietStart && normQuietEnd ? normQuietStart : null;
+      const effectiveQuietEnd = normQuietStart && normQuietEnd ? normQuietEnd : null;
+
+      const nextDailyCount =
+        nextScheduleMode === "daily" || nextScheduleMode === "weekly"
+          ? Math.max(1, normalizedPostingTimes.length)
+          : Math.max(1, Number(body.dailyCount ?? current.daily_count ?? 1));
+
       const merged = {
         ...current,
         is_enabled: typeof body.isEnabled === "boolean" ? (body.isEnabled ? 1 : 0) : current.is_enabled,
@@ -1695,22 +1761,22 @@ export async function handleWorkerRequest(
         free_only_mode: typeof body.freeOnlyMode === "boolean" ? (body.freeOnlyMode ? 1 : 0) : current.free_only_mode,
         allow_paid_fallback: typeof body.allowPaidFallback === "boolean" ? (body.allowPaidFallback ? 1 : 0) : current.allow_paid_fallback,
         monthly_budget_usd: Number(body.monthlyBudgetUsd ?? current.monthly_budget_usd),
-        daily_article_limit: Number(body.dailyArticleLimit ?? current.daily_article_limit),
-        weekly_article_limit: Number(body.weeklyArticleLimit ?? current.weekly_article_limit),
-        monthly_article_limit: Number(body.monthlyArticleLimit ?? current.monthly_article_limit),
-        max_concurrent_jobs: Number(body.maxConcurrentJobs ?? current.max_concurrent_jobs),
-        min_hours_between_articles: Number(body.minHoursBetweenArticles ?? current.min_hours_between_articles),
-        schedule_mode: String(body.scheduleMode ?? current.schedule_mode),
-        daily_count: Number(body.dailyCount ?? current.daily_count),
-        interval_value: Number(body.intervalValue ?? current.interval_value),
-        interval_unit: String(body.intervalUnit ?? current.interval_unit),
-        weekly_days_json: Array.isArray(body.weeklyDays) ? JSON.stringify(body.weeklyDays) : current.weekly_days_json,
-        posting_times_json: Array.isArray(body.postingTimes) ? JSON.stringify(body.postingTimes) : current.posting_times_json,
-        custom_windows_json: Array.isArray(body.customWindows) ? JSON.stringify(body.customWindows) : current.custom_windows_json,
+        daily_article_limit: Math.max(1, Number(body.dailyArticleLimit ?? current.daily_article_limit)),
+        weekly_article_limit: Math.max(1, Number(body.weeklyArticleLimit ?? current.weekly_article_limit)),
+        monthly_article_limit: Math.max(1, Number(body.monthlyArticleLimit ?? current.monthly_article_limit)),
+        max_concurrent_jobs: Math.max(1, Number(body.maxConcurrentJobs ?? current.max_concurrent_jobs)),
+        min_hours_between_articles: Math.max(0, Number(body.minHoursBetweenArticles ?? current.min_hours_between_articles)),
+        schedule_mode: nextScheduleMode,
+        daily_count: nextDailyCount,
+        interval_value: Math.max(1, Number(body.intervalValue ?? current.interval_value)),
+        interval_unit: body.intervalUnit === "days" ? "days" : body.intervalUnit === "hours" ? "hours" : String(current.interval_unit || "hours"),
+        weekly_days_json: nextWeeklyDaysJson,
+        posting_times_json: nextPostingTimesJson,
+        custom_windows_json: nextCustomWindowsJson,
         timezone: tz,
-        quiet_hours_start: body.quietHoursStart !== undefined ? body.quietHoursStart : current.quiet_hours_start,
-        quiet_hours_end: body.quietHoursEnd !== undefined ? body.quietHoursEnd : current.quiet_hours_end,
-        active_days_json: Array.isArray(body.activeDays) ? JSON.stringify(body.activeDays) : current.active_days_json,
+        quiet_hours_start: effectiveQuietStart,
+        quiet_hours_end: effectiveQuietEnd,
+        active_days_json: nextActiveDaysJson,
         missed_job_policy: String(body.missedJobPolicy ?? current.missed_job_policy),
         default_language: String(body.defaultLanguage ?? current.default_language),
         default_submission_status: nextDefaultSubStatus,
@@ -1730,7 +1796,10 @@ export async function handleWorkerRequest(
         notifications_config_json: body.notificationsConfig ? JSON.stringify(body.notificationsConfig) : current.notifications_config_json,
       };
 
-      const nextRunAt = computeNextScheduledRunIso(merged as unknown as ScheduleSettingsRow);
+      const nextRunAt = merged.is_enabled
+        ? computeNextScheduledRunIso(merged as unknown as ScheduleSettingsRow)
+        : null;
+      const upcomingRuns = computeUpcomingScheduledRuns(merged as unknown as ScheduleSettingsRow, 5);
 
       await db
         .prepare(
@@ -1799,7 +1868,7 @@ export async function handleWorkerRequest(
         description: `تنظیمات ربات (${merged.schedule_mode} · ${tz} · وضعیت انتشار: ${merged.default_submission_status}) بروزرسانی شد.`,
         status: "success",
       }).catch(() => {});
-      return respond({ success: true, nextRunAt });
+      return respond({ success: true, nextRunAt, upcomingRuns });
     }
 
     if (path === "/api/v1/scheduler/pause" && method === "POST") {
@@ -1808,9 +1877,14 @@ export async function handleWorkerRequest(
       return respond({ success: true });
     }
     if (path === "/api/v1/scheduler/resume" && method === "POST") {
-      await db.prepare("UPDATE automation_settings SET is_paused = 0, is_enabled = 1, updated_at = datetime('now') WHERE id = 'default'").run();
+      const current = await db.prepare("SELECT * FROM automation_settings WHERE id = 'default'").first<ScheduleSettingsRow>();
+      const nextRunAt = current ? computeNextScheduledRunIso({ ...current, is_enabled: 1, is_paused: 0 }) : null;
+      await db
+        .prepare("UPDATE automation_settings SET is_paused = 0, is_enabled = 1, next_run_at = ?, updated_at = datetime('now') WHERE id = 'default'")
+        .bind(nextRunAt)
+        .run();
       await auditEvent(env, actorName, "scheduler_resumed", "default");
-      return respond({ success: true });
+      return respond({ success: true, nextRunAt });
     }
     if (path === "/api/v1/scheduler/skip-next" && method === "POST") {
       await db.prepare("UPDATE automation_settings SET skip_next_run = 1, updated_at = datetime('now') WHERE id = 'default'").run();
@@ -2349,7 +2423,8 @@ export async function handleWorkerRequest(
     // 11. STANDALONE CRON TICK, DENTALFY VERIFICATION & LIVE RESEARCH
     // -----------------------------------------------------------------------
     if (path === "/api/v1/cron/tick" && method === "POST") {
-      const result = await runScheduledCronTick(env, new Date());
+      const dispatchContinuation = buildContinuationDispatcher();
+      const result = await runScheduledCronTick(env, new Date(), { dispatchContinuation });
       await auditEvent(env, actorName, "manual_cron_tick", result.jobId || "none", result.reason);
       return respond({ success: true, ...result });
     }
@@ -3189,7 +3264,11 @@ export async function handleWorkerRequest(
   }
 }
 
-export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Promise<{
+export async function runScheduledCronTick(
+  env: WorkerEnv,
+  now = new Date(),
+  options?: { dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void> }
+): Promise<{
   dispatched: boolean;
   reason: string;
   jobId?: string;
@@ -3245,8 +3324,18 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
     };
   }
 
-  const counts = await getScheduleCounts(env.DB, now);
-  const evalRes = evaluateScheduleAt(settings, now, counts);
+  const tz = settings.timezone || "Asia/Tehran";
+  const nowIso = now.toISOString();
+  const [counts, activeSlotsRes] = await Promise.all([
+    getScheduleCounts(env.DB, now, tz),
+    env.DB
+      .prepare("SELECT value_hash FROM service_tokens WHERE token_type = 'cron_slot' AND expires_at > ?")
+      .bind(nowIso)
+      .all<{ value_hash: string }>()
+      .catch(() => ({ results: [] as Array<{ value_hash: string }> })),
+  ]);
+  const dispatchedSlotKeys = new Set((activeSlotsRes.results || []).map((r) => String(r.value_hash)));
+  const evalRes = evaluateScheduleAt(settings, now, { ...counts, dispatchedSlotKeys });
 
   if (settings.skip_next_run && evalRes.reason.includes("Skipped next run")) {
     await env.DB
@@ -3265,6 +3354,13 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
   }
 
   if (!evalRes.shouldDispatch) {
+    if (settings.is_enabled && evalRes.nextRunAtIso && evalRes.nextRunAtIso !== settings.next_run_at) {
+      await env.DB
+        .prepare("UPDATE automation_settings SET next_run_at = ?, updated_at = datetime('now') WHERE id = 'default'")
+        .bind(evalRes.nextRunAtIso)
+        .run()
+        .catch(() => {});
+    }
     return {
       dispatched: false,
       reason: evalRes.reason,
@@ -3324,8 +3420,14 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
   }
 
   await env.DB
+    .prepare("DELETE FROM service_tokens WHERE token_type = 'cron_slot' AND expires_at <= ?")
+    .bind(nowIso)
+    .run()
+    .catch(() => {});
+
+  await env.DB
     .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'cron_slot', ?, ?)")
-    .bind(crypto.randomUUID(), `cron:${evalRes.dispatchSlotKey}`, new Date(now.getTime() + 86400_000).toISOString())
+    .bind(crypto.randomUUID(), `cron:${evalRes.dispatchSlotKey}`, new Date(now.getTime() + 48 * 3600_000).toISOString())
     .run();
 
   const fullSettings = await env.DB
@@ -3356,7 +3458,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
 
   await env.DB
     .prepare("UPDATE automation_settings SET last_run_at = ?, next_run_at = ?, updated_at = datetime('now') WHERE id = 'default'")
-    .bind(now.toISOString(), evalRes.nextRunAtIso)
+    .bind(nowIso, evalRes.nextRunAtIso)
     .run();
 
   if (env.ARTICLE_QUEUE) {
@@ -3367,6 +3469,7 @@ export async function runScheduledCronTick(env: WorkerEnv, now = new Date()): Pr
       jobId,
       maxInvocationDurationMs: 45_000,
       triggerSource: "scheduled_cron",
+      dispatchContinuation: options?.dispatchContinuation,
     });
   }
 

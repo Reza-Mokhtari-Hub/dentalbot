@@ -1,8 +1,10 @@
 import React from "react";
 import {
+  AlertTriangle,
   BookOpen,
   Calendar,
   CalendarClock,
+  CheckCircle2,
   Clock,
   Equal,
   FileText,
@@ -15,6 +17,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { autoApi } from "./automationApi";
 
@@ -25,7 +28,151 @@ export interface EditorialStrategyModuleProps {
   showToast: (text: string, type?: "success" | "error" | "info") => void;
 }
 
-const WEEKDAY_NAMES = ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه"];
+const PERSIAN_WEEKDAYS_ORDERED: Array<{ day: number; label: string }> = [
+  { day: 6, label: "شنبه" },
+  { day: 0, label: "یکشنبه" },
+  { day: 1, label: "دوشنبه" },
+  { day: 2, label: "سه‌شنبه" },
+  { day: 3, label: "چهارشنبه" },
+  { day: 4, label: "پنج‌شنبه" },
+  { day: 5, label: "جمعه" },
+];
+
+const COMMON_TIMEZONES: Array<{ value: string; label: string }> = [
+  { value: "Asia/Tehran", label: "تهران — ایران (Asia/Tehran)" },
+  { value: "UTC", label: "ساعت هماهنگ جهانی (UTC)" },
+  { value: "Asia/Dubai", label: "دبی (Asia/Dubai)" },
+  { value: "Europe/Istanbul", label: "استانبول (Europe/Istanbul)" },
+  { value: "Europe/Berlin", label: "برلین (Europe/Berlin)" },
+  { value: "Europe/London", label: "لندن (Europe/London)" },
+  { value: "America/New_York", label: "نیویورک (America/New_York)" },
+  { value: "America/Los_Angeles", label: "لس‌آنجلس (America/Los_Angeles)" },
+];
+
+const HOURS_24 = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
+const MINUTES_60 = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0"));
+
+function timeToMins(t: string): number {
+  const [h, m] = String(t || "00:00").split(":").map(Number);
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+
+function normalizeTime24(raw: string): string | null {
+  const ascii = String(raw || "")
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .trim();
+  const m = /^(\d{1,2})\s*[:：.]\s*(\d{1,2})$/.exec(ascii);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
+function normalizeTimesList(raw: unknown): string[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(/[,،؛;\n]+/).map((s) => s.trim())
+    : [];
+  const uniq = new Set<string>();
+  for (const item of arr) {
+    const n = normalizeTime24(String(item || ""));
+    if (n) uniq.add(n);
+  }
+  return Array.from(uniq).sort((a, b) => timeToMins(a) - timeToMins(b));
+}
+
+function isInQuietClient(timeStr: string, qStart: string, qEnd: string): boolean {
+  const sNorm = normalizeTime24(qStart);
+  const eNorm = normalizeTime24(qEnd);
+  const tNorm = normalizeTime24(timeStr);
+  if (!sNorm || !eNorm || !tNorm) return false;
+  const cur = timeToMins(tNorm);
+  const s = timeToMins(sNorm);
+  const e = timeToMins(eNorm);
+  if (s === e) return false;
+  return s < e ? cur >= s && cur < e : cur >= s || cur < e;
+}
+
+function formatZonedFull(iso: string, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("fa-IR", {
+      timeZone: timeZone || "Asia/Tehran",
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(iso));
+  } catch {
+    return new Date(iso).toLocaleString("fa-IR");
+  }
+}
+
+function TimeSelect24({
+  value,
+  onChange,
+  ariaLabel,
+  allowEmpty = false,
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  ariaLabel: string;
+  allowEmpty?: boolean;
+}) {
+  const normalized = value ? normalizeTime24(value) || "09:00" : "";
+  const [hourVal, minVal] = normalized ? normalized.split(":") : ["", ""];
+
+  return (
+    <div dir="ltr" className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2 py-1.5 text-xs font-mono">
+      <select
+        aria-label={`${ariaLabel} - ساعت`}
+        value={hourVal}
+        onChange={(e) => {
+          const h = e.target.value;
+          if (!h) {
+            onChange("");
+          } else {
+            onChange(`${h}:${minVal || "00"}`);
+          }
+        }}
+        className="bg-transparent outline-none cursor-pointer font-bold tabular-nums"
+      >
+        {allowEmpty && <option value="">--</option>}
+        {HOURS_24.map((h) => (
+          <option key={h} value={h} className="bg-white dark:bg-slate-900">
+            {h}
+          </option>
+        ))}
+      </select>
+      <span className="text-slate-400 font-bold">:</span>
+      <select
+        aria-label={`${ariaLabel} - دقیقه`}
+        value={minVal}
+        disabled={allowEmpty && !hourVal}
+        onChange={(e) => {
+          const m = e.target.value;
+          if (!m) {
+            onChange("");
+          } else {
+            onChange(`${hourVal || "09"}:${m}`);
+          }
+        }}
+        className="bg-transparent outline-none cursor-pointer font-bold tabular-nums disabled:opacity-40"
+      >
+        {allowEmpty && <option value="">--</option>}
+        {MINUTES_60.map((m) => (
+          <option key={m} value={m} className="bg-white dark:bg-slate-900">
+            {m}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
 
 export const ARTICLE_FORMAT_OPTIONS = [
   { value: "comprehensive_guide", label: "راهنمای جامع آموزشی (Comprehensive Guide)" },
@@ -107,8 +254,16 @@ export function EditorialStrategyModule({
   const [intervalValue, setIntervalValue] = React.useState(6);
   const [intervalUnit, setIntervalUnit] = React.useState("hours");
   const [weeklyDays, setWeeklyDays] = React.useState<number[]>([6, 1, 3]);
-  const [postingTimesStr, setPostingTimesStr] = React.useState("09:00");
+  const [activeDays, setActiveDays] = React.useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
+  const [postingTimes, setPostingTimes] = React.useState<string[]>(["09:00"]);
+  const [pendingAddTime, setPendingAddTime] = React.useState("12:00");
+  const [customWindows, setCustomWindows] = React.useState<Array<{ start: string; end: string }>>([
+    { start: "09:00", end: "12:00" },
+  ]);
+  const [pendingWinStart, setPendingWinStart] = React.useState("14:00");
+  const [pendingWinEnd, setPendingWinEnd] = React.useState("18:00");
   const [timezone, setTimezone] = React.useState("Asia/Tehran");
+  const [customTimezoneMode, setCustomTimezoneMode] = React.useState(false);
   const [quietStart, setQuietStart] = React.useState("");
   const [quietEnd, setQuietEnd] = React.useState("");
   const [dailyLimit, setDailyLimit] = React.useState(2);
@@ -117,6 +272,7 @@ export function EditorialStrategyModule({
   const [minHoursBetween, setMinHoursBetween] = React.useState(4);
   const [maxConcurrent, setMaxConcurrent] = React.useState(1);
   const [missedPolicy, setMissedPolicy] = React.useState("run_once");
+  const [upcomingRunsPreview, setUpcomingRunsPreview] = React.useState<string[]>([]);
 
   const loadPrompts = React.useCallback(async () => {
     const res = await autoApi("/prompts");
@@ -200,20 +356,36 @@ export function EditorialStrategyModule({
         setWeeklyDays([6, 1, 3]);
       }
       try {
-        const times = JSON.parse(settings.posting_times_json || '["09:00"]');
-        setPostingTimesStr(Array.isArray(times) ? times.join(", ") : "09:00");
+        setActiveDays(JSON.parse(settings.active_days_json || "[0,1,2,3,4,5,6]"));
       } catch {
-        setPostingTimesStr("09:00");
+        setActiveDays([0, 1, 2, 3, 4, 5, 6]);
       }
-      setTimezone(settings.timezone || "Asia/Tehran");
+      try {
+        const parsedTimes = normalizeTimesList(JSON.parse(settings.posting_times_json || '["09:00"]'));
+        setPostingTimes(parsedTimes.length > 0 ? parsedTimes : ["09:00"]);
+      } catch {
+        setPostingTimes(["09:00"]);
+      }
+      try {
+        const parsedWins = JSON.parse(settings.custom_windows_json || "[]");
+        if (Array.isArray(parsedWins) && parsedWins.length > 0) {
+          setCustomWindows(parsedWins);
+        }
+      } catch {
+        // keep default window
+      }
+      const loadedTz = settings.timezone || "Asia/Tehran";
+      setTimezone(loadedTz);
+      setCustomTimezoneMode(!COMMON_TIMEZONES.some((t) => t.value === loadedTz));
       setQuietStart(settings.quiet_hours_start || "");
       setQuietEnd(settings.quiet_hours_end || "");
       setDailyLimit(Number(settings.daily_article_limit || 2));
       setWeeklyLimit(Number(settings.weekly_article_limit || 10));
       setMonthlyLimit(Number(settings.monthly_article_limit || 40));
-      setMinHoursBetween(Number(settings.min_hours_between_articles || 4));
+      setMinHoursBetween(Number(settings.min_hours_between_articles ?? 4));
       setMaxConcurrent(Number(settings.max_concurrent_jobs || 1));
       setMissedPolicy(settings.missed_job_policy || "run_once");
+      setUpcomingRunsPreview(Array.isArray(settings.upcomingRuns) ? settings.upcomingRuns : []);
     }
   }, [settings]);
 
@@ -1065,29 +1237,84 @@ export function EditorialStrategyModule({
   // =========================================================================
   // SECTION 8: PUBLISHING SCHEDULE & EDITORIAL CALENDAR
   // =========================================================================
+  const sortedTimes = normalizeTimesList(postingTimes);
+  const minSlotGapHours = (() => {
+    if (sortedTimes.length < 2) return null;
+    let minGapMins = Infinity;
+    for (let i = 1; i < sortedTimes.length; i++) {
+      minGapMins = Math.min(minGapMins, timeToMins(sortedTimes[i]) - timeToMins(sortedTimes[i - 1]));
+    }
+    const overnightGap = 24 * 60 - timeToMins(sortedTimes[sortedTimes.length - 1]) + timeToMins(sortedTimes[0]);
+    minGapMins = Math.min(minGapMins, overnightGap);
+    return Number((minGapMins / 60).toFixed(2));
+  })();
+
+  const isTimedMode = schedMode === "daily" || schedMode === "weekly";
+  const quietBlockedTimes = isTimedMode && quietStart && quietEnd
+    ? sortedTimes.filter((t) => isInQuietClient(t, quietStart, quietEnd))
+    : [];
+  const dailyLimitConflict = isTimedMode && dailyLimit < sortedTimes.length;
+  const minHoursConflict =
+    isTimedMode && minSlotGapHours !== null && minHoursBetween > 0 && minHoursBetween >= minSlotGapHours;
+  const recommendedMinHours =
+    minSlotGapHours !== null ? Math.max(0, Math.floor(minSlotGapHours) - (Number.isInteger(minSlotGapHours) ? 1 : 0)) : 0;
+
+  const applyPostingTimesSelection = (nextRaw: string[]) => {
+    const next = normalizeTimesList(nextRaw);
+    setPostingTimes(next);
+    setDailyCount(Math.max(1, next.length));
+    if (dailyLimit < next.length) {
+      setDailyLimit(next.length);
+    }
+    if (next.length >= 2) {
+      let minGap = Infinity;
+      for (let i = 1; i < next.length; i++) {
+        minGap = Math.min(minGap, timeToMins(next[i]) - timeToMins(next[i - 1]));
+      }
+      const overnightGap = 24 * 60 - timeToMins(next[next.length - 1]) + timeToMins(next[0]);
+      minGap = Math.min(minGap, overnightGap);
+      const gapHrs = minGap / 60;
+      if (minHoursBetween >= gapHrs) {
+        setMinHoursBetween(Math.max(0, Math.floor(gapHrs) - (Number.isInteger(gapHrs) ? 1 : 0)));
+      }
+    }
+  };
+
   return (
     <div className="space-y-6">
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (isTimedMode && sortedTimes.length === 0) {
+            showToast("حداقل یک ساعت اجرا اضافه کنید.", "error");
+            return;
+          }
+          if (schedMode === "weekly" && weeklyDays.length === 0) {
+            showToast("در حالت هفتگی حداقل یک روز هفته را انتخاب کنید.", "error");
+            return;
+          }
+          if (schedMode === "custom" && customWindows.length === 0) {
+            showToast("در حالت سفارشی حداقل یک بازه زمانی اضافه کنید.", "error");
+            return;
+          }
+
           setBusy("save-sched");
-          const postingTimes = postingTimesStr
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
+          const effectiveDailyCount = isTimedMode ? Math.max(1, sortedTimes.length) : Math.max(1, dailyCount);
           const res = await autoApi("/settings", {
             method: "PUT",
             body: {
               isEnabled: schedEnabled,
               scheduleMode: schedMode,
-              dailyCount,
+              dailyCount: effectiveDailyCount,
               intervalValue,
               intervalUnit,
               weeklyDays,
-              postingTimes: postingTimes.length > 0 ? postingTimes : ["09:00"],
-              timezone,
-              quietHoursStart: quietStart || null,
-              quietHoursEnd: quietEnd || null,
+              activeDays,
+              postingTimes: sortedTimes.length > 0 ? sortedTimes : ["09:00"],
+              customWindows,
+              timezone: timezone.trim() || "Asia/Tehran",
+              quietHoursStart: quietStart && quietEnd ? quietStart : null,
+              quietHoursEnd: quietStart && quietEnd ? quietEnd : null,
               dailyArticleLimit: dailyLimit,
               weeklyArticleLimit: weeklyLimit,
               monthlyArticleLimit: monthlyLimit,
@@ -1098,8 +1325,13 @@ export function EditorialStrategyModule({
           });
           setBusy("");
           if (res.ok) {
+            if (Array.isArray(res.data?.upcomingRuns)) {
+              setUpcomingRunsPreview(res.data.upcomingRuns);
+            }
             showToast(
-              `زمان‌بندی ذخیره شد. اجرای بعدی: ${res.data?.nextRunAt ? new Date(res.data.nextRunAt).toLocaleString("fa-IR") : "نامشخص"}`,
+              schedEnabled
+                ? `زمان‌بندی ذخیره شد. اجرای بعدی: ${res.data?.nextRunAt ? formatZonedFull(res.data.nextRunAt, timezone) : "نامشخص"}`
+                : "تنظیمات زمان‌بندی ذخیره شد (زمان‌بندی خودکار غیرفعال است).",
               "success"
             );
             await onRefreshOverview();
@@ -1119,7 +1351,7 @@ export function EditorialStrategyModule({
               </span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              پشتیبانی کامل از منطقه زمانی IANA، ساعت سکوت، سقف روزانه/هفتگی/ماهانه و سیاست اجراهای جامانده.
+              اجرای دقیق در ساعت‌های انتخاب‌شده بر اساس منطقه زمانی، با جلوگیری خودکار از تداخل سقف و فاصله زمانی.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1146,8 +1378,38 @@ export function EditorialStrategyModule({
           </div>
         </div>
 
+        {Boolean(settings?.is_paused) && (
+          <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-rose-900 dark:text-rose-200 font-bold">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>
+                زمان‌بندی خودکار در حالت توقف موقت (Paused) قرار دارد و تا زمان از سرگیری، هیچ نوبتی اجرا نمی‌شود.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={busy === "resume-sched"}
+              onClick={async () => {
+                setBusy("resume-sched");
+                const res = await autoApi("/scheduler/resume", { method: "POST" });
+                setBusy("");
+                if (res.ok) {
+                  showToast("زمان‌بندی خودکار دوباره فعال و از سر گرفته شد.", "success");
+                  await onRefreshOverview();
+                } else {
+                  showToast(res.error || "خطا در از سرگیری زمان‌بندی", "error");
+                }
+              }}
+              className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              {busy === "resume-sched" ? "در حال فعال‌سازی..." : "از سرگیری زمان‌بندی"}
+            </button>
+          </div>
+        )}
+
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {/* Row 1: Schedule Mode + Timezone */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-1">
               <label htmlFor="sch-mode" className="text-xs font-bold block">
                 حالت زمان‌بندی
@@ -1158,44 +1420,165 @@ export function EditorialStrategyModule({
                 onChange={(e) => setSchedMode(e.target.value)}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
               >
-                <option value="daily">روزانه (Daily — ساعت‌های مشخص)</option>
-                <option value="interval">بازه‌ای (Interval — هر X ساعت/روز)</option>
-                <option value="weekly">هفتگی (Weekly — روزهای انتخابی هفته)</option>
-                <option value="custom">سفارشی (Custom Windows)</option>
+                <option value="daily">روزانه (Daily — ساعت‌های مشخص در روز)</option>
+                <option value="weekly">هفتگی (Weekly — روزها و ساعت‌های انتخابی هفته)</option>
+                <option value="interval">بازه‌ای (Interval — هر X ساعت یا روز)</option>
+                <option value="custom">سفارشی (Custom — بازه‌های زمانی دلخواه)</option>
               </select>
             </div>
 
             <div className="space-y-1">
-              <label htmlFor="sch-tz" className="text-xs font-bold block">
+              <label htmlFor="sch-tz-select" className="text-xs font-bold block">
                 منطقه زمانی (IANA Timezone)
               </label>
-              <input
-                id="sch-tz"
-                type="text"
-                dir="ltr"
-                value={timezone}
-                onChange={(e) => setTimezone(e.target.value)}
-                placeholder="Asia/Tehran"
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="sch-times" className="text-xs font-bold block">
-                ساعت‌های اجرا (با کاما، 24h)
-              </label>
-              <input
-                id="sch-times"
-                type="text"
-                dir="ltr"
-                value={postingTimesStr}
-                onChange={(e) => setPostingTimesStr(e.target.value)}
-                placeholder="09:00, 18:00"
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
-              />
+              <div className="flex gap-2">
+                <select
+                  id="sch-tz-select"
+                  value={customTimezoneMode ? "__custom__" : timezone}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === "__custom__") {
+                      setCustomTimezoneMode(true);
+                    } else {
+                      setCustomTimezoneMode(false);
+                      setTimezone(val);
+                    }
+                  }}
+                  className="flex-1 px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                >
+                  {COMMON_TIMEZONES.map((tzOpt) => (
+                    <option key={tzOpt.value} value={tzOpt.value}>
+                      {tzOpt.label}
+                    </option>
+                  ))}
+                  <option value="__custom__">منطقه زمانی دلخواه (ورود دستی IANA)</option>
+                </select>
+                {customTimezoneMode && (
+                  <input
+                    id="sch-tz"
+                    type="text"
+                    dir="ltr"
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    placeholder="Asia/Tehran"
+                    className="w-44 px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
+                  />
+                )}
+              </div>
             </div>
           </div>
 
+          {/* Visual Time Picker for Daily & Weekly Modes */}
+          {isTimedMode && (
+            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 rounded-2xl space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    انتخاب ساعت‌های اجرا در شبانه‌روز ({sortedTimes.length.toLocaleString("fa-IR")} نوبت)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    ساعت و دقیقه را انتخاب کرده و «افزودن ساعت» را بزنید یا از الگوهای آماده استفاده کنید.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: "۱ بار", times: ["09:00"] },
+                    { label: "۲ بار", times: ["09:00", "18:00"] },
+                    { label: "۳ بار", times: ["08:00", "14:00", "20:00"] },
+                    { label: "۴ بار", times: ["08:00", "12:00", "16:00", "20:00"] },
+                    { label: "۵ بار", times: ["08:00", "11:00", "14:00", "17:00", "20:00"] },
+                  ].map((preset) => {
+                    const isMatch =
+                      sortedTimes.length === preset.times.length &&
+                      preset.times.every((t, idx) => sortedTimes[idx] === t);
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => applyPostingTimesSelection(preset.times)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                          isMatch
+                            ? "bg-indigo-600 text-white"
+                            : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-400"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Add Time Picker Row */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">افزودن ساعت جدید (۲۴ ساعته):</span>
+                <TimeSelect24
+                  value={pendingAddTime}
+                  onChange={setPendingAddTime}
+                  ariaLabel="انتخاب ساعت جدید اجرا"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const norm = normalizeTime24(pendingAddTime);
+                    if (!norm) return;
+                    if (sortedTimes.includes(norm)) {
+                      showToast(`ساعت ${norm} از قبل در لیست وجود دارد.`, "info");
+                      return;
+                    }
+                    applyPostingTimesSelection([...sortedTimes, norm]);
+                  }}
+                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  افزودن ساعت
+                </button>
+              </div>
+
+              {/* Selected Time Slots Grid */}
+              <div className="flex flex-wrap gap-2">
+                {sortedTimes.map((t, index) => {
+                  const blockedByQuiet = quietStart && quietEnd ? isInQuietClient(t, quietStart, quietEnd) : false;
+                  return (
+                    <div
+                      key={t}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
+                        blockedByQuiet
+                          ? "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+                          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                      }`}
+                    >
+                      <span className="text-[10px] text-slate-400 font-bold tabular-nums">
+                        نوبت {(index + 1).toLocaleString("fa-IR")}
+                      </span>
+                      <span dir="ltr" className="font-mono font-black text-sm tabular-nums">
+                        {t}
+                      </span>
+                      {blockedByQuiet && (
+                        <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                          (تداخل با ساعت سکوت)
+                        </span>
+                      )}
+                      {sortedTimes.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`حذف ساعت ${t}`}
+                          onClick={() => applyPostingTimesSelection(sortedTimes.filter((x) => x !== t))}
+                          className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Interval Mode Settings */}
           {schedMode === "interval" && (
             <div className="grid grid-cols-2 gap-4 p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl">
               <div className="space-y-1">
@@ -1204,7 +1587,7 @@ export function EditorialStrategyModule({
                   type="number"
                   min={1}
                   value={intervalValue}
-                  onChange={(e) => setIntervalValue(Number(e.target.value))}
+                  onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value)))}
                   className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
                 />
               </div>
@@ -1222,63 +1605,181 @@ export function EditorialStrategyModule({
             </div>
           )}
 
-          {schedMode === "weekly" && (
-            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-2">
-              <label className="text-xs font-bold block">روزهای فعال هفته</label>
+          {/* Custom Windows Builder */}
+          {schedMode === "custom" && (
+            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 rounded-2xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-black text-slate-900 dark:text-white">
+                  بازه‌های زمانی مجاز اجرا (Custom Windows)
+                </h3>
+                <div className="flex items-center gap-2 text-xs">
+                  <label className="font-bold">تعداد مقاله در روز:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={24}
+                    value={dailyCount}
+                    onChange={(e) => setDailyCount(Math.max(1, Number(e.target.value)))}
+                    className="w-16 px-2 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span>از</span>
+                <TimeSelect24 value={pendingWinStart} onChange={setPendingWinStart} ariaLabel="شروع بازه سفارشی" />
+                <span>تا</span>
+                <TimeSelect24 value={pendingWinEnd} onChange={setPendingWinEnd} ariaLabel="پایان بازه سفارشی" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (pendingWinStart === pendingWinEnd) {
+                      showToast("ساعت شروع و پایان بازه نباید یکسان باشد.", "error");
+                      return;
+                    }
+                    setCustomWindows((prev) => [...prev, { start: pendingWinStart, end: pendingWinEnd }]);
+                  }}
+                  className="px-3 py-1.5 bg-indigo-600 text-white rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  افزودن بازه
+                </button>
+              </div>
               <div className="flex flex-wrap gap-2">
-                {WEEKDAY_NAMES.map((dayName, idx) => {
-                  const active = weeklyDays.includes(idx);
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() =>
-                        setWeeklyDays((prev) =>
-                          prev.includes(idx) ? prev.filter((d) => d !== idx) : [...prev, idx]
-                        )
-                      }
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                        active
-                          ? "bg-indigo-600 text-white"
-                          : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
-                      }`}
-                    >
-                      {dayName}
-                    </button>
-                  );
-                })}
+                {customWindows.map((w, idx) => (
+                  <div
+                    key={`${w.start}-${w.end}-${idx}`}
+                    className="inline-flex items-center gap-2 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                  >
+                    <span dir="ltr" className="font-mono font-bold tabular-nums">
+                      {w.start} — {w.end}
+                    </span>
+                    {customWindows.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomWindows((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
             </div>
           )}
 
+          {/* Active Days / Weekly Days Selector */}
+          <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-2">
+            <label className="text-xs font-bold block">
+              {schedMode === "weekly" ? "روزهای اجرای هفتگی" : "روزهای فعال هفته"}
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {PERSIAN_WEEKDAYS_ORDERED.map(({ day, label }) => {
+                const targetList = schedMode === "weekly" ? weeklyDays : activeDays;
+                const active = targetList.includes(day);
+                return (
+                  <button
+                    key={day}
+                    type="button"
+                    onClick={() => {
+                      if (schedMode === "weekly") {
+                        setWeeklyDays((prev) =>
+                          prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+                        );
+                      } else {
+                        setActiveDays((prev) =>
+                          prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+                        );
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      active
+                        ? "bg-indigo-600 text-white"
+                        : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Conflict Diagnostics Banner (Prevents Silent Blocking!) */}
+          {(dailyLimitConflict || minHoursConflict || quietBlockedTimes.length > 0) && (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs space-y-2">
+              <p className="font-black text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                هشدار تداخل با ساعت‌های انتخابی (ممکن است مانع اجرای برخی نوبت‌ها شود):
+              </p>
+              <ul className="list-disc pr-5 space-y-1 text-[11px] text-amber-800 dark:text-amber-300">
+                {dailyLimitConflict && (
+                  <li>
+                    شما {sortedTimes.length.toLocaleString("fa-IR")} ساعت در روز انتخاب کرده‌اید اما «سقف روزانه» روی{" "}
+                    {dailyLimit.toLocaleString("fa-IR")} مقاله است.
+                  </li>
+                )}
+                {minHoursConflict && (
+                  <li>
+                    فاصله بین ساعت‌های انتخابی حداقل {minSlotGapHours} ساعت است، اما «حداقل فاصله» روی{" "}
+                    {minHoursBetween} ساعت تنظیم شده و نوبت‌های نزدیک را مسدود می‌کند.
+                  </li>
+                )}
+                {quietBlockedTimes.length > 0 && (
+                  <li>
+                    ساعت‌های{" "}
+                    <span dir="ltr" className="font-mono font-bold">
+                      {quietBlockedTimes.join(", ")}
+                    </span>{" "}
+                    درون بازه «ساعت سکوت» ({quietStart} تا {quietEnd}) قرار دارند و اجرا نمی‌شوند.
+                  </li>
+                )}
+              </ul>
+              {(dailyLimitConflict || minHoursConflict) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (dailyLimitConflict) setDailyLimit(sortedTimes.length);
+                    if (minHoursConflict) setMinHoursBetween(recommendedMinHours);
+                    showToast("سقف روزانه و حداقل فاصله با ساعت‌های انتخابی هماهنگ شد.", "info");
+                  }}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                >
+                  اصلاح خودکار سقف روزانه و حداقل فاصله
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Quotas & Interval */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
             <div className="space-y-1">
-              <label className="text-[11px] font-bold block">سقف روزانه</label>
+              <label className="text-[11px] font-bold block">سقف روزانه (مقاله)</label>
               <input
                 type="number"
                 min={1}
                 value={dailyLimit}
-                onChange={(e) => setDailyLimit(Number(e.target.value))}
+                onChange={(e) => setDailyLimit(Math.max(1, Number(e.target.value)))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[11px] font-bold block">سقف هفتگی</label>
+              <label className="text-[11px] font-bold block">سقف هفتگی (مقاله)</label>
               <input
                 type="number"
                 min={1}
                 value={weeklyLimit}
-                onChange={(e) => setWeeklyLimit(Number(e.target.value))}
+                onChange={(e) => setWeeklyLimit(Math.max(1, Number(e.target.value)))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[11px] font-bold block">سقف ماهانه</label>
+              <label className="text-[11px] font-bold block">سقف ماهانه (مقاله)</label>
               <input
                 type="number"
                 min={1}
                 value={monthlyLimit}
-                onChange={(e) => setMonthlyLimit(Number(e.target.value))}
+                onChange={(e) => setMonthlyLimit(Math.max(1, Number(e.target.value)))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>
@@ -1288,32 +1789,53 @@ export function EditorialStrategyModule({
                 type="number"
                 min={0}
                 value={minHoursBetween}
-                onChange={(e) => setMinHoursBetween(Number(e.target.value))}
+                onChange={(e) => setMinHoursBetween(Math.max(0, Number(e.target.value)))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          {/* Quiet Hours & Missed Policy */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
             <div className="space-y-1">
-              <label className="text-[11px] font-bold block">شروع ساعت سکوت (Quiet Start)</label>
-              <input
-                type="time"
-                dir="ltr"
-                value={quietStart}
-                onChange={(e) => setQuietStart(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
-              />
+              <label className="text-[11px] font-bold block">شروع ساعت سکوت (اختیاری)</label>
+              <div className="flex items-center gap-2">
+                <TimeSelect24
+                  value={quietStart}
+                  onChange={(v) => {
+                    setQuietStart(v);
+                    if (v && !quietEnd) setQuietEnd("06:00");
+                  }}
+                  ariaLabel="شروع ساعت سکوت"
+                  allowEmpty
+                />
+                {(quietStart || quietEnd) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuietStart("");
+                      setQuietEnd("");
+                    }}
+                    className="px-2 py-1 text-[11px] font-bold text-slate-500 hover:text-rose-600 cursor-pointer"
+                  >
+                    حذف سکوت
+                  </button>
+                )}
+              </div>
             </div>
             <div className="space-y-1">
-              <label className="text-[11px] font-bold block">پایان ساعت سکوت (Quiet End)</label>
-              <input
-                type="time"
-                dir="ltr"
-                value={quietEnd}
-                onChange={(e) => setQuietEnd(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
-              />
+              <label className="text-[11px] font-bold block">پایان ساعت سکوت (اختیاری)</label>
+              <div>
+                <TimeSelect24
+                  value={quietEnd}
+                  onChange={(v) => {
+                    setQuietEnd(v);
+                    if (v && !quietStart) setQuietStart("23:00");
+                  }}
+                  ariaLabel="پایان ساعت سکوت"
+                  allowEmpty
+                />
+              </div>
             </div>
             <div className="space-y-1">
               <label className="text-[11px] font-bold block">سیاست اجراهای جامانده</label>
@@ -1329,19 +1851,46 @@ export function EditorialStrategyModule({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <p className="text-xs text-slate-500 tabular-nums">
-              <Clock className="w-3.5 h-3.5 inline ml-1" />
-              اجرای بعدی برنامه‌ریزی‌شده:{" "}
-              {settings?.next_run_at ? new Date(settings.next_run_at).toLocaleString("fa-IR") : "تنظیم‌نشده"}
-            </p>
-            <button
-              type="submit"
-              disabled={busy === "save-sched"}
-              className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer"
-            >
-              {busy === "save-sched" ? "در حال ذخیره..." : "ذخیره تنظیمات زمان‌بندی"}
-            </button>
+          {/* Next Run & Upcoming Runs Preview */}
+          <div className="p-4 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs font-bold text-indigo-950 dark:text-indigo-200 tabular-nums">
+                <Clock className="w-3.5 h-3.5 inline ml-1" />
+                {schedEnabled ? (
+                  <>
+                    اجرای بعدی ثبت‌شده ({timezone}):{" "}
+                    {settings?.next_run_at ? formatZonedFull(settings.next_run_at, timezone) : "پس از ذخیره محاسبه می‌شود"}
+                  </>
+                ) : (
+                  "زمان‌بندی خودکار در حال حاضر غیرفعال است (برای فعال‌سازی تیک بالا را بزنید و ذخیره کنید)"
+                )}
+              </p>
+              <button
+                type="submit"
+                disabled={busy === "save-sched"}
+                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                {busy === "save-sched" ? "در حال ذخیره..." : "ذخیره تنظیمات زمان‌بندی"}
+              </button>
+            </div>
+            {upcomingRunsPreview.length > 0 && (
+              <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-900/60 space-y-1">
+                <p className="text-[11px] font-bold text-indigo-800 dark:text-indigo-300 flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  پیش‌نمایش ۵ نوبت آینده (به وقت {timezone}):
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {upcomingRunsPreview.map((iso, i) => (
+                    <span
+                      key={`${iso}-${i}`}
+                      className="px-2.5 py-1 bg-white/80 dark:bg-slate-900/70 border border-indigo-200 dark:border-indigo-800 rounded-lg text-[11px] font-bold text-slate-700 dark:text-slate-200 tabular-nums"
+                    >
+                      {formatZonedFull(iso, timezone)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </form>
@@ -1360,7 +1909,7 @@ export function EditorialStrategyModule({
               body: {
                 scheduledDate: calDate,
                 scheduledTime: calTime,
-                timezone: settings?.timezone || "Asia/Tehran",
+                timezone: settings?.timezone || timezone || "Asia/Tehran",
                 categoryName: calCat,
                 topicTitle: calTopic,
                 articleFormat: calFormat,
@@ -1374,7 +1923,7 @@ export function EditorialStrategyModule({
               showToast(res.error || "خطا در ثبت تقویم", "error");
             }
           }}
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-center"
         >
           <input
             type="date"
@@ -1385,15 +1934,10 @@ export function EditorialStrategyModule({
             onChange={(e) => setCalDate(e.target.value)}
             className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
           />
-          <input
-            type="time"
-            dir="ltr"
-            aria-label="ساعت انتشار تقویم"
-            required
-            value={calTime}
-            onChange={(e) => setCalTime(e.target.value)}
-            className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
-          />
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-bold text-slate-500">ساعت:</span>
+            <TimeSelect24 value={calTime} onChange={(v) => setCalTime(v || "09:00")} ariaLabel="ساعت انتشار تقویم" />
+          </div>
           <input
             type="text"
             aria-label="دسته‌بندی تقویم"
