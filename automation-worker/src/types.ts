@@ -299,6 +299,7 @@ export interface WorkerEnv {
   DEFAULT_LANGUAGE?: string;
   DEFAULT_TIMEZONE?: string;
   ALLOWED_ORIGINS?: string;
+  WORKER_PUBLIC_URL?: string;
   UNSPLASH_ACCESS_KEY?: string;
   PEXELS_API_KEY?: string;
   PIXABAY_API_KEY?: string;

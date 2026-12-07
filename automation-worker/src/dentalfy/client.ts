@@ -174,6 +174,8 @@ async function resolveBaseUrl(env: WorkerEnv): Promise<string> {
   return resolveDentalfyBaseUrl(env);
 }
 
+const resolvedRedirectOriginByEnv = new WeakMap<WorkerEnv, Map<string, string>>();
+
 async function dentalfyFetchWithMeta(
   env: WorkerEnv,
   path: string,
@@ -185,12 +187,31 @@ async function dentalfyFetchWithMeta(
     return { response, finalUrl: path };
   }
   const baseUrl = await resolveBaseUrl(env);
-  const fullUrl = `${baseUrl}${path}`;
+  let baseOrigin = baseUrl;
+  try {
+    baseOrigin = new URL(baseUrl).origin;
+  } catch {
+    // keep raw baseUrl
+  }
+  const envCache = resolvedRedirectOriginByEnv.get(env);
+  const effectiveBase = envCache?.get(baseOrigin) || baseUrl;
+  const fullUrl = `${effectiveBase}${path}`;
 
   const method = String(init.method || "GET").toUpperCase();
   const endpointLabel = `${method} ${path}`;
   try {
-    return await fetchDentalfyWithSameSiteRedirects(fullUrl, init, timeoutMs);
+    const resMeta = await fetchDentalfyWithSameSiteRedirects(fullUrl, init, timeoutMs);
+    try {
+      const finalOrigin = new URL(resMeta.finalUrl).origin;
+      if (finalOrigin && finalOrigin !== baseOrigin) {
+        const cache = envCache || new Map<string, string>();
+        cache.set(baseOrigin, finalOrigin);
+        resolvedRedirectOriginByEnv.set(env, cache);
+      }
+    } catch {
+      // ignore malformed finalUrl
+    }
+    return resMeta;
   } catch (err: any) {
     const msg = redactSensitiveString(String(err?.message || err || ""));
     const isTimeout = msg.toLowerCase().includes("abort") || msg.toLowerCase().includes("timeout");

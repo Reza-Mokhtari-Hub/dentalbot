@@ -132,6 +132,73 @@ import {
 import { ALL_TASK_TYPES, CANONICAL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
 
 let bootStartupLogged = false;
+const cachedOriginByDb = new WeakMap<WorkerEnv["DB"], string>();
+
+function isPersistableWorkerOrigin(rawOrigin: string): boolean {
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createContinuationDispatcher(
+  db: WorkerEnv["DB"],
+  origin: string,
+  fetchFn?: typeof fetch
+): (req: ContinuationDispatchRequest) => Promise<void> {
+  const safeFetch = fetchFn || globalThis.fetch.bind(globalThis);
+  const safeOrigin = origin && origin !== "null" ? origin.replace(/\/+$/, "") : "http://localhost";
+  return async (req: ContinuationDispatchRequest): Promise<void> => {
+    const rawToken = `${crypto.randomUUID()}-${crypto.randomUUID()}`;
+    const tokenHash = await sha256Hex(`cont:${rawToken}`);
+    const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+    await db
+      .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'job_continuation', ?, ?)")
+      .bind(crypto.randomUUID(), tokenHash, expiresAt)
+      .run();
+
+    const dispatchRes = await safeFetch(`${safeOrigin}/api/v1/internal/jobs/continue`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Dentalfy-Continuation-Token": rawToken,
+      },
+      body: JSON.stringify({
+        jobId: req.jobId,
+        nextStepName: req.nextStepName,
+        hop: req.hop,
+        queueId: req.queueId,
+        triggerSource: req.triggerSource,
+      }),
+    });
+
+    if (!dispatchRes.ok) {
+      const errTxt = await dispatchRes.text().catch(() => "");
+      throw new Error(`Continuation endpoint returned HTTP ${dispatchRes.status}: ${errTxt.slice(0, 200)}`);
+    }
+
+    const hasQ = await hasTable(db, "job_continuation_queue");
+    if (hasQ && req.queueId) {
+      await db
+        .prepare(
+          `UPDATE job_continuation_queue
+           SET status = CASE WHEN status = 'queued' THEN 'dispatched' ELSE status END,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(req.queueId)
+        .run()
+        .catch(() => {});
+    }
+  };
+}
 
 function buildCorsHeaders(request: Request, env: WorkerEnv): Record<string, string> {
   const origin = request.headers.get("origin");
@@ -241,6 +308,23 @@ export async function handleWorkerRequest(
 
   const corsHeaders = buildCorsHeaders(request, env);
   const url = new URL(request.url);
+  if (isPersistableWorkerOrigin(url.origin) && cachedOriginByDb.get(env.DB) !== url.origin) {
+    cachedOriginByDb.set(env.DB, url.origin);
+    const persistOrigin = env.DB
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('worker_public_origin', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .bind(JSON.stringify({ origin: url.origin }))
+      .run()
+      .catch(() => {});
+    if (options?.waitUntil) {
+      options.waitUntil(persistOrigin);
+    } else {
+      await persistOrigin;
+    }
+  }
   let path = url.pathname;
   if (path.length > 1 && path.endsWith("/")) {
     path = path.slice(0, -1);
@@ -279,49 +363,7 @@ export async function handleWorkerRequest(
   const buildContinuationDispatcher = () => {
     const fetchFn = options?.dispatchFetch || globalThis.fetch.bind(globalThis);
     const origin = url.origin && url.origin !== "null" ? url.origin : "http://localhost";
-    return async (req: ContinuationDispatchRequest): Promise<void> => {
-      const rawToken = `${crypto.randomUUID()}-${crypto.randomUUID()}`;
-      const tokenHash = await sha256Hex(`cont:${rawToken}`);
-      const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-      await db
-        .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, 'job_continuation', ?, ?)")
-        .bind(crypto.randomUUID(), tokenHash, expiresAt)
-        .run();
-
-      const dispatchRes = await fetchFn(`${origin}/api/v1/internal/jobs/continue`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Dentalfy-Continuation-Token": rawToken,
-        },
-        body: JSON.stringify({
-          jobId: req.jobId,
-          nextStepName: req.nextStepName,
-          hop: req.hop,
-          queueId: req.queueId,
-          triggerSource: req.triggerSource,
-        }),
-      });
-
-      if (!dispatchRes.ok) {
-        const errTxt = await dispatchRes.text().catch(() => "");
-        throw new Error(`Continuation endpoint returned HTTP ${dispatchRes.status}: ${errTxt.slice(0, 200)}`);
-      }
-
-      const hasQ = await hasTable(db, "job_continuation_queue");
-      if (hasQ && req.queueId) {
-        await db
-          .prepare(
-            `UPDATE job_continuation_queue
-             SET status = CASE WHEN status = 'queued' THEN 'dispatched' ELSE status END,
-                 updated_at = datetime('now')
-             WHERE id = ?`
-          )
-          .bind(req.queueId)
-          .run()
-          .catch(() => {});
-      }
-    };
+    return createContinuationDispatcher(db, origin, fetchFn);
   };
 
   // Internal authenticated stage-continuation endpoint (single-use cryptographic token in D1)
@@ -2862,6 +2904,9 @@ export async function handleWorkerRequest(
       });
       const recovery = await recoverWaitingJobs(env, {
         adapterFactory: options?.adapterFactory,
+        dispatchContinuation: buildContinuationDispatcher(),
+        preferContinuationDispatch: true,
+        skipInlineExecution: maint.discoveryRan || maint.probedModelsCount > 0,
         runPipelineFn: runArticleJobPipeline,
       });
       return respond({ success: true, maintenance: maint, recovery });
@@ -3308,7 +3353,10 @@ export async function handleWorkerRequest(
 export async function runScheduledCronTick(
   env: WorkerEnv,
   now = new Date(),
-  options?: { dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void> }
+  options?: {
+    dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
+    dispatchFetch?: typeof fetch;
+  }
 ): Promise<{
   dispatched: boolean;
   reason: string;
@@ -3325,15 +3373,44 @@ export async function runScheduledCronTick(
     defaultTimezone: env.DEFAULT_TIMEZONE,
   });
 
-  // 0. Run tiered AI health maintenance & recover eligible waiting_for_provider jobs
+  let effectiveDispatchContinuation = options?.dispatchContinuation;
+  if (!effectiveDispatchContinuation && !env.ARTICLE_QUEUE) {
+    let resolvedOrigin = env.WORKER_PUBLIC_URL?.trim() || "";
+    if (!resolvedOrigin) {
+      const originKv = await env.DB
+        .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'worker_public_origin'")
+        .first<{ value_json: string }>()
+        .catch(() => null);
+      if (originKv?.value_json) {
+        try {
+          const parsed = JSON.parse(originKv.value_json) as { origin?: string };
+          if (parsed?.origin) resolvedOrigin = parsed.origin;
+        } catch {
+          // ignore malformed origin JSON
+        }
+      }
+    }
+    if (!resolvedOrigin) {
+      resolvedOrigin = cachedOriginByDb.get(env.DB) || "";
+    }
+    if (isPersistableWorkerOrigin(resolvedOrigin)) {
+      effectiveDispatchContinuation = createContinuationDispatcher(env.DB, resolvedOrigin, options?.dispatchFetch);
+    }
+  }
+
+  // 0. Run tiered AI health maintenance & recover eligible waiting_for_provider / queued / stalled jobs
   const aiMaintenance = await runScheduledAiMaintenance(env, now).catch(() => ({
     discoveryRan: false,
     discoveredProviders: 0,
     probedModelsCount: 0,
     recoveredHealthyCount: 0,
   }));
+  const maintenanceUsedFetches = aiMaintenance.discoveryRan || aiMaintenance.probedModelsCount > 0;
   const waitingRecovery = await recoverWaitingJobs(env, {
     now,
+    dispatchContinuation: effectiveDispatchContinuation,
+    preferContinuationDispatch: true,
+    skipInlineExecution: maintenanceUsedFetches,
     runPipelineFn: runArticleJobPipeline,
   }).catch(() => ({ waitingJobsChecked: 0, waitingJobsResumed: 0, resumedJobIds: [] as string[] }));
 
@@ -3519,13 +3596,26 @@ export async function runScheduledCronTick(
 
   if (env.ARTICLE_QUEUE) {
     await env.ARTICLE_QUEUE.send({ jobId });
+  } else if (maintenanceUsedFetches && effectiveDispatchContinuation) {
+    await effectiveDispatchContinuation({
+      jobId,
+      nextStepName: "topic_selection",
+      hop: 0,
+      queueId: null,
+      triggerSource: "scheduled_cron",
+    }).catch(async () => {
+      // If continuation HTTP dispatch fails, keep job cleanly queued for next Cron tick with 0 AI probes
+    });
+  } else if (maintenanceUsedFetches) {
+    // AI maintenance already consumed subrequests in this Cron tick and no continuation dispatcher is available;
+    // keep the new job cleanly queued so the next 0-probe Cron tick executes it with full subrequest budget.
   } else {
     await runArticleJobPipeline({
       env,
       jobId,
-      maxInvocationDurationMs: 45_000,
+      maxInvocationDurationMs: 35_000,
       triggerSource: "scheduled_cron",
-      dispatchContinuation: options?.dispatchContinuation,
+      dispatchContinuation: effectiveDispatchContinuation,
     });
   }
 

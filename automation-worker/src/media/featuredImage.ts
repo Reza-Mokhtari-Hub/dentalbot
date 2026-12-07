@@ -139,7 +139,7 @@ const IMAGE_SETTINGS_KV_KEY = "image_settings";
 const IMAGE_HISTORY_KV_KEY = "image_usage_history";
 const MAX_IMAGE_HISTORY_ITEMS = 2000;
 const MAX_REDIRECT_HOPS = 2;
-const MAX_EXTERNAL_IMAGE_FETCHES = 12;
+const MAX_EXTERNAL_IMAGE_FETCHES = 10;
 
 const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
   [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو|اوبتوراسیون|گوتاپرکا|کانال ریشه|اپکس/i, ["root canal", "endodontics"]],
@@ -2143,11 +2143,16 @@ export async function acquireAndUploadFeaturedImage(params: {
           uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
           break;
         } catch (err: any) {
-          const errCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
           const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
-          if (/too many subrequests/i.test(errMsg)) {
+          const hitCfLimit = /too many subrequests/i.test(errMsg);
+          if (hitCfLimit) {
             subrequestLimitHit = true;
           }
+          const errCode = hitCfLimit
+            ? "CF_SUBREQUEST_LIMIT_HIT"
+            : err?.code
+            ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}`
+            : "IMAGE_UPLOAD_FAILED";
           uploadOutcome = { ok: false, code: errCode, message: errMsg };
           // Non-retryable client auth/validation/payload-size/subrequest errors stop retrying this candidate immediately
           if (

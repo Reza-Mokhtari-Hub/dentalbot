@@ -16,7 +16,7 @@ import { checkDentalfySubmissionStatus, DentalfyClientError, submitArticleToDent
 import { normalizeAndValidateDentalfyContent } from "../src/dentalfy/content.ts";
 import { classifyHttpError, type AIProviderAdapter } from "../src/providers/adapters.ts";
 import type { AdapterFactory } from "../src/ai/orchestrator.ts";
-import { handleWorkerRequest } from "../src/router.ts";
+import { handleWorkerRequest, runScheduledCronTick } from "../src/router.ts";
 import { createBotSession, syncEnvBootstrapAdmin } from "../src/security/auth.ts";
 import { encryptSecret } from "../src/security/crypto.ts";
 import type { WorkerEnv } from "../src/types.ts";
@@ -1044,5 +1044,123 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
     assert.equal(reconciledJob.status, "completed");
     assert.equal(reconciledJob.current_stage, "completed");
     assert.ok(reconciledJob.dentalfy_post_id);
+  });
+
+  it("D17: Cron persists HTTPS worker_public_origin to dispatch queued Stage 11 jobs in isolated invocations and yields cleanly on CF subrequest limit", async () => {
+    const submittedPayloads: any[] = [];
+    const { env } = await createTestEnv(submittedPayloads);
+
+    // 1. Visiting /health over HTTPS persists worker_public_origin for subsequent Cron ticks
+    const healthRes = await handleWorkerRequest(new Request("https://my-bot.workers.dev/health"), env);
+    assert.equal(healthRes.status, 200);
+    const originRow = await env.DB
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'worker_public_origin'")
+      .first<{ value_json: string }>();
+    assert.ok(originRow?.value_json);
+    assert.equal(JSON.parse(originRow.value_json).origin, "https://my-bot.workers.dev");
+
+    // 2. Seed a job already queued at dentalfy_submission
+    const queuedSubJob = await createArticleJob(env.DB, {
+      triggerType: "scheduled",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      requestedSubmissionStatus: "pending",
+    });
+    for (const [step, out] of [
+      ["topic_selection", { ...buildStructuredResponse("topic_planning"), categoryName: "اندودنتیکس (درمان ریشه)" }],
+      ["research", { references: await createResearchOverride().providers.pubmed(), sourcesQueried: ["pubmed"] }],
+      ["research_synthesis", buildStructuredResponse("research_synthesis")],
+      ["outlining", buildStructuredResponse("article_outlining")],
+      ["drafting", buildStructuredResponse("article_writing")],
+      ["independent_review", buildStructuredResponse("medical_evidence_review", { needsRevision: false })],
+      ["revision", buildStructuredResponse("article_writing")],
+      ["reference_check", await createResearchOverride().providers.pubmed()],
+      ["duplicate_check", { passed: true, highestScore: 0.1, reason: "unique", matches: [] }],
+      [
+        "quality_evaluation",
+        {
+          overallScore: 92,
+          passed: true,
+          thresholdUsed: 85,
+          dimensions: {},
+          safetyFlags: [],
+          verifiedReferencesCount: 1,
+          unverifiedReferencesCount: 0,
+        },
+      ],
+    ] as const) {
+      await env.DB
+        .prepare("UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ? WHERE job_id = ? AND step_name = ?")
+        .bind(JSON.stringify(out), queuedSubJob, step)
+        .run();
+    }
+    await env.DB
+      .prepare("UPDATE article_jobs SET status = 'queued', current_stage = 'dentalfy_submission', updated_at = datetime('now') WHERE id = ?")
+      .bind(queuedSubJob)
+      .run();
+
+    // Prevent AI maintenance from hitting external providers during Cron tick test
+    await env.DB
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('ai_maintenance_state', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .bind(
+        JSON.stringify({
+          lastDiscoveryAt: new Date().toISOString(),
+          lastTieredProbeAt: new Date().toISOString(),
+          lastFullAuditAt: new Date().toISOString(),
+        })
+      )
+      .run();
+
+    const dispatchedRequests: Array<{ url: string; body: any }> = [];
+    await runScheduledCronTick(env, new Date(), {
+      dispatchFetch: async (input, init) => {
+        dispatchedRequests.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body || "{}")),
+        });
+        return new Response(JSON.stringify({ success: true, accepted: true }), { status: 202 });
+      },
+    });
+    assert.equal(dispatchedRequests.length, 1);
+    assert.equal(dispatchedRequests[0].url, "https://my-bot.workers.dev/api/v1/internal/jobs/continue");
+    assert.equal(dispatchedRequests[0].body.jobId, queuedSubJob);
+    assert.equal(dispatchedRequests[0].body.nextStepName, "dentalfy_submission");
+    assert.equal(submittedPayloads.length, 0, "Cron should isolate queued submission into continuation endpoint rather than inline");
+
+    // 3. Stage 11 encountering Cloudflare 'Too many subrequests' during submission yields cleanly back to queued
+    const prevLocalFetch = env.LOCAL_DENTALFY_FETCH;
+    env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
+      if (reqPath === "/api/automation/posts" && init?.method === "POST") {
+        throw new Error("Too many subrequests by single Worker invocation. To configure this limit, refer to https://developers.cloudflare.com/workers/wrangler/configuration/#limits");
+      }
+      return prevLocalFetch ? prevLocalFetch(reqPath, init) : new Response("Not found", { status: 404 });
+    };
+
+    let yieldedContinuationStep = "";
+    const subLimitRes = await runArticleJobPipeline({
+      env,
+      jobId: queuedSubJob,
+      adapterFactory: makeMockAdapter(),
+      researchProviderOverride: createResearchOverride(),
+      dispatchContinuation: async (req) => {
+        yieldedContinuationStep = req.nextStepName || "";
+      },
+    });
+    assert.equal(subLimitRes.status, "queued");
+    assert.equal(subLimitRes.continued, true);
+    assert.equal(subLimitRes.nextStep, "dentalfy_submission");
+    assert.equal(yieldedContinuationStep, "dentalfy_submission");
+
+    const postYieldJob = await env.DB
+      .prepare("SELECT status, current_stage, last_error_code, dentalfy_post_id FROM article_jobs WHERE id = ?")
+      .bind(queuedSubJob)
+      .first<any>();
+    assert.equal(postYieldJob.status, "queued");
+    assert.equal(postYieldJob.current_stage, "dentalfy_submission");
+    assert.equal(postYieldJob.last_error_code, "CF_SUBREQUEST_LIMIT_YIELDED");
+    assert.equal(postYieldJob.dentalfy_post_id, null);
   });
 });

@@ -1903,6 +1903,7 @@ export async function processQueuedJobs(
     maxInvocationDurationMs?: number;
     adapterFactory?: AdapterFactory;
     researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
+    preferContinuationDispatch?: boolean;
     dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
     runPipelineFn?: (args: {
       env: WorkerEnv;
@@ -1952,7 +1953,7 @@ export async function processQueuedJobs(
       await env.ARTICLE_QUEUE.send({ jobId: row.id }).catch((err) => {
         console.error(JSON.stringify({ event: "QUEUE_SEND_FAILED", jobId: row.id, error: String(err) }));
       });
-    } else if (options?.dispatchContinuation && !options?.runPipelineFn) {
+    } else if (options?.dispatchContinuation && (!options?.runPipelineFn || options?.preferContinuationDispatch)) {
       const qId = await enqueueContinuationRecord(db, caps, {
         jobId: row.id,
         stepName: row.current_stage || "topic_selection",
@@ -2413,10 +2414,9 @@ export async function runArticleJobPipeline(params: {
       (elapsedMs >= params.maxInvocationDurationMs! ||
         (stepsExecutedThisRun > 0 && remainingMs < minRequiredMs));
 
-    const hasContinuationPath = Boolean(env.ARTICLE_QUEUE || params.dispatchContinuation);
     const shouldIsolateForSubrequests =
       params.isolateSubmissionInvocation ??
-      (hasInvocationBudget && !env.LOCAL_DENTALFY_FETCH && hasContinuationPath);
+      (hasInvocationBudget && !env.LOCAL_DENTALFY_FETCH);
     // Guarantee Stage 11 (dentalfy_submission) starts on a fresh Cloudflare Worker invocation
     // with 0 prior subrequests, and prevent long multi-stage hops from approaching the 50-subrequest ceiling.
     const submissionIsolationReached =
@@ -3943,6 +3943,14 @@ export async function runArticleJobPipeline(params: {
           const imgErrCode = imageWorkflowResult.errorCode || "IMAGE_WORKFLOW_FAILED";
           const imgErrMsg = imageWorkflowResult.errorMessage || "تهیه یا آپلود تصویر شاخص ناموفق بود.";
 
+          if (
+            (imgErrCode === "CF_SUBREQUEST_LIMIT_HIT" || /too many subrequests/i.test(imgErrMsg)) &&
+            currentHop < MAX_CONTINUATION_HOPS
+          ) {
+            const subreqErr = Object.assign(new Error(imgErrMsg), { code: "CF_SUBREQUEST_LIMIT_HIT" });
+            throw subreqErr;
+          }
+
           await emitStepEvent({
             db,
             jobId,
@@ -4674,6 +4682,62 @@ export async function runArticleJobPipeline(params: {
     }
 
     const msg = redactSensitiveString(String(err?.message || err || "Unknown pipeline error"));
+
+    if (
+      currentStep === "dentalfy_submission" &&
+      (err?.code === "CF_SUBREQUEST_LIMIT_HIT" || /too many subrequests/i.test(msg)) &&
+      !job.dentalfy_post_id &&
+      currentHop < MAX_CONTINUATION_HOPS
+    ) {
+      const nextHop = currentHop + 1;
+      const queueId = await markStepQueued(db, caps, jobId, "dentalfy_submission", executionId, workerId, {
+        triggerSource: "subrequest_budget_yield",
+        hop: nextHop,
+        scheduledStepsInRun,
+      });
+      if (caps.hasJobVisibilityCols && caps.hasJobContinuationCols) {
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'queued', current_stage = 'dentalfy_submission', continuation_hop = ?, pause_reason = NULL,
+                 last_error_code = 'CF_SUBREQUEST_LIMIT_YIELDED', error_summary = ?,
+                 lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
+          )
+          .bind(nextHop, "صف ارسال برای اجرای مجزا با سهمیه subrequest تازه آماده شد.", jobId)
+          .run()
+          .catch(() => {});
+      } else {
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'queued', current_stage = 'dentalfy_submission',
+                 error_summary = ?, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+             WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
+          )
+          .bind("صف ارسال برای اجرای مجزا با سهمیه subrequest تازه آماده شد.", jobId)
+          .run()
+          .catch(() => {});
+      }
+      leaseReleased = true;
+
+      if (env.ARTICLE_QUEUE) {
+        await env.ARTICLE_QUEUE.send({ jobId, continuationOfStep: "dentalfy_submission", hop: nextHop, queueId }).catch(() => {});
+      } else if (params.dispatchContinuation) {
+        await params
+          .dispatchContinuation({
+            jobId,
+            nextStepName: "dentalfy_submission",
+            hop: nextHop,
+            queueId,
+            triggerSource: "subrequest_budget_yield",
+          })
+          .catch(() => {});
+      }
+      return { status: "queued", continued: true, nextStep: "dentalfy_submission" };
+    }
+
     const isContentValidation = err instanceof DentalfyContentValidationError || err?.code === "SUBMISSION_VALIDATION_FAILED";
     const isAuthFailure =
       err instanceof DentalfyClientError && (err.code === "unauthorized" || err.code === "forbidden");

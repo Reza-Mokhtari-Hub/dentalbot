@@ -143,11 +143,27 @@ export async function recoverWaitingJobs(
     now?: Date;
     staleThresholdMs?: number;
     adapterFactory?: AdapterFactory;
+    dispatchContinuation?: (req: {
+      jobId: string;
+      nextStepName: string;
+      hop: number;
+      queueId: string | null;
+      triggerSource: string;
+    }) => Promise<void>;
+    preferContinuationDispatch?: boolean;
+    skipInlineExecution?: boolean;
     runPipelineFn: (args: {
       env: WorkerEnv;
       jobId: string;
       adapterFactory?: AdapterFactory;
       maxInvocationDurationMs?: number;
+      dispatchContinuation?: (req: {
+        jobId: string;
+        nextStepName: string;
+        hop: number;
+        queueId: string | null;
+        triggerSource: string;
+      }) => Promise<void>;
     }) => Promise<unknown>;
   }
 ): Promise<{
@@ -162,14 +178,16 @@ export async function recoverWaitingJobs(
   const db = env.DB;
   const now = params.now || new Date();
   const nowIso = now.toISOString();
+  const canDispatchIsolated = Boolean(env.ARTICLE_QUEUE || params.dispatchContinuation);
 
   // 1. Detect and safely recover any jobs stuck in running/active states with expired lease / stale heartbeat
   const stalledRes = await detectAndRecoverStalledJobs(env, {
     now,
     staleThresholdMs: params.staleThresholdMs,
-    autoResume: true,
+    autoResume: !params.skipInlineExecution || canDispatchIsolated,
     adapterFactory: params.adapterFactory,
-    runPipelineFn: params.runPipelineFn,
+    dispatchContinuation: params.dispatchContinuation,
+    runPipelineFn: canDispatchIsolated ? undefined : params.runPipelineFn,
   }).catch((err) => {
     console.error(JSON.stringify({ event: "MAINTENANCE_STALLED_RECOVERY_ERROR", error: String(err) }));
     return {
@@ -180,17 +198,22 @@ export async function recoverWaitingJobs(
     };
   });
 
-  // 2. Continue any queued jobs yielded cleanly between pipeline steps (Cron fallback when Queue is omitted)
-  const queuedRes = await processQueuedJobs(env, {
-    now,
-    limit: 2,
-    maxInvocationDurationMs: 45_000,
-    adapterFactory: params.adapterFactory,
-    runPipelineFn: params.runPipelineFn,
-  }).catch((err) => {
-    console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
-    return { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] };
-  });
+  // 2. Continue any queued jobs yielded cleanly between pipeline steps
+  const queuedRes =
+    params.skipInlineExecution && !canDispatchIsolated
+      ? { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] }
+      : await processQueuedJobs(env, {
+          now,
+          limit: canDispatchIsolated ? 3 : 1,
+          maxInvocationDurationMs: 24_000,
+          adapterFactory: params.adapterFactory,
+          dispatchContinuation: params.dispatchContinuation,
+          preferContinuationDispatch: params.preferContinuationDispatch ?? true,
+          runPipelineFn: params.runPipelineFn,
+        }).catch((err) => {
+          console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
+          return { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] };
+        });
 
   // 2b. Reconcile any async-accepted / 503-pending submission verification jobs (read-only verification only)
   const pendingVerifyRows = await db
@@ -307,11 +330,24 @@ export async function recoverWaitingJobs(
     waitingJobsResumed++;
     resumedJobIds.push(job.id);
 
-    await params.runPipelineFn({
-      env,
-      jobId: job.id,
-      adapterFactory: params.adapterFactory,
-    });
+    if (params.dispatchContinuation) {
+      await params
+        .dispatchContinuation({
+          jobId: job.id,
+          nextStepName: job.current_stage || "topic_selection",
+          hop: 1,
+          queueId: null,
+          triggerSource: "waiting_recovery",
+        })
+        .catch(() => {});
+    } else if (!params.skipInlineExecution) {
+      await params.runPipelineFn({
+        env,
+        jobId: job.id,
+        adapterFactory: params.adapterFactory,
+        dispatchContinuation: params.dispatchContinuation,
+      });
+    }
   }
 
   return {
