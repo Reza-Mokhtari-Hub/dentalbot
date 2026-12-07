@@ -1643,7 +1643,8 @@ export async function acquireAndUploadFeaturedImage(params: {
   const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 3_000_000);
   const runSearchQueries = async (queryBatch: string[]): Promise<Omit<ImageCandidate, "relevanceScore">[]> => {
     const collected: Omit<ImageCandidate, "relevanceScore">[] = [];
-    for (const q of queryBatch) {
+    const limitedQueries = queryBatch.slice(0, 2);
+    for (const q of limitedQueries) {
       if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
       const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
       if (settings.providers.openverse) {
@@ -1665,7 +1666,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       for (const items of batch) {
         collected.push(...items);
       }
-      if (collected.length >= 28) break;
+      if (collected.length >= 16) break;
     }
     return collected;
   };
