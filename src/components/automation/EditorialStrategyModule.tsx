@@ -9,6 +9,7 @@ import {
   Equal,
   FileText,
   History,
+  Image as ImageIcon,
   Lock,
   Plus,
   RefreshCw,
@@ -220,6 +221,22 @@ export function EditorialStrategyModule({
   const [maxRevisionAttempts, setMaxRevisionAttempts] = React.useState(2);
   const [dedupeRejectThreshold, setDedupeRejectThreshold] = React.useState(0.82);
   const [promptReviewDays, setPromptReviewDays] = React.useState(14);
+  const [imgFailurePolicy, setImgFailurePolicy] = React.useState<"continue_without_image" | "save_as_draft" | "fail_job">("continue_without_image");
+  const [imgMinWidth, setImgMinWidth] = React.useState(1200);
+  const [imgMinHeight, setImgMinHeight] = React.useState(630);
+  const [imgMaxRetries, setImgMaxRetries] = React.useState(2);
+  const [imgMaxDownloadMb, setImgMaxDownloadMb] = React.useState(4);
+  const [imgIncludeAttrib, setImgIncludeAttrib] = React.useState(false);
+  const [imgProviders, setImgProviders] = React.useState({
+    openverse: true,
+    wikimedia: true,
+    unsplash: true,
+    pexels: true,
+    pixabay: true,
+  });
+  const [unsplashKeyInput, setUnsplashKeyInput] = React.useState("");
+  const [pexelsKeyInput, setPexelsKeyInput] = React.useState("");
+  const [pixabayKeyInput, setPixabayKeyInput] = React.useState("");
 
   // Section 6: Prompts state
   const [versions, setVersions] = React.useState<any[]>([]);
@@ -330,6 +347,31 @@ export function EditorialStrategyModule({
         setGenEnableImages(settings.generationDefaults.enableImages !== false);
         setGenRequireDisclaimer(settings.generationDefaults.requireClinicalDisclaimer !== false);
       }
+      if (settings.imageSettings) {
+        const im = settings.imageSettings;
+        if (typeof im.enabled === "boolean" && settings.generationDefaults?.enableImages === undefined) {
+          setGenEnableImages(im.enabled);
+        }
+        if (im.failurePolicy === "save_as_draft" || im.failurePolicy === "fail_job") {
+          setImgFailurePolicy(im.failurePolicy);
+        } else {
+          setImgFailurePolicy("continue_without_image");
+        }
+        setImgMinWidth(Number(im.preferredMinWidth || 1200));
+        setImgMinHeight(Number(im.preferredMinHeight || 630));
+        setImgMaxRetries(Number(im.maxImageRetries ?? 2));
+        setImgMaxDownloadMb(Math.max(1, Math.min(5, Math.round(Number(im.maxDownloadBytes || 4194304) / (1024 * 1024)))));
+        setImgIncludeAttrib(Boolean(im.includeAttributionNote));
+        if (im.providers && typeof im.providers === "object") {
+          setImgProviders({
+            openverse: im.providers.openverse !== false,
+            wikimedia: im.providers.wikimedia !== false,
+            unsplash: im.providers.unsplash !== false,
+            pexels: im.providers.pexels !== false,
+            pixabay: im.providers.pixabay !== false,
+          });
+        }
+      }
       setDefaultLanguage(settings.default_language || "fa-IR");
       const canPub = Boolean(settings.autoPublishEnabled) && settings.activeAuthMode === "author_session" && Boolean(settings.authorConnection?.canPublishDirectly);
       setAutoPublishEnabled(Boolean(settings.autoPublishEnabled));
@@ -425,10 +467,26 @@ export function EditorialStrategyModule({
                 enableImages: genEnableImages,
                 requireClinicalDisclaimer: genRequireDisclaimer,
               },
+              imageSettings: {
+                enabled: genEnableImages,
+                failurePolicy: imgFailurePolicy,
+                preferredMinWidth: imgMinWidth,
+                preferredMinHeight: imgMinHeight,
+                maxImageRetries: imgMaxRetries,
+                maxDownloadBytes: Math.max(1, Math.min(5, imgMaxDownloadMb)) * 1024 * 1024,
+                includeAttributionNote: imgIncludeAttrib,
+                providers: imgProviders,
+                ...(unsplashKeyInput.trim() ? { unsplashAccessKey: unsplashKeyInput.trim() } : {}),
+                ...(pexelsKeyInput.trim() ? { pexelsApiKey: pexelsKeyInput.trim() } : {}),
+                ...(pixabayKeyInput.trim() ? { pixabayApiKey: pixabayKeyInput.trim() } : {}),
+              },
             },
           });
           setBusy("");
           if (res.ok) {
+            setUnsplashKeyInput("");
+            setPexelsKeyInput("");
+            setPixabayKeyInput("");
             showToast("تنظیمات پیش‌فرض تولید مقاله با موفقیت ذخیره شد.", "success");
             await onRefreshOverview();
           } else {
@@ -678,6 +736,192 @@ export function EditorialStrategyModule({
               {busy === "save-gen-settings" ? "در حال ذخیره..." : "ذخیره تنظیمات تولید مقاله"}
             </button>
           </div>
+        </section>
+
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                جستجو، اعتبارسنجی و آپلود تصویر شاخص مقالات
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                تصویر مرتبط با موضوع مقاله از منابع دارای مجوز آزاد پیدا و سمت سرور دانلود، راستی‌آزمایی و به دنتالفای آپلود می‌شود.
+              </p>
+            </div>
+            <span
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                genEnableImages
+                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+              }`}
+            >
+              {genEnableImages ? "جستجو و آپلود خودکار فعال" : "غیرفعال"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="space-y-1">
+              <label htmlFor="img-policy" className="text-xs font-bold block">
+                سیاست در صورت نبود یا خطای تصویر
+              </label>
+              <select
+                id="img-policy"
+                value={imgFailurePolicy}
+                onChange={(e) =>
+                  setImgFailurePolicy(
+                    e.target.value === "save_as_draft" || e.target.value === "fail_job"
+                      ? e.target.value
+                      : "continue_without_image"
+                  )
+                }
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+              >
+                <option value="continue_without_image">ادامه ثبت مقاله بدون تصویر (پیشنهادی)</option>
+                <option value="save_as_draft">ذخیره مقاله به صورت پیش‌نویس (draft)</option>
+                <option value="fail_job">توقف با خطای صریح تصویر</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="img-width" className="text-xs font-bold block">
+                حداقل عرض ترجیحی (px)
+              </label>
+              <input
+                id="img-width"
+                type="number"
+                min={800}
+                max={3840}
+                value={imgMinWidth}
+                onChange={(e) => setImgMinWidth(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="img-retries" className="text-xs font-bold block">
+                حداکثر تلاش مجدد آپلود
+              </label>
+              <input
+                id="img-retries"
+                type="number"
+                min={0}
+                max={4}
+                value={imgMaxRetries}
+                onChange={(e) => setImgMaxRetries(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="img-maxmb" className="text-xs font-bold block">
+                حداکثر حجم فایل (مگابایت)
+              </label>
+              <input
+                id="img-maxmb"
+                type="number"
+                min={1}
+                max={5}
+                value={imgMaxDownloadMb}
+                onChange={(e) => setImgMaxDownloadMb(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-4 pt-1">
+            {(
+              [
+                { key: "openverse", label: "Openverse (بدون کلید API)" },
+                { key: "wikimedia", label: "Wikimedia Commons (بدون کلید API)" },
+                { key: "unsplash", label: "Unsplash (کلید اختیاری)" },
+                { key: "pexels", label: "Pexels (کلید اختیاری)" },
+                { key: "pixabay", label: "Pixabay (کلید اختیاری)" },
+              ] as const
+            ).map((item) => (
+              <label key={item.key} className="flex items-center gap-1.5 text-xs font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={imgProviders[item.key]}
+                  onChange={(e) =>
+                    setImgProviders((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                  }
+                  className="accent-indigo-600"
+                />
+                {item.label}
+              </label>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold block text-slate-600 dark:text-slate-300">
+                کلید Unsplash (اختیاری){" "}
+                {settings?.imageSettings?.hasUnsplashKey && (
+                  <span dir="ltr" className="font-mono text-emerald-600">
+                    [{settings.imageSettings.unsplashKeyMask}]
+                  </span>
+                )}
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={settings?.imageSettings?.hasUnsplashKey ? "تغییر کلید فعلی..." : "Access Key (اختیاری)"}
+                value={unsplashKeyInput}
+                onChange={(e) => setUnsplashKeyInput(e.target.value)}
+                className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                dir="ltr"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold block text-slate-600 dark:text-slate-300">
+                کلید Pexels (اختیاری){" "}
+                {settings?.imageSettings?.hasPexelsKey && (
+                  <span dir="ltr" className="font-mono text-emerald-600">
+                    [{settings.imageSettings.pexelsKeyMask}]
+                  </span>
+                )}
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={settings?.imageSettings?.hasPexelsKey ? "تغییر کلید فعلی..." : "API Key (اختیاری)"}
+                value={pexelsKeyInput}
+                onChange={(e) => setPexelsKeyInput(e.target.value)}
+                className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                dir="ltr"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold block text-slate-600 dark:text-slate-300">
+                کلید Pixabay (اختیاری){" "}
+                {settings?.imageSettings?.hasPixabayKey && (
+                  <span dir="ltr" className="font-mono text-emerald-600">
+                    [{settings.imageSettings.pixabayKeyMask}]
+                  </span>
+                )}
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={settings?.imageSettings?.hasPixabayKey ? "تغییر کلید فعلی..." : "API Key (اختیاری)"}
+                value={pixabayKeyInput}
+                onChange={(e) => setPixabayKeyInput(e.target.value)}
+                className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                dir="ltr"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={imgIncludeAttrib}
+              onChange={(e) => setImgIncludeAttrib(e.target.checked)}
+              className="accent-indigo-600"
+            />
+            درج نام صاحب اثر و نوع مجوز در متن جایگزین تصویر (Alt Attribution)
+          </label>
         </section>
       </form>
     );

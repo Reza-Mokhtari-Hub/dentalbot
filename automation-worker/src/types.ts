@@ -210,6 +210,8 @@ export type StepLifecycleEvent =
   | "EXECUTION_RECOVERED"
   | "SUBMISSION_VALIDATION_FAILED"
   | "QUALITY_GATE_BLOCKED"
+  | "FEATURED_IMAGE_READY"
+  | "FEATURED_IMAGE_FAILED"
   | "SUBMISSION_STARTED"
   | "SUBMISSION_HTTP_RESPONSE"
   | "SUBMISSION_ASYNC_ACCEPTED"
@@ -297,6 +299,9 @@ export interface WorkerEnv {
   DEFAULT_LANGUAGE?: string;
   DEFAULT_TIMEZONE?: string;
   ALLOWED_ORIGINS?: string;
+  UNSPLASH_ACCESS_KEY?: string;
+  PEXELS_API_KEY?: string;
+  PIXABAY_API_KEY?: string;
   /** Optional internal bridge for local/in-process Dentalfy API invocation */
   LOCAL_DENTALFY_FETCH?: (path: string, init?: RequestInit) => Promise<Response>;
 }

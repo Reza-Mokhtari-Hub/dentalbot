@@ -1,0 +1,1847 @@
+import {
+  fetchDentalfyMediaLibrary,
+  resolveDentalfyBaseUrl,
+  uploadDentalfyMedia,
+  validateUploadedDentalfyMediaUrl,
+} from "../dentalfy/client.ts";
+import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
+import { decryptSecret, encryptSecret } from "../security/crypto.ts";
+import type { D1DatabaseLike, VerifiedReference, WorkerEnv } from "../types.ts";
+
+export type ImageProviderName = "openverse" | "wikimedia" | "unsplash" | "pexels" | "pixabay";
+export type ImageFailurePolicy = "continue_without_image" | "save_as_draft" | "fail_job";
+
+export interface ImageWorkflowSettings {
+  enabled: boolean;
+  providers: Record<ImageProviderName, boolean>;
+  preferredMinWidth: number;
+  preferredMinHeight: number;
+  hardMinWidth: number;
+  hardMinHeight: number;
+  maxDownloadBytes: number;
+  maxCandidatesToEvaluate: number;
+  maxSearchQueries: number;
+  maxImageRetries: number;
+  failurePolicy: ImageFailurePolicy;
+  includeAttributionNote: boolean;
+}
+
+export interface PublicImageWorkflowSettings extends ImageWorkflowSettings {
+  hasUnsplashKey: boolean;
+  unsplashKeyMask: string;
+  unsplashKeySource: "env" | "d1_encrypted" | "none";
+  hasPexelsKey: boolean;
+  pexelsKeyMask: string;
+  pexelsKeySource: "env" | "d1_encrypted" | "none";
+  hasPixabayKey: boolean;
+  pixabayKeyMask: string;
+  pixabayKeySource: "env" | "d1_encrypted" | "none";
+}
+
+export interface ImageCandidate {
+  provider: ImageProviderName;
+  id: string;
+  title: string;
+  directUrl: string;
+  fallbackUrl?: string;
+  landingUrl?: string;
+  width?: number;
+  height?: number;
+  mimeType?: string;
+  sizeBytes?: number;
+  licenseCode: string;
+  licenseUrl?: string;
+  creator?: string;
+  creatorUrl?: string;
+  tags?: string[];
+  queryUsed: string;
+  relevanceScore: number;
+}
+
+export interface ValidatedImageBinary {
+  bytes: Uint8Array;
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  extension: "jpg" | "png" | "webp";
+  width: number;
+  height: number;
+  sizeBytes: number;
+  sha256: string;
+  fileName: string;
+}
+
+export interface ImageUsageHistoryEntry {
+  hashSha256: string;
+  sourceUrl: string;
+  sourceId: string;
+  sourceProvider: ImageProviderName;
+  dentalfyMediaId: string;
+  dentalfyUrl: string;
+  title: string;
+  jobId: string;
+  usedAt: string;
+}
+
+export interface ImageWorkflowResult {
+  status: "uploaded" | "reused_existing" | "disabled" | "not_found" | "failed";
+  enabled: boolean;
+  queriesUsed: string[];
+  candidatesFound: number;
+  candidatesEvaluated: number;
+  selectedProvider?: ImageProviderName;
+  selectedSourceUrl?: string;
+  selectedSourceId?: string;
+  dentalfyUrl: string;
+  dentalfyMediaId?: string;
+  width?: number;
+  height?: number;
+  mimeType?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  license?: {
+    code: string;
+    url?: string;
+    creator?: string;
+    landingUrl?: string;
+  };
+  altText?: string;
+  attributionNote?: string;
+  attempts: number;
+  durationMs: number;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export const DEFAULT_IMAGE_SETTINGS: ImageWorkflowSettings = {
+  enabled: true,
+  providers: {
+    openverse: true,
+    wikimedia: true,
+    unsplash: true,
+    pexels: true,
+    pixabay: true,
+  },
+  preferredMinWidth: 1200,
+  preferredMinHeight: 630,
+  hardMinWidth: 800,
+  hardMinHeight: 420,
+  maxDownloadBytes: 4 * 1024 * 1024, // <= 5 MB Dentalfy AuthorDashboard cap
+  maxCandidatesToEvaluate: 8,
+  maxSearchQueries: 4,
+  maxImageRetries: 2,
+  failurePolicy: "continue_without_image",
+  includeAttributionNote: false,
+};
+
+const DENTALFY_BOT_USER_AGENT = "DentalfyEditorialBot/1.0 (+https://dentalfy.ir)";
+const IMAGE_SETTINGS_KV_KEY = "image_settings";
+const IMAGE_HISTORY_KV_KEY = "image_usage_history";
+const MAX_IMAGE_HISTORY_ITEMS = 300;
+const MAX_REDIRECT_HOPS = 4;
+
+const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
+  [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو/i, ["endodontic root canal treatment", "dental root canal"]],
+  [/کانال ریشه|اپکس|فایل اندو|گوتاپرکا/i, ["root canal endodontics tooth"]],
+  [/پالپ|پالپوتومی|پالپکتومی/i, ["dental pulp endodontic"]],
+  [/ایمپلنت|فیکسچر|اباتمنت/i, ["dental implant abutment", "dental implant surgery"]],
+  [/استئواینتگریشن|پیوند استخوان|سینوس لیفت/i, ["dental bone graft implant", "oral surgery implant"]],
+  [/کامپوزیت|رزین کامپوزیت|ترمیم همرنگ/i, ["dental composite filling restoration"]],
+  [/ونیر|لمینت|لامینیت|سرامیک|پرسلین/i, ["dental porcelain veneer ceramic"]],
+  [/زیرکونیا|روکش دندان|پروتز ثابت/i, ["dental crown zirconia ceramic"]],
+  [/اینله|آنله|باندینگ|اسید اچ|ادهزیو/i, ["dental adhesive bonding restoration"]],
+  [/پوسیدگی|دنتین|مینای دندان|فلوراید/i, ["dental caries tooth enamel"]],
+  [/آمالگام|پرکردن دندان/i, ["dental restoration tooth filling"]],
+  [/پریودنتال|پریودنتیت|ژنژیویت|بیماری لثه|لثه/i, ["periodontal gingiva dental examination"]],
+  [/جرم[‌\s]?گیری|بروساژ|پاکت پریودنتال/i, ["dental scaling prophylaxis hygiene"]],
+  [/پیوند لثه|فرنکتومی|جراحی لثه/i, ["periodontal gum surgery dentistry"]],
+  [/ارتودنسی|براکت|الاینر|ریتینر|ارتوپدی فک/i, ["orthodontic dental braces aligner"]],
+  [/مال[‌\s]?اکلوژن|اکلوژن|اورجت|دیپ بایت|کراس بایت/i, ["dental occlusion malocclusion orthodontics"]],
+  [/فضانگهدار|دندان شیری|دندانپزشکی کودکان|اطفال/i, ["pediatric dentistry primary teeth"]],
+  [/فیشور سیلانت|شیارپوش/i, ["dental fissure sealant molar"]],
+  [/پروتز متحرک|دنچر|دست[‌\s]?دندان|بریج/i, ["dental prosthesis denture bridge"]],
+  [/جراحی دهان|دندان عقل|نهفته|کشیدن دندان/i, ["oral surgery impacted wisdom tooth"]],
+  [/آبسه|کیست|عفونت دندانی|سلولیت/i, ["dental abscess radiograph oral"]],
+  [/بی[‌\s]?حسی|لیدوکائین|بلوک عصبی/i, ["dental local anesthesia injection"]],
+  [/رادیوگرافی|پری[‌\s]?اپیکال|بیت[‌\s]?وینگ/i, ["dental radiograph xray tooth"]],
+  [/سی[‌\s]?بی[‌\s]?سی[‌\s]?تی|cbct|opg|پانورامیک/i, ["dental panoramic radiograph cbct"]],
+  [/تی[‌\s]?ام[‌\s]?جی|مفصل گیجگاهی|براکسیسم|دندان[‌\s]?قروچه/i, ["temporomandibular joint dental bruxism"]],
+  [/بلیچینگ|سفید کردن دندان/i, ["dental teeth whitening bleaching"]],
+  [/اسکنر داخل دهانی|دیجیتال|cad[\s/-]*cam/i, ["digital dentistry intraoral scanner"]],
+  [/کنترل عفونت|استریلیزاسیون|اتوکلاو/i, ["dental sterilization autoclave instruments"]],
+  [/لیزر دندانپزشکی|فوتودینامیک/i, ["dental laser therapy clinic"]],
+  [/ضایعه دهانی|پاتولوژی|بیوپسی|زخم دهان|لکوپلاکیا/i, ["oral pathology mucosal examination"]],
+  [/خشکی دهان|زروستومیا|بزاق/i, ["oral health salivary gland dentistry"]],
+  [/بوی بد دهان|هالیتوزیس|بهداشت دهان/i, ["oral hygiene dental care"]],
+  [/تروما|آولشن|شکستگی دندان/i, ["dental trauma fractured tooth"]],
+  [/مولر|پرمولر|کانین|انسیزور/i, ["molar tooth dental anatomy"]],
+  [/فک بالا|ماگزیلا|فک پایین|مندیبل/i, ["maxilla mandible dental anatomy"]],
+];
+
+const QUERY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "over", "under", "between", "among", "during",
+  "after", "before", "about", "using", "based", "clinical", "study", "studies", "review",
+  "systematic", "meta", "analysis", "case", "report", "patients", "patient", "effect",
+  "effects", "evaluation", "comparison", "comparative", "outcomes", "outcome", "protocol",
+  "protocols", "treatment", "management", "therapy", "dental", "dentistry", "tooth", "teeth",
+  "oral", "journal", "pubmed", "article", "guide", "new", "modern", "role", "associated",
+  "factor", "factors", "risk", "rate", "rates", "via", "http", "https", "www", "doi",
+]);
+
+const BANNED_STOCK_OR_UI_TOKENS = [
+  "shutterstock",
+  "istockphoto",
+  "gettyimages",
+  "alamy",
+  "depositphotos",
+  "dreamstime",
+  "123rf",
+  "vecteezy",
+  "watermark",
+  "watermarked",
+  "preview-only",
+  "clipart",
+  "cartoon",
+  "comic",
+  "vector-art",
+  "avatar",
+  "favicon",
+  "icon-",
+  "logo",
+  "infographic",
+  "screenshot",
+  "banner-text",
+  "certificate",
+  "diploma",
+  "business-card",
+  "qr-code",
+];
+
+const OFF_TOPIC_PORTRAIT_TOKENS = [
+  "headshot",
+  "selfie",
+  "portrait of a dentist",
+  "smiling doctor",
+  "smiling woman",
+  "smiling man",
+  "receptionist",
+  "waiting room",
+  "office lobby",
+  "happy family",
+  "thumbs up",
+  "businesswoman",
+  "businessman",
+];
+
+const DENTAL_DOMAIN_KEYWORDS = [
+  "dental", "dentist", "dentistry", "tooth", "teeth", "oral", "molar", "incisor", "canine",
+  "enamel", "dentin", "pulp", "root canal", "endodontic", "implant", "abutment", "orthodontic",
+  "braces", "aligner", "periodontal", "gingiva", "gums", "crown", "veneer", "zirconia",
+  "composite", "caries", "radiograph", "x-ray", "xray", "cbct", "panoramic", "prosthesis",
+  "denture", "maxilla", "mandible", "jaw", "hygiene", "fluoride", "sealant", "scaling",
+  "laser", "scanner", "cad/cam", "instrument", "clinic", "surgery", "pathology",
+];
+
+function maskShortKey(raw: string): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 8) return `${s.slice(0, 2)}***`;
+  return `${s.slice(0, 4)}***${s.slice(-4)}`;
+}
+
+export function normalizeImageSettings(raw: unknown): ImageWorkflowSettings {
+  const input = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
+  const p = input.providers && typeof input.providers === "object" ? input.providers : {};
+  const failurePolicy: ImageFailurePolicy =
+    input.failurePolicy === "save_as_draft" || input.failurePolicy === "fail_job"
+      ? input.failurePolicy
+      : "continue_without_image";
+
+  const clampNum = (v: unknown, def: number, min: number, max: number) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  };
+
+  return {
+    enabled: input.enabled !== false,
+    providers: {
+      openverse: p.openverse !== false,
+      wikimedia: p.wikimedia !== false,
+      unsplash: p.unsplash !== false,
+      pexels: p.pexels !== false,
+      pixabay: p.pixabay !== false,
+    },
+    preferredMinWidth: clampNum(input.preferredMinWidth, DEFAULT_IMAGE_SETTINGS.preferredMinWidth, 800, 3840),
+    preferredMinHeight: clampNum(input.preferredMinHeight, DEFAULT_IMAGE_SETTINGS.preferredMinHeight, 420, 2160),
+    hardMinWidth: clampNum(input.hardMinWidth, DEFAULT_IMAGE_SETTINGS.hardMinWidth, 400, 1920),
+    hardMinHeight: clampNum(input.hardMinHeight, DEFAULT_IMAGE_SETTINGS.hardMinHeight, 240, 1080),
+    maxDownloadBytes: clampNum(input.maxDownloadBytes, DEFAULT_IMAGE_SETTINGS.maxDownloadBytes, 256 * 1024, 5 * 1024 * 1024),
+    maxCandidatesToEvaluate: clampNum(input.maxCandidatesToEvaluate, DEFAULT_IMAGE_SETTINGS.maxCandidatesToEvaluate, 3, 20),
+    maxSearchQueries: clampNum(input.maxSearchQueries, DEFAULT_IMAGE_SETTINGS.maxSearchQueries, 1, 6),
+    maxImageRetries: clampNum(input.maxImageRetries, DEFAULT_IMAGE_SETTINGS.maxImageRetries, 0, 4),
+    failurePolicy,
+    includeAttributionNote: input.includeAttributionNote === true,
+  };
+}
+
+async function resolveOptionalProviderKey(
+  env: WorkerEnv,
+  tokenType: "image_provider_unsplash" | "image_provider_pexels" | "image_provider_pixabay",
+  envValue?: string
+): Promise<{ key: string; source: "env" | "d1_encrypted" | "none" }> {
+  const fromEnv = String(envValue || "").trim();
+  if (fromEnv) return { key: fromEnv, source: "env" };
+  try {
+    const row = await env.DB
+      .prepare("SELECT value_hash FROM service_tokens WHERE token_type = ? ORDER BY created_at DESC LIMIT 1")
+      .bind(tokenType)
+      .first<{ value_hash: string }>();
+    if (row?.value_hash && env.ENCRYPTION_MASTER_KEY) {
+      const parsed = JSON.parse(row.value_hash) as { ciphertext: string; iv: string };
+      const dec = await decryptSecret(parsed.ciphertext, parsed.iv, env.ENCRYPTION_MASTER_KEY);
+      if (dec.trim()) return { key: dec.trim(), source: "d1_encrypted" };
+    }
+  } catch {
+    // ignore missing table/invalid cipher
+  }
+  return { key: "", source: "none" };
+}
+
+export async function loadImageWorkflowSettings(env: WorkerEnv): Promise<{
+  settings: ImageWorkflowSettings;
+  publicSettings: PublicImageWorkflowSettings;
+  keys: { unsplash: string; pexels: string; pixabay: string };
+}> {
+  let storedRaw: unknown = null;
+  try {
+    const row = await env.DB
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = ?")
+      .bind(IMAGE_SETTINGS_KV_KEY)
+      .first<{ value_json: string }>();
+    if (row?.value_json) storedRaw = JSON.parse(row.value_json);
+  } catch {
+    storedRaw = null;
+  }
+
+  let genEnableImages: boolean | undefined;
+  try {
+    const genRow = await env.DB
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+      .first<{ value_json: string }>();
+    if (genRow?.value_json) {
+      const parsedGen = JSON.parse(genRow.value_json) as { enableImages?: boolean };
+      if (typeof parsedGen.enableImages === "boolean") {
+        genEnableImages = parsedGen.enableImages;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const settings = normalizeImageSettings(storedRaw);
+  if (storedRaw === null && genEnableImages !== undefined) {
+    settings.enabled = genEnableImages;
+  }
+
+  const [unsplashRes, pexelsRes, pixabayRes] = await Promise.all([
+    resolveOptionalProviderKey(env, "image_provider_unsplash", env.UNSPLASH_ACCESS_KEY),
+    resolveOptionalProviderKey(env, "image_provider_pexels", env.PEXELS_API_KEY),
+    resolveOptionalProviderKey(env, "image_provider_pixabay", env.PIXABAY_API_KEY),
+  ]);
+
+  return {
+    settings,
+    publicSettings: {
+      ...settings,
+      hasUnsplashKey: Boolean(unsplashRes.key),
+      unsplashKeyMask: maskShortKey(unsplashRes.key),
+      unsplashKeySource: unsplashRes.source,
+      hasPexelsKey: Boolean(pexelsRes.key),
+      pexelsKeyMask: maskShortKey(pexelsRes.key),
+      pexelsKeySource: pexelsRes.source,
+      hasPixabayKey: Boolean(pixabayRes.key),
+      pixabayKeyMask: maskShortKey(pixabayRes.key),
+      pixabayKeySource: pixabayRes.source,
+    },
+    keys: {
+      unsplash: unsplashRes.key,
+      pexels: pexelsRes.key,
+      pixabay: pixabayRes.key,
+    },
+  };
+}
+
+export async function saveImageWorkflowSettings(
+  env: WorkerEnv,
+  rawSettings: Record<string, any>
+): Promise<ImageWorkflowSettings> {
+  const { settings: existing } = await loadImageWorkflowSettings(env);
+  const merged = normalizeImageSettings({
+    ...existing,
+    ...rawSettings,
+    providers: {
+      ...existing.providers,
+      ...(rawSettings.providers && typeof rawSettings.providers === "object" ? rawSettings.providers : {}),
+    },
+  });
+
+  await env.DB
+    .prepare(
+      `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+    )
+    .bind(IMAGE_SETTINGS_KV_KEY, JSON.stringify(merged))
+    .run();
+
+  const saveOrClearKey = async (
+    tokenType: "image_provider_unsplash" | "image_provider_pexels" | "image_provider_pixabay",
+    newKey: unknown,
+    clearFlag: unknown
+  ) => {
+    if (clearFlag === true) {
+      await env.DB.prepare("DELETE FROM service_tokens WHERE token_type = ?").bind(tokenType).run();
+      return;
+    }
+    if (typeof newKey === "string" && newKey.trim()) {
+      const enc = await encryptSecret(newKey.trim(), env.ENCRYPTION_MASTER_KEY || "");
+      await env.DB.prepare("DELETE FROM service_tokens WHERE token_type = ?").bind(tokenType).run();
+      await env.DB
+        .prepare("INSERT INTO service_tokens (id, token_type, value_hash, expires_at) VALUES (?, ?, ?, '2099-12-31T23:59:59Z')")
+        .bind(crypto.randomUUID(), tokenType, JSON.stringify(enc))
+        .run();
+    }
+  };
+
+  await Promise.all([
+    saveOrClearKey("image_provider_unsplash", rawSettings.unsplashAccessKey, rawSettings.clearUnsplashKey),
+    saveOrClearKey("image_provider_pexels", rawSettings.pexelsApiKey, rawSettings.clearPexelsKey),
+    saveOrClearKey("image_provider_pixabay", rawSettings.pixabayApiKey, rawSettings.clearPixabayKey),
+  ]);
+
+  return merged;
+}
+
+export async function loadImageUsageHistory(db: D1DatabaseLike): Promise<ImageUsageHistoryEntry[]> {
+  try {
+    const row = await db
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = ?")
+      .bind(IMAGE_HISTORY_KV_KEY)
+      .first<{ value_json: string }>();
+    if (!row?.value_json) return [];
+    const parsed = JSON.parse(row.value_json);
+    return Array.isArray(parsed) ? (parsed as ImageUsageHistoryEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function recordImageUsageHistory(
+  db: D1DatabaseLike,
+  entry: ImageUsageHistoryEntry
+): Promise<void> {
+  const history = await loadImageUsageHistory(db);
+  const filtered = history.filter(
+    (h) => !(h.jobId === entry.jobId && h.hashSha256 === entry.hashSha256)
+  );
+  filtered.unshift(entry);
+  const trimmed = filtered.slice(0, MAX_IMAGE_HISTORY_ITEMS);
+  await db
+    .prepare(
+      `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+    )
+    .bind(IMAGE_HISTORY_KV_KEY, JSON.stringify(trimmed))
+    .run();
+}
+
+export function normalizeUrlForComparison(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const normalizedPath = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}${normalizedPath}${u.search}`;
+  } catch {
+    return String(rawUrl || "").trim().toLowerCase();
+  }
+}
+
+function parseIpv4Parts(host: string): number[] | null {
+  const clean = host.replace(/^\[|\]$/g, "");
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return null;
+  const parts = clean.split(".").map((p) => Number(p));
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isDisallowedIpv4(parts: number[]): boolean {
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true; // 192.0.0.0/24, TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast + reserved + broadcast
+  return false;
+}
+
+function isDisallowedHostnameOrIp(hostname: string): boolean {
+  const h = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
+  if (!h) return true;
+
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".home.arpa") ||
+    h === "metadata" ||
+    h === "metadata.google.internal"
+  ) {
+    return true;
+  }
+
+  // Block integer / hex / octal IPv4 encodings (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
+  if (/^(0[0-7]+)(\.(0[0-7]+|\d+)){3}$/.test(h)) return true;
+
+  const ipv4 = parseIpv4Parts(h);
+  if (ipv4) {
+    return isDisallowedIpv4(ipv4);
+  }
+
+  // IPv6 bracketed or colon forms
+  if (h.includes(":") || h.startsWith("[")) {
+    const cleanV6 = h.replace(/^\[|\]$/g, "");
+    if (
+      cleanV6 === "::" ||
+      cleanV6 === "::1" ||
+      cleanV6.startsWith("fe80:") ||
+      cleanV6.startsWith("fe90:") ||
+      cleanV6.startsWith("fea0:") ||
+      cleanV6.startsWith("feb0:") ||
+      cleanV6.startsWith("fc") ||
+      cleanV6.startsWith("fd") ||
+      cleanV6.startsWith("ff") ||
+      cleanV6.includes("::ffff:")
+    ) {
+      return true;
+    }
+    // Check IPv4-mapped suffix like ::ffff:127.0.0.1
+    const lastColonIdx = cleanV6.lastIndexOf(":");
+    const tail = lastColonIdx >= 0 ? cleanV6.slice(lastColonIdx + 1) : "";
+    const mappedV4 = parseIpv4Parts(tail);
+    if (mappedV4 && isDisallowedIpv4(mappedV4)) {
+      return true;
+    }
+    // Block all literal IPv6 image origins unless explicitly public global unicast (even then 2001:db8:: is doc)
+    if (cleanV6.startsWith("2001:db8:")) return true;
+  }
+
+  return false;
+}
+
+export function isSafePublicHttpsUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; reason: string } {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return { ok: false, reason: "Empty URL" };
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, reason: "Malformed URL" };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: `Blocked non-HTTPS scheme (${parsed.protocol})` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "Blocked URL containing credentials" };
+  }
+  if (parsed.port && parsed.port !== "443") {
+    return { ok: false, reason: `Blocked non-443 port (${parsed.port})` };
+  }
+  if (isDisallowedHostnameOrIp(parsed.hostname)) {
+    return { ok: false, reason: `Blocked private or internal host (${parsed.hostname})` };
+  }
+  return { ok: true, url: parsed };
+}
+
+export function isAllowedCommercialLicense(rawLicense: string, licenseUrl?: string): boolean {
+  const lic = String(rawLicense || "").trim().toLowerCase();
+  const url = String(licenseUrl || "").trim().toLowerCase();
+  if (!lic && !url) return false;
+
+  const combined = `${lic} ${url}`;
+  if (
+    /\b(by-nc|by-nc-sa|by-nc-nd|nc|nd|non-?commercial|no-?deriv|fair[\s_-]*use|all rights reserved|editorial only|unknown|copyright)\b/i.test(
+      combined
+    ) ||
+    combined.includes("/by-nc") ||
+    combined.includes("/by-nd") ||
+    combined.includes("-nc-") ||
+    combined.includes("-nd-")
+  ) {
+    return false;
+  }
+
+  return (
+    lic === "cc0" ||
+    lic === "pdm" ||
+    lic === "pd" ||
+    lic === "by" ||
+    lic === "by-sa" ||
+    lic === "unsplash" ||
+    lic === "unsplash license" ||
+    lic === "pexels" ||
+    lic === "pexels license" ||
+    lic === "pixabay" ||
+    lic === "pixabay license" ||
+    /\b(public domain|cc0|cc[\s_-]*by([\s_-]*sa)?|creative commons attribution)\b/i.test(combined) ||
+    url.includes("/publicdomain/") ||
+    url.includes("/licenses/by/") ||
+    url.includes("/licenses/by-sa/")
+  );
+}
+
+export function buildImageSearchQueries(params: {
+  title: string;
+  categoryName?: string;
+  subcategory?: string;
+  angle?: string;
+  summary?: string;
+  headings?: string[];
+  tags?: string[];
+  seoKeywords?: string[];
+  references?: VerifiedReference[];
+  maxQueries?: number;
+}): string[] {
+  const maxQ = Math.min(6, Math.max(1, params.maxQueries || 4));
+  const persianSource = [
+    params.title,
+    params.categoryName,
+    params.subcategory,
+    params.angle,
+    params.summary,
+    ...(params.headings || []),
+    ...(params.tags || []),
+    ...(params.seoKeywords || []),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  const addQuery = (q: string) => {
+    const cleaned = q
+      .replace(/[^\w\s-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned.length < 5) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    queries.push(cleaned);
+  };
+
+  // 1. Mapped clinical dentistry terms from Persian title/headings/tags
+  for (const [re, mappedQueries] of PERSIAN_TO_ENGLISH_DENTAL_MAP) {
+    if (re.test(persianSource)) {
+      for (const mq of mappedQueries) {
+        addQuery(mq);
+      }
+    }
+  }
+
+  // 2. Meaningful English clinical words from tags/seoKeywords/title/references
+  const englishFreq = new Map<string, number>();
+  const refTitles = (params.references || [])
+    .slice(0, 5)
+    .map((r) => `${r.title} ${r.abstractSnippet || ""}`)
+    .join(" ");
+  const englishCorpus = `${persianSource} ${refTitles}`;
+  const tokens = englishCorpus.match(/[A-Za-z][A-Za-z0-9-]{2,}/g) || [];
+  for (const rawTok of tokens) {
+    const tok = rawTok.toLowerCase();
+    if (QUERY_STOPWORDS.has(tok) || /^\d+$/.test(tok) || tok.length > 26) continue;
+    englishFreq.set(tok, (englishFreq.get(tok) || 0) + 1);
+  }
+  const topClinicalTokens = Array.from(englishFreq.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([tok]) => tok);
+
+  if (topClinicalTokens.length >= 2) {
+    addQuery(`dental ${topClinicalTokens.slice(0, 3).join(" ")}`);
+  } else if (topClinicalTokens.length === 1) {
+    addQuery(`dental ${topClinicalTokens[0]} clinical`);
+  }
+
+  // 3. Fallback clinical dentistry anchor query
+  addQuery("dental clinical treatment tooth");
+  addQuery("dentistry oral health anatomy");
+
+  return queries.slice(0, maxQ);
+}
+
+export function scoreImageCandidate(
+  candidate: Omit<ImageCandidate, "relevanceScore">,
+  searchContext: {
+    queries: string[];
+    preferredMinWidth: number;
+    preferredMinHeight: number;
+    hardMinWidth: number;
+    hardMinHeight: number;
+  }
+): { accepted: boolean; score: number; rejectReason?: string } {
+  // 1. Safe HTTPS public URL check
+  const urlCheck = isSafePublicHttpsUrl(candidate.directUrl);
+  if (!urlCheck.ok) {
+    return { accepted: false, score: -100, rejectReason: urlCheck.reason };
+  }
+
+  // 2. License check
+  if (!isAllowedCommercialLicense(candidate.licenseCode, candidate.licenseUrl)) {
+    return {
+      accepted: false,
+      score: -100,
+      rejectReason: `Disallowed or unverified license (${candidate.licenseCode || "none"})`,
+    };
+  }
+
+  // 3. Disallow SVG / GIF / stock watermarks / UI icons
+  const lowerUrl = candidate.directUrl.toLowerCase();
+  const lowerTitle = String(candidate.title || "").toLowerCase();
+  const lowerMime = String(candidate.mimeType || "").toLowerCase();
+  const lowerTags = (candidate.tags || []).join(" ").toLowerCase();
+  const allText = `${lowerTitle} ${lowerUrl} ${lowerTags}`;
+
+  if (
+    lowerMime.includes("svg") ||
+    lowerMime.includes("gif") ||
+    lowerMime.includes("html") ||
+    /\.(svg|gif|bmp|ico|pdf|html)(\?|$)/i.test(lowerUrl)
+  ) {
+    return { accepted: false, score: -100, rejectReason: "Unsupported image format (SVG/GIF/HTML)" };
+  }
+
+  for (const banned of BANNED_STOCK_OR_UI_TOKENS) {
+    if (allText.includes(banned)) {
+      return { accepted: false, score: -100, rejectReason: `Contains banned watermark/non-photo marker (${banned})` };
+    }
+  }
+
+  // 4. Dimension & aspect constraints (when provider returns dimensions)
+  const w = Number(candidate.width || 0);
+  const h = Number(candidate.height || 0);
+  if (w > 0 && h > 0) {
+    if (w < searchContext.hardMinWidth || h < searchContext.hardMinHeight) {
+      return { accepted: false, score: -50, rejectReason: `Below minimum dimensions (${w}x${h})` };
+    }
+    const ratio = w / h;
+    if (ratio < 0.9 || ratio > 3.2) {
+      return { accepted: false, score: -40, rejectReason: `Unsuitable aspect ratio (${ratio.toFixed(2)})` };
+    }
+  }
+
+  // 5. Semantic relevance scoring
+  let score = 0;
+  const queryTerms = new Set(
+    searchContext.queries
+      .join(" ")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !QUERY_STOPWORDS.has(t))
+  );
+
+  let matchedQueryTokens = 0;
+  for (const term of queryTerms) {
+    if (allText.includes(term)) {
+      matchedQueryTokens++;
+      score += 18;
+    }
+  }
+
+  let matchedDentalDomain = 0;
+  for (const dkw of DENTAL_DOMAIN_KEYWORDS) {
+    if (allText.includes(dkw)) {
+      matchedDentalDomain++;
+      score += 12;
+    }
+  }
+
+  // Require at least one clinical/dental/query anchor so totally unrelated photos never slip through
+  if (matchedQueryTokens === 0 && matchedDentalDomain === 0) {
+    return { accepted: false, score: -20, rejectReason: "Lacks dental/clinical relevance in title or tags" };
+  }
+
+  // Penalize generic portrait / office lifestyle fluff
+  for (const fluff of OFF_TOPIC_PORTRAIT_TOKENS) {
+    if (allText.includes(fluff)) {
+      score -= 35;
+    }
+  }
+
+  // Resolution & landscape bonuses
+  if (w >= searchContext.preferredMinWidth && h >= searchContext.preferredMinHeight) {
+    score += 20;
+  }
+  if (w > 0 && h > 0) {
+    const ratio = w / h;
+    if (ratio >= 1.25 && ratio <= 2.1) score += 15;
+    else if (ratio > 1.0) score += 6;
+  }
+
+  if (score <= 0) {
+    return { accepted: false, score, rejectReason: "Candidate relevance score too low after penalties" };
+  }
+
+  return { accepted: true, score };
+}
+
+export async function searchOpenverseCandidates(
+  query: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Omit<ImageCandidate, "relevanceScore">[]> {
+  const url = new URL("https://api.openverse.org/v1/images/");
+  url.searchParams.set("q", query);
+  url.searchParams.set("license_type", "commercial");
+  url.searchParams.set("page_size", "15");
+  url.searchParams.set("aspect_ratio", "wide");
+  url.searchParams.set("size", "large,medium");
+  url.searchParams.set("mature", "false");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": DENTALFY_BOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as { results?: Array<Record<string, any>> } | null;
+    if (!data || !Array.isArray(data.results)) return [];
+
+    return data.results
+      .filter((r) => typeof r?.url === "string" && r.url.startsWith("https://"))
+      .map((r) => ({
+        provider: "openverse" as const,
+        id: String(r.id || r.url),
+        title: String(r.title || query),
+        directUrl: String(r.url),
+        landingUrl: typeof r.foreign_landing_url === "string" ? r.foreign_landing_url : undefined,
+        width: Number(r.width || 0) || undefined,
+        height: Number(r.height || 0) || undefined,
+        mimeType: typeof r.filetype === "string" ? `image/${r.filetype.replace(/^\./, "")}` : undefined,
+        sizeBytes: Number(r.filesize || 0) || undefined,
+        licenseCode: String(r.license || "").toUpperCase(),
+        licenseUrl: typeof r.license_url === "string" ? r.license_url : undefined,
+        creator: typeof r.creator === "string" ? r.creator : undefined,
+        creatorUrl: typeof r.creator_url === "string" ? r.creator_url : undefined,
+        tags: Array.isArray(r.tags)
+          ? r.tags.map((t: any) => String(t?.name || t || "")).filter(Boolean)
+          : [],
+        queryUsed: query,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function searchWikimediaCandidates(
+  query: string,
+  maxDownloadBytes: number,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Omit<ImageCandidate, "relevanceScore">[]> {
+  const url = new URL("https://commons.wikimedia.org/w/api.php");
+  url.searchParams.set("action", "query");
+  url.searchParams.set("format", "json");
+  url.searchParams.set("generator", "search");
+  url.searchParams.set("gsrnamespace", "6");
+  url.searchParams.set("gsrsearch", `${query} filetype:bitmap`);
+  url.searchParams.set("gsrlimit", "15");
+  url.searchParams.set("prop", "imageinfo");
+  url.searchParams.set("iiprop", "url|size|mime|extmetadata");
+  url.searchParams.set("iiurlwidth", "1600");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": DENTALFY_BOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as { query?: { pages?: Record<string, any> } } | null;
+    const pages = data?.query?.pages;
+    if (!pages || typeof pages !== "object") return [];
+
+    const out: Omit<ImageCandidate, "relevanceScore">[] = [];
+    for (const page of Object.values(pages)) {
+      const ii = Array.isArray(page?.imageinfo) ? page.imageinfo[0] : null;
+      if (!ii || typeof ii.url !== "string") continue;
+      const ext = ii.extmetadata || {};
+      const licenseShort = String(ext.LicenseShortName?.value || "").replace(/<[^>]+>/g, "").trim();
+      const licenseUrl = String(ext.LicenseUrl?.value || "").replace(/<[^>]+>/g, "").trim();
+      const artist = String(ext.Artist?.value || "").replace(/<[^>]+>/g, "").trim();
+      const desc = String(ext.ImageDescription?.value || "").replace(/<[^>]+>/g, "").trim();
+      const origSize = Number(ii.size || 0);
+
+      // Prefer original direct URL if within maxDownloadBytes; otherwise use 1600px JPEG/PNG thumburl if available
+      const useThumb = origSize > maxDownloadBytes && typeof ii.thumburl === "string" && ii.thumburl.startsWith("https://");
+      const chosenUrl = useThumb ? String(ii.thumburl) : String(ii.url);
+      const chosenW = useThumb ? Number(ii.thumbwidth || ii.width || 0) : Number(ii.width || 0);
+      const chosenH = useThumb ? Number(ii.thumbheight || ii.height || 0) : Number(ii.height || 0);
+      const titleClean = String(page.title || "")
+        .replace(/^File:/i, "")
+        .replace(/\.[a-z0-9]+$/i, "")
+        .replace(/[_-]+/g, " ");
+
+      out.push({
+        provider: "wikimedia",
+        id: String(page.pageid || chosenUrl),
+        title: desc ? `${titleClean} ${desc.slice(0, 140)}` : titleClean,
+        directUrl: chosenUrl,
+        fallbackUrl: typeof ii.thumburl === "string" ? ii.thumburl : undefined,
+        landingUrl: typeof ii.descriptionurl === "string" ? ii.descriptionurl : undefined,
+        width: chosenW || undefined,
+        height: chosenH || undefined,
+        mimeType: typeof ii.mime === "string" ? ii.mime : undefined,
+        sizeBytes: useThumb ? undefined : origSize || undefined,
+        licenseCode: licenseShort,
+        licenseUrl: licenseUrl || undefined,
+        creator: artist || undefined,
+        tags: titleClean.split(/\s+/).filter(Boolean),
+        queryUsed: query,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function searchUnsplashCandidates(
+  query: string,
+  accessKey: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Omit<ImageCandidate, "relevanceScore">[]> {
+  if (!accessKey) return [];
+  const url = new URL("https://api.unsplash.com/search/photos");
+  url.searchParams.set("query", query);
+  url.searchParams.set("orientation", "landscape");
+  url.searchParams.set("per_page", "10");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Client-ID ${accessKey}`,
+        "User-Agent": DENTALFY_BOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as { results?: Array<Record<string, any>> } | null;
+    if (!data || !Array.isArray(data.results)) return [];
+    return data.results
+      .filter((r) => typeof r?.urls?.regular === "string")
+      .map((r) => ({
+        provider: "unsplash" as const,
+        id: String(r.id || r.urls.regular),
+        title: String(r.alt_description || r.description || query),
+        directUrl: String(r.urls.regular),
+        landingUrl: typeof r.links?.html === "string" ? r.links.html : undefined,
+        width: Number(r.width || 0) || undefined,
+        height: Number(r.height || 0) || undefined,
+        mimeType: "image/jpeg",
+        licenseCode: "Unsplash License",
+        licenseUrl: "https://unsplash.com/license",
+        creator: typeof r.user?.name === "string" ? r.user.name : undefined,
+        creatorUrl: typeof r.user?.links?.html === "string" ? r.user.links.html : undefined,
+        tags: Array.isArray(r.tags) ? r.tags.map((t: any) => String(t?.title || "")).filter(Boolean) : [],
+        queryUsed: query,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function searchPexelsCandidates(
+  query: string,
+  apiKey: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Omit<ImageCandidate, "relevanceScore">[]> {
+  if (!apiKey) return [];
+  const url = new URL("https://api.pexels.com/v1/search");
+  url.searchParams.set("query", query);
+  url.searchParams.set("orientation", "landscape");
+  url.searchParams.set("per_page", "10");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: apiKey,
+        "User-Agent": DENTALFY_BOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as { photos?: Array<Record<string, any>> } | null;
+    if (!data || !Array.isArray(data.photos)) return [];
+    return data.photos
+      .filter((r) => typeof r?.src?.large2x === "string" || typeof r?.src?.large === "string")
+      .map((r) => ({
+        provider: "pexels" as const,
+        id: String(r.id || r.url),
+        title: String(r.alt || query),
+        directUrl: String(r.src.large2x || r.src.large),
+        landingUrl: typeof r.url === "string" ? r.url : undefined,
+        width: Number(r.width || 0) || undefined,
+        height: Number(r.height || 0) || undefined,
+        mimeType: "image/jpeg",
+        licenseCode: "Pexels License",
+        licenseUrl: "https://www.pexels.com/license/",
+        creator: typeof r.photographer === "string" ? r.photographer : undefined,
+        creatorUrl: typeof r.photographer_url === "string" ? r.photographer_url : undefined,
+        queryUsed: query,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function searchPixabayCandidates(
+  query: string,
+  apiKey: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<Omit<ImageCandidate, "relevanceScore">[]> {
+  if (!apiKey) return [];
+  const url = new URL("https://pixabay.com/api/");
+  url.searchParams.set("key", apiKey);
+  url.searchParams.set("q", query);
+  url.searchParams.set("image_type", "photo");
+  url.searchParams.set("orientation", "horizontal");
+  url.searchParams.set("safesearch", "true");
+  url.searchParams.set("per_page", "10");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": DENTALFY_BOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as { hits?: Array<Record<string, any>> } | null;
+    if (!data || !Array.isArray(data.hits)) return [];
+    return data.hits
+      .filter((r) => typeof r?.largeImageURL === "string")
+      .map((r) => ({
+        provider: "pixabay" as const,
+        id: String(r.id || r.largeImageURL),
+        title: String(r.tags || query),
+        directUrl: String(r.largeImageURL),
+        landingUrl: typeof r.pageURL === "string" ? r.pageURL : undefined,
+        width: Number(r.imageWidth || 0) || undefined,
+        height: Number(r.imageHeight || 0) || undefined,
+        mimeType: "image/jpeg",
+        licenseCode: "Pixabay License",
+        licenseUrl: "https://pixabay.com/service/license-summary/",
+        creator: typeof r.user === "string" ? r.user : undefined,
+        tags: typeof r.tags === "string" ? r.tags.split(",").map((s: string) => s.trim()).filter(Boolean) : [],
+        queryUsed: query,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function readUint16BE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] << 8) | bytes[offset + 1];
+}
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset] | (bytes[offset + 1] << 8);
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+}
+
+function parsePngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+  // Verify PNG signature 89 50 4E 47 0D 0A 1A 0A + IHDR
+  if (
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return null;
+  }
+  const chunkType = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  if (chunkType !== "IHDR") return null;
+  const width = readUint32BE(bytes, 16);
+  const height = readUint32BE(bytes, 20);
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
+}
+
+function parseJpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 3 < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      offset++;
+      continue;
+    }
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++];
+    // Standalone markers without length
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      continue;
+    }
+    if (offset + 1 >= bytes.length) break;
+    const segLen = readUint16BE(bytes, offset);
+    if (segLen < 2) break;
+    // Start of Frame markers (baseline, extended sequential, progressive, lossless)
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && offset + 6 < bytes.length) {
+      const height = readUint16BE(bytes, offset + 3);
+      const width = readUint16BE(bytes, offset + 5);
+      if (width > 0 && height > 0) return { width, height };
+      return null;
+    }
+    offset += segLen;
+  }
+  return null;
+}
+
+function parseWebpDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 30) return null;
+  const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  const webp = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  if (riff !== "RIFF" || webp !== "WEBP") return null;
+
+  const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  if (chunk === "VP8 " && bytes.length >= 30) {
+    // Keyframe start code 9D 01 2A at byte 23
+    if (bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = readUint16LE(bytes, 26) & 0x3fff;
+      const height = readUint16LE(bytes, 28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  } else if (chunk === "VP8L" && bytes.length >= 25) {
+    if (bytes[20] === 0x2f) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  } else if (chunk === "VP8X" && bytes.length >= 30) {
+    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    if (width > 0 && height > 0) return { width, height };
+  }
+  return null;
+}
+
+export async function inspectImageBinary(
+  bytes: Uint8Array,
+  options: {
+    hardMinWidth: number;
+    hardMinHeight: number;
+    titleHint?: string;
+  }
+): Promise<{ ok: true; data: ValidatedImageBinary } | { ok: false; error: string }> {
+  if (!bytes || bytes.length === 0) {
+    return { ok: false, error: "Downloaded file is empty (0 bytes)" };
+  }
+
+  // Reject HTML / SVG / XML / JS masquerading as an image before size check
+  const headText = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes.subarray(0, Math.min(512, bytes.length)))
+    .trimStart()
+    .toLowerCase();
+  if (
+    headText.startsWith("<html") ||
+    headText.startsWith("<!doctype") ||
+    headText.startsWith("<svg") ||
+    headText.startsWith("<?xml") ||
+    headText.startsWith("<script") ||
+    headText.startsWith("{")
+  ) {
+    return { ok: false, error: "Downloaded payload is HTML/XML/SVG/JSON text instead of binary image" };
+  }
+
+  if (bytes.length < 256) {
+    return { ok: false, error: `Downloaded file too small (${bytes.length} bytes)` };
+  }
+
+  let mimeType: "image/jpeg" | "image/png" | "image/webp" | null = null;
+  let extension: "jpg" | "png" | "webp" | null = null;
+  let dims: { width: number; height: number } | null = null;
+
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    mimeType = "image/jpeg";
+    extension = "jpg";
+    dims = parseJpegDimensions(bytes);
+  } else if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    mimeType = "image/png";
+    extension = "png";
+    dims = parsePngDimensions(bytes);
+  } else if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    mimeType = "image/webp";
+    extension = "webp";
+    dims = parseWebpDimensions(bytes);
+  } else {
+    return { ok: false, error: "Unsupported or corrupted image signature (expected JPEG, PNG, or WebP)" };
+  }
+
+  if (!dims) {
+    return { ok: false, error: `Could not read valid ${mimeType} dimensions from image header` };
+  }
+
+  if (dims.width < options.hardMinWidth || dims.height < options.hardMinHeight) {
+    return {
+      ok: false,
+      error: `Image dimensions ${dims.width}x${dims.height} below minimum ${options.hardMinWidth}x${options.hardMinHeight}`,
+    };
+  }
+  if (dims.height > dims.width * 1.15) {
+    return {
+      ok: false,
+      error: `Image orientation unsuitable for article cover (${dims.width}x${dims.height})`,
+    };
+  }
+
+  const sha256 = await sha256Hex(bytes);
+  const safeSlug = String(options.titleHint || "dental-article")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "dental-article";
+
+  return {
+    ok: true,
+    data: {
+      bytes,
+      mimeType,
+      extension,
+      width: dims.width,
+      height: dims.height,
+      sizeBytes: bytes.length,
+      sha256,
+      fileName: `dentalfy-${safeSlug}-${sha256.slice(0, 8)}.${extension}`,
+    },
+  };
+}
+
+async function readResponseBytesWithCap(
+  res: Response,
+  maxBytes: number
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; error: string }> {
+  const lenHeader = res.headers.get("content-length");
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, error: `Content-Length ${declared} exceeds max limit ${maxBytes} bytes` };
+    }
+  }
+
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      return { ok: false, error: `Downloaded file exceeds max limit ${maxBytes} bytes` };
+    }
+    return { ok: true, bytes: new Uint8Array(ab) };
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel("Exceeded maxDownloadBytes").catch(() => {});
+          return { ok: false, error: `Streamed image exceeded max limit ${maxBytes} bytes` };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (err: any) {
+    return { ok: false, error: redactSensitiveString(String(err?.message || "Failed reading image stream")) };
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: out };
+}
+
+export async function downloadAndValidateImageBinary(
+  imageUrl: string,
+  options: {
+    maxDownloadBytes: number;
+    hardMinWidth: number;
+    hardMinHeight: number;
+    titleHint?: string;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+  }
+): Promise<{ ok: true; data: ValidatedImageBinary; finalUrl: string } | { ok: false; error: string }> {
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  let currentUrl = imageUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const urlCheck = isSafePublicHttpsUrl(currentUrl);
+    if (!urlCheck.ok) {
+      return { ok: false, error: urlCheck.reason };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs || 15_000);
+    let res: Response;
+    try {
+      res = await fetchFn(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          Accept: "image/webp,image/png,image/jpeg,image/*;q=0.8",
+          "User-Agent": DENTALFY_BOT_USER_AGENT,
+        },
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      clearTimeout(timer);
+      const msg = redactSensitiveString(String(err?.message || err || "Image download failed"));
+      return { ok: false, error: msg };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      clearTimeout(timer);
+      const loc = res.headers.get("location");
+      if (!loc) {
+        return { ok: false, error: `Redirect HTTP ${res.status} missing Location header` };
+      }
+      if (hop === MAX_REDIRECT_HOPS) {
+        return { ok: false, error: "Too many redirects while downloading image" };
+      }
+      try {
+        currentUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return { ok: false, error: "Invalid redirect Location URL" };
+      }
+      continue;
+    }
+
+    if (!res.ok) {
+      clearTimeout(timer);
+      return { ok: false, error: `Image server returned HTTP ${res.status}` };
+    }
+
+    const ct = String(res.headers.get("content-type") || "").toLowerCase();
+    if (
+      ct &&
+      (ct.includes("text/html") ||
+        ct.includes("application/xhtml") ||
+        ct.includes("image/svg") ||
+        ct.includes("text/xml") ||
+        ct.includes("application/xml") ||
+        ct.includes("application/javascript") ||
+        ct.includes("application/json") ||
+        ct.includes("text/plain"))
+    ) {
+      clearTimeout(timer);
+      return { ok: false, error: `Rejected non-raster Content-Type: ${ct}` };
+    }
+
+    const readRes = await readResponseBytesWithCap(res, options.maxDownloadBytes);
+    clearTimeout(timer);
+    if (!readRes.ok) {
+      return { ok: false, error: readRes.error };
+    }
+
+    const inspected = await inspectImageBinary(readRes.bytes, {
+      hardMinWidth: options.hardMinWidth,
+      hardMinHeight: options.hardMinHeight,
+      titleHint: options.titleHint,
+    });
+    if (!inspected.ok) {
+      return { ok: false, error: inspected.error };
+    }
+
+    return { ok: true, data: inspected.data, finalUrl: currentUrl };
+  }
+
+  return { ok: false, error: "Exceeded redirect hop limit" };
+}
+
+function formatAttributionNote(candidate: ImageCandidate): string {
+  const parts: string[] = [];
+  if (candidate.creator) parts.push(`Image credit: ${candidate.creator}`);
+  if (candidate.licenseCode) parts.push(`License: ${candidate.licenseCode}`);
+  if (candidate.provider) parts.push(`Source: ${candidate.provider}`);
+  return parts.join(" · ");
+}
+
+export async function acquireAndUploadFeaturedImage(params: {
+  env: WorkerEnv;
+  jobId: string;
+  title: string;
+  categoryName?: string;
+  subcategory?: string;
+  angle?: string;
+  summary?: string;
+  headings?: string[];
+  tags?: string[];
+  seoKeywords?: string[];
+  references?: VerifiedReference[];
+  enableImages?: boolean;
+  onHeartbeat?: () => Promise<void>;
+  externalFetchFn?: typeof fetch;
+}): Promise<ImageWorkflowResult> {
+  const startMs = Date.now();
+  const db = params.env.DB;
+  const externalFetch = params.externalFetchFn || globalThis.fetch;
+
+  const { settings, keys } = await loadImageWorkflowSettings(params.env);
+  const enabled = params.enableImages !== false && settings.enabled;
+  if (!enabled) {
+    return {
+      status: "disabled",
+      enabled: false,
+      queriesUsed: [],
+      candidatesFound: 0,
+      candidatesEvaluated: 0,
+      dentalfyUrl: "",
+      attempts: 0,
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  const queries = buildImageSearchQueries({
+    title: params.title,
+    categoryName: params.categoryName,
+    subcategory: params.subcategory,
+    angle: params.angle,
+    summary: params.summary,
+    headings: params.headings,
+    tags: params.tags,
+    seoKeywords: params.seoKeywords,
+    references: params.references,
+    maxQueries: settings.maxSearchQueries,
+  });
+
+  await recordActivityLog(db, {
+    severity: "INFO",
+    category: "image",
+    action: "image_search_started",
+    description: `جستجوی تصویر شاخص مرتبط برای مقاله «${params.title}» آغاز شد.`,
+    status: "info",
+    jobId: params.jobId,
+    details: { queries },
+  }).catch(() => {});
+
+  const [history, dentalfyMedia, dentalfyBaseUrl] = await Promise.all([
+    loadImageUsageHistory(db),
+    fetchDentalfyMediaLibrary(params.env).catch(() => []),
+    resolveDentalfyBaseUrl(params.env),
+  ]);
+
+  // If this exact job already has a recorded uploaded Dentalfy image (e.g., retry during submission), reuse it cleanly
+  const sameJobHistory = history.find((h) => h.jobId === params.jobId && h.dentalfyUrl);
+  if (sameJobHistory) {
+    const urlCheck = validateUploadedDentalfyMediaUrl(sameJobHistory.dentalfyUrl, dentalfyBaseUrl, sameJobHistory.sourceUrl);
+    if (urlCheck.ok) {
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "image",
+        action: "image_reused_existing",
+        description: `تصویر شاخص قبلاً برای این کار در دنتالفای آپلود شده است و بدون تکرار استفاده می‌شود.`,
+        status: "info",
+        jobId: params.jobId,
+        details: {
+          dentalfyMediaId: sameJobHistory.dentalfyMediaId,
+          dentalfyUrl: urlCheck.resolvedUrl,
+          sha256: sameJobHistory.hashSha256,
+        },
+      }).catch(() => {});
+
+      return {
+        status: "reused_existing",
+        enabled: true,
+        queriesUsed: queries,
+        candidatesFound: 0,
+        candidatesEvaluated: 0,
+        selectedProvider: sameJobHistory.sourceProvider,
+        selectedSourceUrl: sameJobHistory.sourceUrl,
+        selectedSourceId: sameJobHistory.sourceId,
+        dentalfyUrl: urlCheck.resolvedUrl,
+        dentalfyMediaId: sameJobHistory.dentalfyMediaId,
+        sha256: sameJobHistory.hashSha256,
+        altText: params.title,
+        attempts: 0,
+        durationMs: Date.now() - startMs,
+      };
+    }
+  }
+
+  const usedSourceUrls = new Set(history.map((h) => normalizeUrlForComparison(h.sourceUrl)));
+  const usedSourceIds = new Set(history.map((h) => `${h.sourceProvider}:${h.sourceId}`));
+  const usedHashesByOtherJobs = new Map<string, ImageUsageHistoryEntry>();
+  for (const h of history) {
+    if (h.jobId !== params.jobId && h.hashSha256) {
+      usedHashesByOtherJobs.set(h.hashSha256, h);
+    }
+  }
+  const existingMediaTitleMarkers = new Set(
+    dentalfyMedia.map((m) => String(m.title || "").toLowerCase()).filter(Boolean)
+  );
+
+  // Search enabled providers across prioritized queries
+  const rawPool: Omit<ImageCandidate, "relevanceScore">[] = [];
+  for (const q of queries) {
+    if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+    const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
+    if (settings.providers.openverse) {
+      searches.push(searchOpenverseCandidates(q, externalFetch));
+    }
+    if (settings.providers.wikimedia) {
+      searches.push(searchWikimediaCandidates(q, settings.maxDownloadBytes, externalFetch));
+    }
+    if (settings.providers.unsplash && keys.unsplash) {
+      searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
+    }
+    if (settings.providers.pexels && keys.pexels) {
+      searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
+    }
+    if (settings.providers.pixabay && keys.pixabay) {
+      searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
+    }
+    const batch = await Promise.all(searches);
+    for (const items of batch) {
+      rawPool.push(...items);
+    }
+    if (rawPool.length >= 24) break;
+  }
+
+  // Filter, score, and deduplicate candidates
+  const seenCandidateUrl = new Set<string>();
+  const scoredCandidates: ImageCandidate[] = [];
+  for (const cand of rawPool) {
+    const normUrl = normalizeUrlForComparison(cand.directUrl);
+    if (!normUrl || seenCandidateUrl.has(normUrl)) continue;
+    seenCandidateUrl.add(normUrl);
+
+    if (usedSourceUrls.has(normUrl) || usedSourceIds.has(`${cand.provider}:${cand.id}`)) {
+      continue;
+    }
+
+    const scored = scoreImageCandidate(cand, {
+      queries,
+      preferredMinWidth: settings.preferredMinWidth,
+      preferredMinHeight: settings.preferredMinHeight,
+      hardMinWidth: settings.hardMinWidth,
+      hardMinHeight: settings.hardMinHeight,
+    });
+    if (!scored.accepted) continue;
+    scoredCandidates.push({ ...cand, relevanceScore: scored.score });
+  }
+
+  scoredCandidates.sort((a, b) => b.relevanceScore - a.relevanceScore);
+  const topCandidates = scoredCandidates.slice(0, settings.maxCandidatesToEvaluate);
+
+  if (topCandidates.length === 0) {
+    const errMsg = "تصویر معتبر و مرتبط با مجوز آزاد از منابع اینترنتی یافت نشد.";
+    await recordActivityLog(db, {
+      severity: "WARNING",
+      category: "image",
+      action: "image_not_found",
+      description: errMsg,
+      status: "warning",
+      jobId: params.jobId,
+      errorCode: "IMAGE_NOT_FOUND",
+      durationMs: Date.now() - startMs,
+      details: { queries, rawCount: rawPool.length },
+    }).catch(() => {});
+
+    return {
+      status: "not_found",
+      enabled: true,
+      queriesUsed: queries,
+      candidatesFound: rawPool.length,
+      candidatesEvaluated: 0,
+      dentalfyUrl: "",
+      attempts: 0,
+      durationMs: Date.now() - startMs,
+      errorCode: "IMAGE_NOT_FOUND",
+      errorMessage: errMsg,
+    };
+  }
+
+  let evaluatedCount = 0;
+  let lastErrorCode = "IMAGE_WORKFLOW_FAILED";
+  let lastErrorMessage = "دانلود یا آپلود تصویر ناموفق بود.";
+  let totalUploadAttempts = 0;
+
+  for (const candidate of topCandidates) {
+    if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+    evaluatedCount++;
+
+    const dlRes = await downloadAndValidateImageBinary(candidate.directUrl, {
+      maxDownloadBytes: settings.maxDownloadBytes,
+      hardMinWidth: settings.hardMinWidth,
+      hardMinHeight: settings.hardMinHeight,
+      titleHint: candidate.queryUsed || candidate.title,
+      fetchFn: externalFetch,
+    });
+
+    if (!dlRes.ok) {
+      lastErrorCode = "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
+      lastErrorMessage = dlRes.error;
+      continue;
+    }
+
+    const bin = dlRes.data;
+    // Duplicate binary hash protection across articles
+    if (usedHashesByOtherJobs.has(bin.sha256) || existingMediaTitleMarkers.has(bin.fileName.toLowerCase())) {
+      lastErrorCode = "IMAGE_DUPLICATE_HASH";
+      lastErrorMessage = "تصویر دانلودشده قبلاً در مقاله دیگری استفاده شده است.";
+      continue;
+    }
+
+    await recordActivityLog(db, {
+      severity: "INFO",
+      category: "image",
+      action: "image_downloaded_and_validated",
+      description: `تصویر معتبر (${bin.mimeType}, ${bin.width}x${bin.height}, ${bin.sizeBytes} بایت) از ${candidate.provider} دریافت و بررسی شد.`,
+      status: "info",
+      jobId: params.jobId,
+      details: {
+        provider: candidate.provider,
+        license: candidate.licenseCode,
+        width: bin.width,
+        height: bin.height,
+        mimeType: bin.mimeType,
+        sizeBytes: bin.sizeBytes,
+        sha256: bin.sha256,
+      },
+    }).catch(() => {});
+
+    // Upload validated image to Dentalfy via existing author session with bounded retries
+    let uploadOutcome:
+      | { ok: true; mediaId: string; url: string }
+      | { ok: false; code: string; message: string } = {
+      ok: false,
+      code: "IMAGE_UPLOAD_FAILED",
+      message: "آپلود تصویر به دنتالفای انجام نشد",
+    };
+
+    const maxTries = 1 + Math.max(0, settings.maxImageRetries);
+    for (let attempt = 1; attempt <= maxTries; attempt++) {
+      totalUploadAttempts++;
+      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+      try {
+        const uploaded = await uploadDentalfyMedia(params.env, {
+          bytes: bin.bytes,
+          mimeType: bin.mimeType,
+          fileName: bin.fileName,
+          title: `${params.title.slice(0, 120)} [${bin.sha256.slice(0, 8)}]`,
+          sourceImageUrl: candidate.directUrl,
+          jobId: params.jobId,
+        });
+        uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
+        break;
+      } catch (err: any) {
+        const errCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
+        const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+        uploadOutcome = { ok: false, code: errCode, message: errMsg };
+        // Non-retryable client auth/validation errors stop immediately
+        if (err?.code === "unauthorized" || err?.code === "forbidden" || err?.code === "validation") {
+          break;
+        }
+      }
+    }
+
+    if (!uploadOutcome.ok) {
+      lastErrorCode = uploadOutcome.code;
+      lastErrorMessage = uploadOutcome.message;
+      // If Dentalfy upload endpoint rejected due to auth or availability, do not keep spamming other candidates
+      if (uploadOutcome.code.includes("UNAUTHORIZED") || uploadOutcome.code.includes("FORBIDDEN")) {
+        break;
+      }
+      continue;
+    }
+
+    const attributionNote = formatAttributionNote(candidate);
+    const altText = settings.includeAttributionNote && attributionNote
+      ? `${params.title} (${attributionNote})`
+      : params.title;
+
+    await recordImageUsageHistory(db, {
+      hashSha256: bin.sha256,
+      sourceUrl: candidate.directUrl,
+      sourceId: candidate.id,
+      sourceProvider: candidate.provider,
+      dentalfyMediaId: uploadOutcome.mediaId,
+      dentalfyUrl: uploadOutcome.url,
+      title: bin.fileName,
+      jobId: params.jobId,
+      usedAt: new Date().toISOString(),
+    }).catch(() => {});
+
+    await recordActivityLog(db, {
+      severity: "SUCCESS",
+      category: "image",
+      action: "image_uploaded_to_dentalfy",
+      description: `تصویر شاخص با موفقیت در دنتالفای آپلود شد (${candidate.provider} · ${bin.width}x${bin.height}).`,
+      status: "success",
+      jobId: params.jobId,
+      durationMs: Date.now() - startMs,
+      details: {
+        provider: candidate.provider,
+        dentalfyMediaId: uploadOutcome.mediaId,
+        dentalfyUrl: uploadOutcome.url,
+        license: candidate.licenseCode,
+        width: bin.width,
+        height: bin.height,
+        sha256: bin.sha256,
+        attempts: totalUploadAttempts,
+      },
+    }).catch(() => {});
+
+    return {
+      status: "uploaded",
+      enabled: true,
+      queriesUsed: queries,
+      candidatesFound: rawPool.length,
+      candidatesEvaluated: evaluatedCount,
+      selectedProvider: candidate.provider,
+      selectedSourceUrl: candidate.directUrl,
+      selectedSourceId: candidate.id,
+      dentalfyUrl: uploadOutcome.url,
+      dentalfyMediaId: uploadOutcome.mediaId,
+      width: bin.width,
+      height: bin.height,
+      mimeType: bin.mimeType,
+      sizeBytes: bin.sizeBytes,
+      sha256: bin.sha256,
+      license: {
+        code: candidate.licenseCode,
+        url: candidate.licenseUrl,
+        creator: candidate.creator,
+        landingUrl: candidate.landingUrl,
+      },
+      altText,
+      attributionNote: attributionNote || undefined,
+      attempts: totalUploadAttempts,
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  await recordActivityLog(db, {
+    severity: "ERROR",
+    category: "image",
+    action: "image_workflow_failed",
+    description: `انتخاب یا آپلود تصویر شاخص ناموفق بود: ${lastErrorMessage}`,
+    status: "failed",
+    jobId: params.jobId,
+    errorCode: lastErrorCode,
+    durationMs: Date.now() - startMs,
+    details: {
+      queries,
+      candidatesFound: rawPool.length,
+      candidatesEvaluated: evaluatedCount,
+      attempts: totalUploadAttempts,
+    },
+  }).catch(() => {});
+
+  return {
+    status: "failed",
+    enabled: true,
+    queriesUsed: queries,
+    candidatesFound: rawPool.length,
+    candidatesEvaluated: evaluatedCount,
+    dentalfyUrl: "",
+    attempts: totalUploadAttempts,
+    durationMs: Date.now() - startMs,
+    errorCode: lastErrorCode,
+    errorMessage: lastErrorMessage,
+  };
+}

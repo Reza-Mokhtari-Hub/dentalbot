@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Eye,
   FileSearch,
+  Image as ImageIcon,
   Key,
   ListChecks,
   LogOut,
@@ -1663,6 +1664,67 @@ export function JobsAndReportsModule({
                         </div>
                       ))}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {selectedJobDetail.job?.imageWorkflow && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      وضعیت تصویر شاخص مقاله
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        selectedJobDetail.job.imageWorkflow.status === "uploaded" ||
+                        selectedJobDetail.job.imageWorkflow.status === "reused_existing"
+                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          : selectedJobDetail.job.imageWorkflow.status === "disabled"
+                          ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                          : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                      }`}
+                    >
+                      {selectedJobDetail.job.imageWorkflow.status === "uploaded"
+                        ? "آپلود و متصل به مقاله"
+                        : selectedJobDetail.job.imageWorkflow.status === "reused_existing"
+                        ? "استفاده مجدد از رسانه دنتالفای"
+                        : selectedJobDetail.job.imageWorkflow.status === "disabled"
+                        ? "غیرفعال"
+                        : selectedJobDetail.job.imageWorkflow.status === "not_found"
+                        ? "تصویر مناسب یافت نشد"
+                        : "خطا در تهیه/آپلود تصویر"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                    {selectedJobDetail.job.imageWorkflow.selectedProvider && (
+                      <span>منبع: {selectedJobDetail.job.imageWorkflow.selectedProvider}</span>
+                    )}
+                    {selectedJobDetail.job.imageWorkflow.license?.code && (
+                      <span dir="ltr" className="font-mono">
+                        license: {selectedJobDetail.job.imageWorkflow.license.code}
+                      </span>
+                    )}
+                    {selectedJobDetail.job.imageWorkflow.width && selectedJobDetail.job.imageWorkflow.height && (
+                      <span dir="ltr" className="font-mono">
+                        {selectedJobDetail.job.imageWorkflow.width}x{selectedJobDetail.job.imageWorkflow.height}
+                      </span>
+                    )}
+                    {selectedJobDetail.job.imageWorkflow.dentalfyMediaId && (
+                      <span dir="ltr" className="font-mono">
+                        media_id: {selectedJobDetail.job.imageWorkflow.dentalfyMediaId}
+                      </span>
+                    )}
+                  </div>
+                  {selectedJobDetail.job.imageWorkflow.dentalfyUrl && (
+                    <p dir="ltr" className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 truncate">
+                      {selectedJobDetail.job.imageWorkflow.dentalfyUrl}
+                    </p>
+                  )}
+                  {selectedJobDetail.job.imageWorkflow.errorMessage && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                      {selectedJobDetail.job.imageWorkflow.errorMessage}
+                    </p>
                   )}
                 </div>
               )}

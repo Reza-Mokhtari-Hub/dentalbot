@@ -152,7 +152,7 @@ export async function resolveActiveDentalfyAuthMode(env: WorkerEnv): Promise<Aut
   return "author_session";
 }
 
-async function resolveBaseUrl(env: WorkerEnv): Promise<string> {
+export async function resolveDentalfyBaseUrl(env: WorkerEnv): Promise<string> {
   try {
     const conn = await env.DB
       .prepare("SELECT dentalfy_base_url FROM author_connections WHERE id = 'default'")
@@ -168,6 +168,10 @@ async function resolveBaseUrl(env: WorkerEnv): Promise<string> {
     .first<{ dentalfy_base_url: string }>()
     .catch(() => null);
   return (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
+}
+
+async function resolveBaseUrl(env: WorkerEnv): Promise<string> {
+  return resolveDentalfyBaseUrl(env);
 }
 
 async function dentalfyFetchWithMeta(
@@ -514,6 +518,256 @@ export async function fetchDentalfyMediaLibrary(
   if (!res?.ok) return [];
   const data = (await res.json().catch(() => ({}))) as { assets?: Array<{ _id: string; title: string; url: string }> };
   return data.assets || [];
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x2000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+const DISALLOWED_EXTERNAL_MEDIA_HOSTS = [
+  "unsplash.com",
+  "images.unsplash.com",
+  "wikimedia.org",
+  "upload.wikimedia.org",
+  "openverse.org",
+  "api.openverse.org",
+  "pexels.com",
+  "images.pexels.com",
+  "pixabay.com",
+  "cdn.pixabay.com",
+  "shutterstock.com",
+  "istockphoto.com",
+  "gettyimages.com",
+];
+
+function stripWwwHost(host: string): string {
+  return host.toLowerCase().replace(/^www\./, "");
+}
+
+export function validateUploadedDentalfyMediaUrl(
+  rawUrl: string,
+  dentalfyBaseUrl: string,
+  sourceImageUrl?: string
+): { ok: true; resolvedUrl: string } | { ok: false; error: string } {
+  const candidate = String(rawUrl || "").trim();
+  if (!candidate) {
+    return { ok: false, error: "پاسخ آپلود رسانه دنتالفای فاقد آدرس تصویر است." };
+  }
+  if (/^data:/i.test(candidate) || /^javascript:/i.test(candidate)) {
+    return { ok: false, error: "آدرس رسانه بازگشتی نامعتبر است (data/javascript مجاز نیست)." };
+  }
+
+  let base: URL;
+  try {
+    base = new URL(dentalfyBaseUrl);
+  } catch {
+    base = new URL("https://dentalfy.ir");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = candidate.startsWith("/") ? new URL(candidate, base.origin) : new URL(candidate);
+  } catch {
+    return { ok: false, error: "ساختار URL بازگشتی از دنتالفای نامعتبر است." };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return { ok: false, error: "آدرس رسانه بازگشتی باید HTTPS باشد." };
+  }
+
+  if (sourceImageUrl) {
+    try {
+      const srcParsed = new URL(sourceImageUrl);
+      if (
+        srcParsed.hostname.toLowerCase() === parsed.hostname.toLowerCase() &&
+        srcParsed.pathname === parsed.pathname
+      ) {
+        return { ok: false, error: "سرور دنتالفای به جای آدرس داخلی آپلودشده، لینک منبع خارجی را برگرداند." };
+      }
+    } catch {
+      // ignore malformed source comparison
+    }
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  for (const blocked of DISALLOWED_EXTERNAL_MEDIA_HOSTS) {
+    if (host === blocked || host.endsWith(`.${blocked}`)) {
+      return { ok: false, error: `آدرس بازگشتی به دامنه خارجی غیرمجاز (${host}) اشاره دارد.` };
+    }
+  }
+
+  const baseRoot = stripWwwHost(base.hostname);
+  const returnedRoot = stripWwwHost(host);
+  const isSameDentalfySite = returnedRoot === baseRoot || returnedRoot.endsWith(`.${baseRoot}`);
+  const isDentalfyCloudinary = host === "res.cloudinary.com" || host.endsWith(".cloudinary.com");
+
+  if (!isSameDentalfySite && !isDentalfyCloudinary) {
+    return {
+      ok: false,
+      error: `آدرس رسانه بازگشتی (${host}) متعلق به دامنه دنتالفای یا مخزن رسانه تأییدشده نیست.`,
+    };
+  }
+
+  return { ok: true, resolvedUrl: parsed.toString() };
+}
+
+export interface DentalfyUploadedMediaResult {
+  mediaId: string;
+  url: string;
+  resourceType: string;
+  title: string;
+  httpStatus: number;
+}
+
+export async function uploadDentalfyMedia(
+  env: WorkerEnv,
+  input: {
+    bytes: Uint8Array;
+    mimeType: "image/jpeg" | "image/png" | "image/webp";
+    fileName: string;
+    title: string;
+    sourceImageUrl?: string;
+    jobId?: string;
+  }
+): Promise<DentalfyUploadedMediaResult> {
+  const endpoint = "POST /api/media/upload";
+  const authMode = await resolveActiveDentalfyAuthMode(env);
+  if (authMode !== "author_session") {
+    throw new DentalfyClientError(
+      "آپلود تصویر در دنتالفای نیازمند اتصال فعال حساب نویسنده (author_session) است؛ حالت automation_token برای POST /api/media/upload مجاز نیست.",
+      401,
+      "unauthorized",
+      { endpoint, authMode }
+    );
+  }
+
+  let activeAuth: Awaited<ReturnType<typeof ensureActiveAuthorSession>>;
+  try {
+    activeAuth = await ensureActiveAuthorSession(env, false);
+  } catch (err: any) {
+    const msg = err instanceof AuthorAuthError ? err.message : String(err?.message || "احراز هویت حساب نویسنده ناموفق بود");
+    const status = err instanceof AuthorAuthError ? err.status : 401;
+    const code =
+      err instanceof AuthorAuthError && err.code === "rate_limited"
+        ? "rate_limited"
+        : err instanceof AuthorAuthError && err.code === "unavailable"
+        ? "unavailable"
+        : err instanceof AuthorAuthError && err.code === "forbidden"
+        ? "forbidden"
+        : "unauthorized";
+    throw new DentalfyClientError(msg, status, code, { endpoint, authMode: "author_session" });
+  }
+
+  const baseUrl = await resolveDentalfyBaseUrl(env);
+  const dataUri = `data:${input.mimeType};base64,${bytesToBase64(input.bytes)}`;
+  const bodyJson = JSON.stringify({
+    file: dataUri,
+    fileType: "image",
+    title: input.title,
+  });
+
+  const sendUpload = async (token: string, cookieHeader?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    return dentalfyFetchWithMeta(
+      env,
+      "/api/media/upload",
+      {
+        method: "POST",
+        headers,
+        body: bodyJson,
+      },
+      30_000
+    );
+  };
+
+  let { response: res } = await sendUpload(activeAuth.session.token, activeAuth.session.cookieHeader);
+
+  if (res.status === 401) {
+    await recordActivityLog(env.DB, {
+      severity: "WARNING",
+      category: "auth",
+      action: "author_session_expired_during_media_upload",
+      description: "نشست نویسنده هنگام آپلود تصویر منقضی شده بود؛ تلاش مجدد ورود انجام می‌شود.",
+      status: "warning",
+      jobId: input.jobId,
+      errorCode: "SESSION_EXPIRED",
+    }).catch(() => {});
+
+    try {
+      activeAuth = await ensureActiveAuthorSession(env, true);
+      const retried = await sendUpload(activeAuth.session.token, activeAuth.session.cookieHeader);
+      res = retried.response;
+    } catch (reauthErr: any) {
+      const msg = reauthErr instanceof Error ? reauthErr.message : "تمدید نشست نویسنده هنگام آپلود تصویر ناموفق بود";
+      throw new DentalfyClientError(msg, 401, "unauthorized", { endpoint, authMode: "author_session" });
+    }
+  }
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw classifyDentalfyHttpError(res.status, text, { endpoint, authMode: "author_session" });
+  }
+
+  let parsed: any;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    throw new DentalfyClientError("پاسخ غیرJSON از سرویس آپلود رسانه دنتالفای دریافت شد.", 502, "unavailable", {
+      endpoint,
+      authMode: "author_session",
+      responseDetails: redactSensitiveString(text).slice(0, 400),
+    });
+  }
+
+  if (!parsed || typeof parsed !== "object" || parsed.success === false || parsed.ok === false) {
+    const errMsg = redactSensitiveString(String(parsed?.error || parsed?.message || "سرور دنتالفای آپلود تصویر را رد کرد."));
+    throw new DentalfyClientError(errMsg, res.status >= 400 ? res.status : 502, "unavailable", {
+      endpoint,
+      authMode: "author_session",
+      responseDetails: redactSensitiveString(text).slice(0, 400),
+    });
+  }
+
+  const rawReturnedUrl = String(
+    parsed.url || parsed.fileUrl || parsed.media?.url || parsed.data?.url || parsed.result?.url || ""
+  ).trim();
+  const validatedUrl = validateUploadedDentalfyMediaUrl(rawReturnedUrl, baseUrl, input.sourceImageUrl);
+  if (!validatedUrl.ok) {
+    throw new DentalfyClientError(validatedUrl.error, 502, "validation", {
+      endpoint,
+      authMode: "author_session",
+      responseDetails: redactSensitiveString(text).slice(0, 400),
+    });
+  }
+
+  const mediaId = String(
+    parsed._id ||
+      parsed.id ||
+      parsed.mediaId ||
+      parsed.media?._id ||
+      parsed.media?.id ||
+      parsed.data?._id ||
+      parsed.data?.id ||
+      validatedUrl.resolvedUrl
+  ).trim();
+
+  return {
+    mediaId,
+    url: validatedUrl.resolvedUrl,
+    resourceType: String(parsed.resourceType || parsed.media?.resourceType || "image"),
+    title: String(parsed.title || parsed.media?.title || input.title),
+    httpStatus: res.status,
+  };
 }
 
 function normalizeMatchKey(val: unknown): string {

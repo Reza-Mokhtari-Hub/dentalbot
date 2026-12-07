@@ -4,9 +4,9 @@ import {
   DentalfyClientError,
   fetchDentalfyCategories,
   fetchDentalfyContentIndex,
-  fetchDentalfyMediaLibrary,
   resolveActiveDentalfyAuthMode,
   submitArticleToDentalfy,
+  validateUploadedDentalfyMediaUrl,
   verifyDentalfyPostExists,
   type DentalfyVerificationResult,
 } from "../dentalfy/client.ts";
@@ -20,6 +20,11 @@ import {
 import { composeLayeredSystemPrompt } from "../editorial/prompts.ts";
 import { evaluateArticleQuality } from "../editorial/quality.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
+import {
+  acquireAndUploadFeaturedImage,
+  loadImageWorkflowSettings,
+  type ImageWorkflowResult,
+} from "../media/featuredImage.ts";
 import {
   AllProvidersUnavailableError,
   executeWithFailover,
@@ -2178,6 +2183,7 @@ export async function runArticleJobPipeline(params: {
   jobId: string;
   adapterFactory?: AdapterFactory;
   researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
+  externalImageFetch?: typeof fetch;
   maxStepsPerInvocation?: number;
   maxInvocationDurationMs?: number;
   stepTimeoutMs?: number;
@@ -3758,7 +3764,12 @@ export async function runArticleJobPipeline(params: {
     // STAGE 11: DENTALFY SUBMISSION + INDEPENDENT REMOTE VERIFICATION
     // -----------------------------------------------------------------------
     currentStep = "dentalfy_submission";
-    let submissionOut = await getCompletedStepOutput<{ postId: string; postUrl: string; status: string }>(db, jobId, currentStep);
+    let submissionOut = await getCompletedStepOutput<{
+      postId: string;
+      postUrl: string;
+      status: string;
+      imageWorkflow?: ImageWorkflowResult;
+    }>(db, jobId, currentStep);
     if (!submissionOut) {
       stage11StartMs = Date.now();
       stage11AuthMode = await resolveActiveDentalfyAuthMode(env).catch(() => "author_session");
@@ -3777,18 +3788,144 @@ export async function runArticleJobPipeline(params: {
       // Never downgrade failed-quality articles to draft; respect explicit author/automation status boundaries
       const allowDirectPublish = Boolean(settings?.auto_publish_enabled);
       const requestedStatus = job.requested_submission_status;
-      const finalStatus: "pending" | "draft" | "published" =
+      let finalStatus: "pending" | "draft" | "published" =
         requestedStatus === "draft"
           ? "draft"
           : requestedStatus === "published" && allowDirectPublish
           ? "published"
           : "pending";
 
+      const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
+
       let coverImage = "";
-      if (job.enable_images) {
-        const media = await fetchDentalfyMediaLibrary(env).catch(() => []);
-        if (media.length > 0) {
-          coverImage = media[0].url;
+      let coverImageAlt = "";
+      let imageWorkflowResult: ImageWorkflowResult = {
+        status: "disabled",
+        enabled: false,
+        queriesUsed: [],
+        candidatesFound: 0,
+        candidatesEvaluated: 0,
+        dentalfyUrl: "",
+        attempts: 0,
+        durationMs: 0,
+      };
+
+      const skipImageForExistingRemotePost =
+        Boolean(job.dentalfy_post_id) || String(job.status) === "submission_pending_verification";
+
+      if (job.enable_images && !skipImageForExistingRemotePost) {
+        const { settings: imgSettings } = await loadImageWorkflowSettings(env);
+        const articleHeadings = normalizedContentBlocks
+          .filter((b) => b.type === "heading")
+          .map((b) => (typeof b.value === "string" ? b.value : String((b.value as any)?.text || "")))
+          .filter(Boolean);
+
+        imageWorkflowResult = await acquireAndUploadFeaturedImage({
+          env,
+          jobId,
+          title: finalArticle.title,
+          categoryName: topicResult.categoryName,
+          subcategory: topicResult.subcategory,
+          angle: topicResult.angle,
+          summary: finalArticle.summary,
+          headings: articleHeadings,
+          tags: finalArticle.tags || [],
+          seoKeywords: finalArticle.seoKeywords || [],
+          references: verifiedUsedRefs,
+          enableImages: Boolean(job.enable_images),
+          externalFetchFn: params.externalImageFetch,
+          onHeartbeat: async () => {
+            await touchStepHeartbeat(db, caps, jobId, currentStep, {
+              executionId,
+              workerId,
+              leaseDurationMs,
+              executionState: "running",
+            });
+          },
+        });
+
+        await db
+          .prepare("UPDATE job_steps SET output_json = ? WHERE job_id = ? AND step_name = ?")
+          .bind(JSON.stringify({ imageWorkflow: imageWorkflowResult }), jobId, currentStep)
+          .run()
+          .catch(() => {});
+
+        if (imageWorkflowResult.status === "uploaded" || imageWorkflowResult.status === "reused_existing") {
+          const urlValidation = validateUploadedDentalfyMediaUrl(
+            imageWorkflowResult.dentalfyUrl,
+            baseUrl,
+            imageWorkflowResult.selectedSourceUrl
+          );
+          if (urlValidation.ok) {
+            coverImage = urlValidation.resolvedUrl;
+            coverImageAlt = imageWorkflowResult.altText || finalArticle.title;
+            await emitStepEvent({
+              db,
+              jobId,
+              stepKey: currentStep,
+              event: "FEATURED_IMAGE_READY",
+              executionId,
+              workerId,
+              message: `Featured image ready via ${imageWorkflowResult.selectedProvider || "dentalfy"} (mediaId=${imageWorkflowResult.dentalfyMediaId || "—"})`,
+              details: {
+                status: imageWorkflowResult.status,
+                provider: imageWorkflowResult.selectedProvider,
+                dentalfyMediaId: imageWorkflowResult.dentalfyMediaId,
+                dentalfyUrl: coverImage,
+                license: imageWorkflowResult.license?.code,
+              },
+            });
+            await logJob(
+              db,
+              jobId,
+              "info",
+              "image",
+              `تصویر شاخص تأیید و روی دنتالفای آپلود شد (${imageWorkflowResult.selectedProvider || "dentalfy"} · mediaId=${imageWorkflowResult.dentalfyMediaId || "—"})`,
+              { details: { dentalfyUrl: coverImage, license: imageWorkflowResult.license?.code } }
+            );
+          } else {
+            imageWorkflowResult = {
+              ...imageWorkflowResult,
+              status: "failed",
+              dentalfyUrl: "",
+              errorCode: "IMAGE_URL_VALIDATION_FAILED",
+              errorMessage: urlValidation.error,
+            };
+          }
+        }
+
+        if (
+          imageWorkflowResult.enabled &&
+          (imageWorkflowResult.status === "failed" || imageWorkflowResult.status === "not_found")
+        ) {
+          const imgErrCode = imageWorkflowResult.errorCode || "IMAGE_WORKFLOW_FAILED";
+          const imgErrMsg = imageWorkflowResult.errorMessage || "تهیه یا آپلود تصویر شاخص ناموفق بود.";
+
+          await emitStepEvent({
+            db,
+            jobId,
+            stepKey: currentStep,
+            event: "FEATURED_IMAGE_FAILED",
+            level: imgSettings.failurePolicy === "fail_job" ? "error" : "warn",
+            executionId,
+            workerId,
+            errorCode: imgErrCode,
+            message: `Featured image unavailable (${imgSettings.failurePolicy}): ${imgErrMsg}`,
+          });
+          await logJob(db, jobId, imgSettings.failurePolicy === "fail_job" ? "error" : "warn", "image", imgErrMsg, {
+            errorType: imgErrCode,
+            details: { failurePolicy: imgSettings.failurePolicy },
+          });
+
+          if (imgSettings.failurePolicy === "fail_job") {
+            const imgErr = Object.assign(new Error(imgErrMsg), { code: imgErrCode });
+            throw imgErr;
+          }
+          if (imgSettings.failurePolicy === "save_as_draft") {
+            finalStatus = "draft";
+          }
+          coverImage = "";
+          coverImageAlt = "";
         }
       }
 
@@ -3808,7 +3945,7 @@ export async function runArticleJobPipeline(params: {
           doi: r.doi || (r.pmid ? `PMID:${r.pmid}` : undefined),
         })),
         coverImage,
-        coverImageAlt: finalArticle.title,
+        coverImageAlt: coverImage ? coverImageAlt || finalArticle.title : "",
         seoTitle: finalArticle.seoTitle || finalArticle.title,
         seoDescription: finalArticle.seoDescription || finalArticle.summary,
         seoKeywords: finalArticle.seoKeywords || finalArticle.tags || [],
@@ -3857,8 +3994,6 @@ export async function runArticleJobPipeline(params: {
         message: `Starting Dentalfy submission attempt #${attemptNumber} via ${stage11ExpectedEndpoint} (requested status: ${finalStatus})`,
         details: { attemptId, requestedStatus: finalStatus, authMode: stage11AuthMode, endpoint: stage11ExpectedEndpoint },
       });
-
-      const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
 
       const submissionExecution = await runWithStepTimeout(
         async (): Promise<{
@@ -4169,7 +4304,7 @@ export async function runArticleJobPipeline(params: {
       const postUrl = `${baseUrl}/blog/${verifiedSlug}`;
       const actualPostStatus = String(verification.post?.status || submissionExecution.candidateStatus || finalStatus);
       const verifiedAtIso = new Date().toISOString();
-      submissionOut = { postId, postUrl, status: actualPostStatus };
+      submissionOut = { postId, postUrl, status: actualPostStatus, imageWorkflow: imageWorkflowResult };
 
       await emitStepEvent({
         db,
@@ -4514,7 +4649,11 @@ export async function runArticleJobPipeline(params: {
       stackOrDetails: msg,
     }).catch(() => {});
 
-    const isSubmissionHttpFailure = currentStep === "dentalfy_submission" && !isContentValidation;
+    const isImageFailure =
+      String(err?.code || "").startsWith("IMAGE_") ||
+      String(err?.code || "").startsWith("DENTALFY_IMAGE_");
+    const isSubmissionHttpFailure =
+      currentStep === "dentalfy_submission" && !isContentValidation && !isImageFailure;
     const finalFailureStatus: JobStatus = isSubmissionHttpFailure ? "submission_failed" : "failed";
 
     if (isSubmissionHttpFailure) {

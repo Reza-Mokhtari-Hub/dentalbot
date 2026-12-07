@@ -74,6 +74,7 @@ import {
   syncCategoriesAndArticleIndex,
   verifyOrRecoverJobSubmission,
 } from "./jobs/pipeline.ts";
+import { loadImageWorkflowSettings, saveImageWorkflowSettings } from "./media/featuredImage.ts";
 import {
   cleanupExpiredLogs,
   exportActivityLogsToCsv,
@@ -1615,10 +1616,14 @@ export async function handleWorkerRequest(
         }
       }
 
-      const resolvedToken = await resolveDentalfyToken(env).catch(() => "");
+      const [resolvedToken, authorRow, activeAuthMode, loadedImg] = await Promise.all([
+        resolveDentalfyToken(env).catch(() => ""),
+        getAuthorConnectionRow(env),
+        resolveActiveDentalfyAuthMode(env),
+        loadImageWorkflowSettings(env),
+      ]);
       const envTokenConfigured = Boolean((env.DENTALFY_AUTOMATION_TOKEN || "").trim());
-      const authorConnection = toPublicAuthorConnection(await getAuthorConnectionRow(env));
-      const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+      const authorConnection = toPublicAuthorConnection(authorRow);
 
       const upcomingRuns = settings
         ? computeUpcomingScheduledRuns(settings as unknown as ScheduleSettingsRow, 5)
@@ -1638,6 +1643,7 @@ export async function handleWorkerRequest(
           activeAuthMode,
           authorConnection,
           generationDefaults,
+          imageSettings: loadedImg.publicSettings,
         },
       });
     }
@@ -1680,6 +1686,12 @@ export async function handleWorkerRequest(
           )
           .bind(JSON.stringify(body.generationDefaults))
           .run();
+      }
+
+      if (body.imageSettings && typeof body.imageSettings === "object") {
+        await saveImageWorkflowSettings(env, body.imageSettings);
+      } else if (body.generationDefaults && typeof body.generationDefaults.enableImages === "boolean") {
+        await saveImageWorkflowSettings(env, { enabled: body.generationDefaults.enableImages });
       }
 
       const nextAutoPublish =
@@ -2029,6 +2041,34 @@ export async function handleWorkerRequest(
           isStalled: stepStalled,
         };
       });
+      const submissionStepRow = steps.results.find((s) => s.step_name === "dentalfy_submission");
+      let imageWorkflow: Record<string, any> | null = null;
+      if (submissionStepRow?.output_json) {
+        try {
+          const parsedStepOut = JSON.parse(String(submissionStepRow.output_json));
+          if (parsedStepOut?.imageWorkflow && typeof parsedStepOut.imageWorkflow === "object") {
+            imageWorkflow = parsedStepOut.imageWorkflow;
+          }
+        } catch {
+          // ignore malformed step output
+        }
+      }
+      if (!imageWorkflow && job.article_payload_json) {
+        try {
+          const parsedPayload = JSON.parse(String(job.article_payload_json));
+          if (typeof parsedPayload?.coverImage === "string" && parsedPayload.coverImage) {
+            imageWorkflow = {
+              status: "uploaded",
+              enabled: Boolean(job.enable_images),
+              dentalfyUrl: parsedPayload.coverImage,
+              altText: parsedPayload.coverImageAlt || job.title || "",
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       return respond({
         success: true,
         job: {
@@ -2036,6 +2076,7 @@ export async function handleWorkerRequest(
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
+          imageWorkflow,
           waitingForContinuation:
             job.status === "queued" &&
             !job.pause_reason &&
@@ -3442,8 +3483,23 @@ export async function runScheduledCronTick(
       ? "published"
       : "pending";
 
+  const genDefaultsKv = await env.DB
+    .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+    .first<{ value_json: string }>()
+    .catch(() => null);
+  let scheduledEnableImages = true;
+  if (genDefaultsKv?.value_json) {
+    try {
+      const parsedGen = JSON.parse(genDefaultsKv.value_json) as { enableImages?: boolean };
+      if (parsedGen.enableImages === false) scheduledEnableImages = false;
+    } catch {
+      // keep true
+    }
+  }
+
   const jobId = await createArticleJob(env.DB, {
     triggerType: "scheduled",
+    enableImages: scheduledEnableImages,
     requestedSubmissionStatus: scheduledSubStatus,
   });
 
