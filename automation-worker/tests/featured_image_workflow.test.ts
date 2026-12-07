@@ -15,12 +15,14 @@ import {
   acquireAndUploadFeaturedImage,
   buildImageSearchQueries,
   downloadAndValidateImageBinary,
+  extractCanonicalImageKeys,
   inspectImageBinary,
   isAllowedCommercialLicense,
   isSafePublicHttpsUrl,
   loadImageWorkflowSettings,
   saveImageWorkflowSettings,
   scoreImageCandidate,
+  sha256Hex,
 } from "../src/media/featuredImage.ts";
 import { handleWorkerRequest } from "../src/router.ts";
 import { createBotSession, syncEnvBootstrapAdmin } from "../src/security/auth.ts";
@@ -1181,10 +1183,10 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.equal(res.dentalfyUrl, "https://xyz.public.blob.vercel-storage.com/dentist-chair.png");
   });
 
-  it("22 & 23. Enforces hard subrequest ceiling (<=14 external fetches), skips /api/media/list, and short-circuits search after Q1 when >=3 candidates pass", async () => {
-    // A. Worst-case failing downloads must never exceed 14 external fetches and must never call /api/media/list
+  it("22 & 23. Enforces hard subrequest ceiling (<=12 external fetches), checks /api/media/list for duplicates, and short-circuits search after Q1 when >=3 candidates pass", async () => {
+    // A. Worst-case failing downloads must never exceed 12 external fetches and checks /api/media/list once for duplicate protection
     const { env } = await setupEnv();
-    let mediaListCalled = false;
+    let mediaListCalls = 0;
     let externalFetchCount = 0;
 
     const failingExternalFetch = async (input: RequestInfo | URL) => {
@@ -1213,7 +1215,7 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
 
     env.LOCAL_DENTALFY_FETCH = async (path) => {
       if (path === "/api/media/list") {
-        mediaListCalled = true;
+        mediaListCalls++;
         return new Response(JSON.stringify([]), { status: 200 });
       }
       return new Response("Not found", { status: 404 });
@@ -1226,11 +1228,11 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
       externalFetchFn: failingExternalFetch as typeof fetch,
     });
 
-    assert.equal(mediaListCalled, false, "acquireAndUploadFeaturedImage must not waste subrequests on /api/media/list");
+    assert.equal(mediaListCalls, 1, "acquireAndUploadFeaturedImage should check /api/media/list once to prevent duplicates");
     assert.equal(failRes.status, "failed");
     assert.ok(
-      externalFetchCount <= 14,
-      `Expected <= 14 external fetches even under total failure, got ${externalFetchCount}`
+      externalFetchCount <= 12,
+      `Expected <= 12 external fetches even under total failure, got ${externalFetchCount}`
     );
 
     // B. Happy-path Q1 with >=3 scored candidates short-circuits before Q2 (2 search + 1 download = 3 external fetches)
@@ -1288,5 +1290,217 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.equal(fastRes.status, "uploaded");
     assert.equal(wikimediaQueryCalls, 1, "Should stop after Q1 when >=3 scored candidates already exist");
     assert.equal(fastFetchCount, 3, "Expected 2 Q1 searches + 1 image download = 3 external fetches total");
+  });
+
+  it("24. Blocks duplicate images BEFORE download (canonical Wikimedia/resized URLs) and BEFORE upload (Dentalfy Media Library [sha8] & retry guard)", async () => {
+    // A. Pre-upload block via Dentalfy Media Library [sha8] + pre-download block via Wikimedia thumb vs original canonical key
+    const { env, db } = await setupEnv();
+    const dupPng = makeValidPngBytes(1280, 720, 77);
+    const uniquePng = makeValidPngBytes(1280, 720, 88);
+    const dupSha = await sha256Hex(dupPng);
+    const dupSha8 = dupSha.slice(0, 8);
+    const uniqueSha = await sha256Hex(uniquePng);
+
+    // Seed D1 image_usage_history with a Wikimedia thumbnail URL from an earlier job
+    const usedWikiThumb =
+      "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Dental_implant_clinical.jpg/1280px-Dental_implant_clinical.jpg";
+    await db
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('image_usage_history', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
+      )
+      .bind(
+        JSON.stringify([
+          {
+            hashSha256: "deadbeef".repeat(8),
+            sourceUrl: usedWikiThumb,
+            canonicalKeys: extractCanonicalImageKeys(usedWikiThumb),
+            sourceId: "wm-old",
+            sourceProvider: "wikimedia",
+            dentalfyMediaId: "media-wm-old",
+            dentalfyUrl: "https://xyz.public.blob.vercel-storage.com/old-wiki.jpg",
+            title: "dentalfy-old-wiki-deadbeef.jpg",
+            jobId: "job-previous-wiki",
+            usedAt: new Date().toISOString(),
+          },
+        ])
+      )
+      .run();
+
+    const downloadedUrls: string[] = [];
+    const uploadedTitles: string[] = [];
+    const uploadedFiles: string[] = [];
+
+    const mockExternalFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              // Candidate 1: Full-res Wikimedia URL of the SAME file already used as thumburl -> must be skipped BEFORE download!
+              {
+                id: "ov-wiki-orig",
+                title: "Dental implant clinical surgery fixture",
+                url: "https://upload.wikimedia.org/wikipedia/commons/a/ab/Dental_implant_clinical.jpg",
+                width: 1600,
+                height: 900,
+                license: "cc0",
+              },
+              // Candidate 2: Highest-ranked URL with NEW URL, but binary hash sha8 already sits in Dentalfy Media Library -> must be downloaded, hashed, and blocked BEFORE POST /api/media/upload!
+              {
+                id: "ov-dup-bytes",
+                title: "Dental implant oral surgery bone graft",
+                url: "https://cdn.example.org/new-mirror-same-bytes.png",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+              // Candidate 3: Truly new distinct image -> ranked next and must upload!
+              {
+                id: "ov-unique",
+                title: "Dental implant fixture",
+                url: "https://cdn.example.org/brand-new-unique.png",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      if (u.startsWith("https://cdn.example.org/") || u.startsWith("https://upload.wikimedia.org/")) {
+        downloadedUrls.push(u);
+        if (u.includes("new-mirror-same-bytes")) {
+          return new Response(toBody(dupPng), { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        return new Response(toBody(uniquePng), { status: 200, headers: { "Content-Type": "image/png" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    env.LOCAL_DENTALFY_FETCH = async (path, init) => {
+      if (path === "/api/media/list") {
+        return new Response(
+          JSON.stringify([
+            {
+              _id: "media-existing-server-dup",
+              title: `مقاله قبلی ایمپلنت [${dupSha8}]`,
+              url: "https://xyz.public.blob.vercel-storage.com/dentalfy-implant-old-99999999.png",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (path === "/api/media/upload") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        uploadedTitles.push(String(body.title || ""));
+        uploadedFiles.push(String(body.fileName || ""));
+        return new Response(
+          JSON.stringify({
+            success: true,
+            _id: "media-unique-24",
+            url: "https://xyz.public.blob.vercel-storage.com/brand-new-unique.png",
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const res = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-dedupe-24a",
+      title: "کاشت ایمپلنت دندانی و بازسازی استخوان فک",
+      externalFetchFn: mockExternalFetch as typeof fetch,
+    });
+
+    assert.equal(res.status, "uploaded");
+    assert.equal(res.sha256, uniqueSha);
+    assert.equal(res.dentalfyMediaId, "media-unique-24");
+    assert.ok(
+      !downloadedUrls.some((u) => u.includes("Dental_implant_clinical.jpg")),
+      "Canonical Wikimedia original URL matching historical thumburl must be blocked BEFORE download"
+    );
+    assert.ok(
+      downloadedUrls.some((u) => u.includes("new-mirror-same-bytes.png")),
+      "Duplicate binary candidate should be evaluated first so pre-upload [sha8] block runs"
+    );
+    assert.equal(uploadedFiles.length, 1, "Duplicate binary from Media Library must NEVER be sent to POST /api/media/upload");
+    assert.ok(!uploadedTitles[0].includes(`[${dupSha8}]`));
+
+    const blockedLogs = await db
+      .prepare("SELECT action, details_json FROM activity_logs WHERE job_id = ? AND action = 'image_duplicate_blocked_before_upload'")
+      .bind("job-dedupe-24a")
+      .all<{ action: string; details_json: string }>();
+    assert.equal((blockedLogs.results || []).length, 1, "Should log image_duplicate_blocked_before_upload");
+
+    // B. Retry duplicate guard: if attempt #1 fails transiently AFTER Dentalfy already persisted [sha8], attempt #2 reuses without re-uploading
+    const { env: envRetry } = await setupEnv();
+    const retryPng = makeValidPngBytes(1280, 720, 99);
+    const retrySha8 = (await sha256Hex(retryPng)).slice(0, 8);
+    let mediaListReads = 0;
+    let uploadPosts = 0;
+
+    const retryExternalFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: "ov-r1", title: "Dental root canal 1", url: "https://cdn.example.org/r-1.png", width: 1280, height: 720, license: "cc0" },
+              { id: "ov-r2", title: "Dental root canal 2", url: "https://cdn.example.org/r-2.png", width: 1280, height: 720, license: "cc0" },
+              { id: "ov-r3", title: "Dental root canal 3", url: "https://cdn.example.org/r-3.png", width: 1280, height: 720, license: "cc0" },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      return new Response(toBody(retryPng), { status: 200, headers: { "Content-Type": "image/png" } });
+    };
+
+    envRetry.LOCAL_DENTALFY_FETCH = async (path) => {
+      if (path === "/api/media/list") {
+        mediaListReads++;
+        // First read (initial) is empty; second read (before retry #2) reflects the persisted upload from attempt #1
+        if (mediaListReads >= 2) {
+          return new Response(
+            JSON.stringify([
+              {
+                _id: "media-persisted-after-timeout",
+                title: `درمان ریشه [${retrySha8}]`,
+                url: "https://xyz.public.blob.vercel-storage.com/persisted-r1.png",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (path === "/api/media/upload") {
+        uploadPosts++;
+        return new Response(JSON.stringify({ error: "Gateway Timeout" }), { status: 502 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const retryRes = await acquireAndUploadFeaturedImage({
+      env: envRetry,
+      jobId: "job-retry-guard-24b",
+      title: "درمان ریشه دندان و پاکسازی کانال",
+      externalFetchFn: retryExternalFetch as typeof fetch,
+    });
+
+    assert.equal(retryRes.status, "uploaded");
+    assert.equal(uploadPosts, 1, "Should NOT POST /api/media/upload a second time once [sha8] appears in Media Library");
+    assert.equal(retryRes.dentalfyMediaId, "media-persisted-after-timeout");
+    assert.equal(retryRes.dentalfyUrl, "https://xyz.public.blob.vercel-storage.com/persisted-r1.png");
   });
 });

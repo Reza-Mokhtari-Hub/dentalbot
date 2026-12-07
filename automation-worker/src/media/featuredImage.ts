@@ -1,4 +1,5 @@
 import {
+  fetchDentalfyMediaLibrary,
   resolveDentalfyBaseUrl,
   uploadDentalfyMedia,
   validateUploadedDentalfyMediaUrl,
@@ -71,6 +72,8 @@ export interface ValidatedImageBinary {
 export interface ImageUsageHistoryEntry {
   hashSha256: string;
   sourceUrl: string;
+  fallbackUrl?: string;
+  canonicalKeys?: string[];
   sourceId: string;
   sourceProvider: ImageProviderName;
   dentalfyMediaId: string;
@@ -134,9 +137,9 @@ export const DEFAULT_IMAGE_SETTINGS: ImageWorkflowSettings = {
 const DENTALFY_BOT_USER_AGENT = "DentalfyEditorialBot/1.0 (+https://dentalfy.ir)";
 const IMAGE_SETTINGS_KV_KEY = "image_settings";
 const IMAGE_HISTORY_KV_KEY = "image_usage_history";
-const MAX_IMAGE_HISTORY_ITEMS = 300;
+const MAX_IMAGE_HISTORY_ITEMS = 2000;
 const MAX_REDIRECT_HOPS = 2;
-const MAX_EXTERNAL_IMAGE_FETCHES = 14;
+const MAX_EXTERNAL_IMAGE_FETCHES = 12;
 
 const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
   [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو|اوبتوراسیون|گوتاپرکا|کانال ریشه|اپکس/i, ["root canal", "endodontics"]],
@@ -488,6 +491,141 @@ export function normalizeUrlForComparison(rawUrl: string): string {
     return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}${normalizedPath}${u.search}`;
   } catch {
     return String(rawUrl || "").trim().toLowerCase();
+  }
+}
+
+const GENERIC_IMAGE_BASENAMES = new Set([
+  "image", "photo", "img", "picture", "cover", "thumbnail", "thumb", "download", "default", "banner", "file", "media", "asset",
+]);
+
+export function extractCanonicalImageKeys(rawUrl: string): string[] {
+  const keys = new Set<string>();
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return [];
+  keys.add(normalizeUrlForComparison(trimmed));
+
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+
+    // Strip common CDN resize / tracking query parameters so different dimensions of the same image match
+    const strippedParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      const lk = k.toLowerCase();
+      if (
+        ["w", "width", "h", "height", "fit", "auto", "q", "quality", "format", "fm", "dpr", "crop", "cs", "s", "ixid", "ixlib"].includes(lk) ||
+        lk.startsWith("utm_")
+      ) {
+        continue;
+      }
+      strippedParams.append(k, v);
+    }
+    const qs = strippedParams.toString();
+    keys.add(`${u.protocol.toLowerCase()}//${host}${path}${qs ? `?${qs}` : ""}`);
+
+    // Canonical Wikimedia Commons file key (matches both thumburl and original full-resolution URL)
+    if (host.endsWith("wikimedia.org") && path.includes("/commons/")) {
+      const thumbMatch = /\/commons\/thumb\/[0-9a-f]+\/[0-9a-f]+\/([^/]+)\//i.exec(path);
+      const origMatch = /\/commons\/[0-9a-f]+\/[0-9a-f]+\/([^/]+)$/i.exec(path);
+      const wikiFile = thumbMatch?.[1] || origMatch?.[1];
+      if (wikiFile) {
+        keys.add(`wikimedia-file:${decodeURIComponent(wikiFile).toLowerCase()}`);
+      }
+    }
+
+    // Specific non-generic filename stem (only when descriptive enough to avoid false positives)
+    const rawBase = decodeURIComponent(path.split("/").pop() || "").toLowerCase();
+    const cleanBase = rawBase
+      .replace(/^\d+px-/, "")
+      .replace(/\.[a-z0-9]{2,5}$/, "")
+      .replace(/^dentalfy-[a-z0-9-]+-[a-f0-9]{8}$/i, "");
+    if (
+      cleanBase.length >= 12 &&
+      !GENERIC_IMAGE_BASENAMES.has(cleanBase) &&
+      !/^[0-9_-]+$/.test(cleanBase)
+    ) {
+      keys.add(`filename-stem:${cleanBase}`);
+    }
+  } catch {
+    // keep normalized fallback
+  }
+  return Array.from(keys);
+}
+
+export function extractHashMarkersFromText(rawText: string): { sha256s: string[]; sha8s: string[] } {
+  const text = String(rawText || "");
+  const sha256s = new Set<string>();
+  const sha8s = new Set<string>();
+
+  for (const m of text.matchAll(/\b([a-f0-9]{64})\b/gi)) {
+    const h = m[1].toLowerCase();
+    sha256s.add(h);
+    sha8s.add(h.slice(0, 8));
+  }
+  for (const m of text.matchAll(/\[([a-f0-9]{8})\]/gi)) {
+    sha8s.add(m[1].toLowerCase());
+  }
+  for (const m of text.matchAll(/dentalfy-[a-z0-9-]+-([a-f0-9]{8})(?:\.[a-z0-9]+|\b)/gi)) {
+    sha8s.add(m[1].toLowerCase());
+  }
+
+  return { sha256s: Array.from(sha256s), sha8s: Array.from(sha8s) };
+}
+
+async function loadHistoricalStepImageEntries(db: D1DatabaseLike): Promise<
+  Array<{
+    jobId: string;
+    selectedProvider?: ImageProviderName;
+    selectedSourceUrl?: string;
+    selectedSourceId?: string;
+    dentalfyUrl?: string;
+    dentalfyMediaId?: string;
+    sha256?: string;
+  }>
+> {
+  try {
+    const rows = await db
+      .prepare(
+        `SELECT job_id, output_json
+         FROM job_steps
+         WHERE step_name = 'dentalfy_submission' AND output_json LIKE '%imageWorkflow%'
+         ORDER BY updated_at DESC
+         LIMIT 300`
+      )
+      .all<{ job_id: string; output_json: string }>();
+
+    const out: Array<{
+      jobId: string;
+      selectedProvider?: ImageProviderName;
+      selectedSourceUrl?: string;
+      selectedSourceId?: string;
+      dentalfyUrl?: string;
+      dentalfyMediaId?: string;
+      sha256?: string;
+    }> = [];
+    for (const r of rows.results || []) {
+      try {
+        const parsed = JSON.parse(String(r.output_json || ""));
+        const iw = parsed?.imageWorkflow;
+        if (iw && (iw.dentalfyUrl || iw.selectedSourceUrl || iw.sha256)) {
+          out.push({
+            jobId: String(r.job_id),
+            selectedProvider: iw.selectedProvider,
+            selectedSourceUrl: iw.selectedSourceUrl,
+            selectedSourceId: iw.selectedSourceId,
+            dentalfyUrl: iw.dentalfyUrl,
+            dentalfyMediaId: iw.dentalfyMediaId,
+            sha256: iw.sha256,
+          });
+        }
+      } catch {
+        // ignore malformed step json
+      }
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 
@@ -1603,16 +1741,25 @@ export async function acquireAndUploadFeaturedImage(params: {
     details: { queries },
   }).catch(() => {});
 
-  // Read local D1 image history and Dentalfy base URL only (0 external subrequests)
-  const [history, dentalfyBaseUrl] = await Promise.all([
+  // Load D1 image history + previous job_steps + live Dentalfy Media Library (only 1 Dentalfy subrequest)
+  const [history, stepHistory, dentalfyMedia, dentalfyBaseUrl] = await Promise.all([
     loadImageUsageHistory(db),
+    loadHistoricalStepImageEntries(db),
+    fetchDentalfyMediaLibrary(params.env).catch(() => []),
     resolveDentalfyBaseUrl(params.env),
   ]);
 
   // If this exact job already has a recorded uploaded Dentalfy image (e.g., retry during submission), reuse it cleanly
-  const sameJobHistory = history.find((h) => h.jobId === params.jobId && h.dentalfyUrl);
-  if (sameJobHistory) {
-    const urlCheck = validateUploadedDentalfyMediaUrl(sameJobHistory.dentalfyUrl, dentalfyBaseUrl, sameJobHistory.sourceUrl);
+  const sameJobHistory =
+    history.find((h) => h.jobId === params.jobId && h.dentalfyUrl) ||
+    stepHistory.find((s) => s.jobId === params.jobId && s.dentalfyUrl);
+  if (sameJobHistory && sameJobHistory.dentalfyUrl) {
+    const sameSourceUrl = "sourceUrl" in sameJobHistory ? sameJobHistory.sourceUrl : sameJobHistory.selectedSourceUrl;
+    const sameProvider = "sourceProvider" in sameJobHistory ? sameJobHistory.sourceProvider : sameJobHistory.selectedProvider;
+    const sameSourceId = "sourceId" in sameJobHistory ? sameJobHistory.sourceId : sameJobHistory.selectedSourceId;
+    const sameSha256 = "hashSha256" in sameJobHistory ? sameJobHistory.hashSha256 : sameJobHistory.sha256;
+
+    const urlCheck = validateUploadedDentalfyMediaUrl(sameJobHistory.dentalfyUrl, dentalfyBaseUrl, sameSourceUrl);
     if (urlCheck.ok) {
       await recordActivityLog(db, {
         severity: "INFO",
@@ -1624,7 +1771,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         details: {
           dentalfyMediaId: sameJobHistory.dentalfyMediaId,
           dentalfyUrl: urlCheck.resolvedUrl,
-          sha256: sameJobHistory.hashSha256,
+          sha256: sameSha256,
         },
       }).catch(() => {});
 
@@ -1634,12 +1781,12 @@ export async function acquireAndUploadFeaturedImage(params: {
         queriesUsed: queries,
         candidatesFound: 0,
         candidatesEvaluated: 0,
-        selectedProvider: sameJobHistory.sourceProvider,
-        selectedSourceUrl: sameJobHistory.sourceUrl,
-        selectedSourceId: sameJobHistory.sourceId,
+        selectedProvider: sameProvider,
+        selectedSourceUrl: sameSourceUrl,
+        selectedSourceId: sameSourceId,
         dentalfyUrl: urlCheck.resolvedUrl,
         dentalfyMediaId: sameJobHistory.dentalfyMediaId,
-        sha256: sameJobHistory.hashSha256,
+        sha256: sameSha256,
         altText: params.title,
         attempts: 0,
         durationMs: Date.now() - startMs,
@@ -1647,17 +1794,65 @@ export async function acquireAndUploadFeaturedImage(params: {
     }
   }
 
-  const usedSourceUrls = new Set(history.map((h) => normalizeUrlForComparison(h.sourceUrl)));
-  const usedSourceIds = new Set(history.map((h) => `${h.sourceProvider}:${h.sourceId}`));
-  const usedHashesByOtherJobs = new Map<string, ImageUsageHistoryEntry>();
-  const existingMediaTitleMarkers = new Set<string>();
+  const usedSourceUrls = new Set<string>();
+  const usedSourceIds = new Set<string>();
+  const usedCanonicalKeys = new Set<string>();
+  const usedHashesByOtherJobs = new Set<string>();
+  const usedSha8ByOtherJobs = new Set<string>();
+  const existingMediaFileNames = new Set<string>();
+
+  const registerExternalUrlKeys = (rawUrl?: string) => {
+    if (!rawUrl) return;
+    usedSourceUrls.add(normalizeUrlForComparison(rawUrl));
+    for (const k of extractCanonicalImageKeys(rawUrl)) {
+      usedCanonicalKeys.add(k);
+    }
+  };
+
   for (const h of history) {
-    if (h.jobId !== params.jobId && h.hashSha256) {
-      usedHashesByOtherJobs.set(h.hashSha256, h);
+    registerExternalUrlKeys(h.sourceUrl);
+    registerExternalUrlKeys(h.fallbackUrl);
+    for (const ck of h.canonicalKeys || []) usedCanonicalKeys.add(ck);
+    if (h.sourceProvider && h.sourceId) usedSourceIds.add(`${h.sourceProvider}:${h.sourceId}`);
+    if (h.jobId !== params.jobId) {
+      if (h.hashSha256) {
+        const lowerSha = String(h.hashSha256).toLowerCase();
+        usedHashesByOtherJobs.add(lowerSha);
+        if (lowerSha.length >= 8) usedSha8ByOtherJobs.add(lowerSha.slice(0, 8));
+      }
+      if (h.title) {
+        existingMediaFileNames.add(String(h.title).toLowerCase());
+        const markers = extractHashMarkersFromText(h.title);
+        for (const s256 of markers.sha256s) usedHashesByOtherJobs.add(s256);
+        for (const s8 of markers.sha8s) usedSha8ByOtherJobs.add(s8);
+      }
     }
-    if (h.jobId !== params.jobId && h.title) {
-      existingMediaTitleMarkers.add(String(h.title).toLowerCase());
+  }
+
+  for (const sh of stepHistory) {
+    registerExternalUrlKeys(sh.selectedSourceUrl);
+    if (sh.selectedProvider && sh.selectedSourceId) usedSourceIds.add(`${sh.selectedProvider}:${sh.selectedSourceId}`);
+    if (sh.jobId !== params.jobId && sh.sha256) {
+      const lowerSha = String(sh.sha256).toLowerCase();
+      usedHashesByOtherJobs.add(lowerSha);
+      if (lowerSha.length >= 8) usedSha8ByOtherJobs.add(lowerSha.slice(0, 8));
     }
+  }
+
+  // Register EVERY asset already present in Dentalfy's live Media Library so previously uploaded images are never duplicated!
+  for (const m of dentalfyMedia) {
+    if (m.sourceImageUrl) registerExternalUrlKeys(m.sourceImageUrl);
+    if (m.url) usedSourceUrls.add(normalizeUrlForComparison(m.url));
+    if (m.fileName) existingMediaFileNames.add(m.fileName.toLowerCase());
+    if (m.title) existingMediaFileNames.add(m.title.toLowerCase());
+    if (m.sha256) {
+      const lowerSha = String(m.sha256).toLowerCase();
+      usedHashesByOtherJobs.add(lowerSha);
+      if (lowerSha.length >= 8) usedSha8ByOtherJobs.add(lowerSha.slice(0, 8));
+    }
+    const markers = extractHashMarkersFromText(`${m.title || ""} ${m.fileName || ""} ${m.url || ""}`);
+    for (const s256 of markers.sha256s) usedHashesByOtherJobs.add(s256);
+    for (const s8 of markers.sha8s) usedSha8ByOtherJobs.add(s8);
   }
 
   // Search enabled providers across prioritized queries while conserving Cloudflare subrequest budget
@@ -1673,7 +1868,17 @@ export async function acquireAndUploadFeaturedImage(params: {
       if (!normUrl || seenCandidateUrl.has(normUrl)) continue;
       seenCandidateUrl.add(normUrl);
 
-      if (usedSourceUrls.has(normUrl) || usedSourceIds.has(`${cand.provider}:${cand.id}`)) {
+      const normFallback = cand.fallbackUrl ? normalizeUrlForComparison(cand.fallbackUrl) : "";
+      const directCanonical = extractCanonicalImageKeys(cand.directUrl);
+      const fallbackCanonical = cand.fallbackUrl ? extractCanonicalImageKeys(cand.fallbackUrl) : [];
+      const alreadyUsedBeforeDownload =
+        usedSourceUrls.has(normUrl) ||
+        (normFallback ? usedSourceUrls.has(normFallback) : false) ||
+        usedSourceIds.has(`${cand.provider}:${cand.id}`) ||
+        directCanonical.some((k) => usedCanonicalKeys.has(k)) ||
+        fallbackCanonical.some((k) => usedCanonicalKeys.has(k));
+
+      if (alreadyUsedBeforeDownload) {
         continue;
       }
 
@@ -1840,10 +2045,41 @@ export async function acquireAndUploadFeaturedImage(params: {
       }
 
       const bin = dlRes.data;
-      // Duplicate binary hash protection across articles
-      if (usedHashesByOtherJobs.has(bin.sha256) || existingMediaTitleMarkers.has(bin.fileName.toLowerCase())) {
+      const lowerSha = bin.sha256.toLowerCase();
+      const sha8 = lowerSha.slice(0, 8);
+
+      // Re-check latest D1 image_usage_history right before upload to stop concurrent-worker duplicates
+      const freshHistory = await loadImageUsageHistory(db);
+      for (const h of freshHistory) {
+        if (h.jobId !== params.jobId && h.hashSha256) {
+          const hs = String(h.hashSha256).toLowerCase();
+          usedHashesByOtherJobs.add(hs);
+          if (hs.length >= 8) usedSha8ByOtherJobs.add(hs.slice(0, 8));
+        }
+      }
+
+      // Strict pre-upload duplicate binary / Dentalfy Media Library hash check
+      if (
+        usedHashesByOtherJobs.has(lowerSha) ||
+        usedSha8ByOtherJobs.has(sha8) ||
+        existingMediaFileNames.has(bin.fileName.toLowerCase())
+      ) {
         lastErrorCode = "IMAGE_DUPLICATE_HASH";
-        lastErrorMessage = "تصویر دانلودشده قبلاً در مقاله دیگری استفاده شده است.";
+        lastErrorMessage = "تصویر دانلودشده قبلاً در دنتالفای یا مقاله دیگری آپلود شده است و برای جلوگیری از تکرار رد شد.";
+        await recordActivityLog(db, {
+          severity: "INFO",
+          category: "image",
+          action: "image_duplicate_blocked_before_upload",
+          description: `تصویر تکراری پیش از آپلود به دنتالفای شناسایی و حذف شد (sha8=${sha8}).`,
+          status: "info",
+          jobId: params.jobId,
+          details: {
+            provider: candidate.provider,
+            sourceUrl: candidate.directUrl,
+            sha256: lowerSha,
+            sha8,
+          },
+        }).catch(() => {});
         continue;
       }
 
@@ -1877,6 +2113,22 @@ export async function acquireAndUploadFeaturedImage(params: {
 
       const maxTries = Math.min(2, 1 + Math.max(0, settings.maxImageRetries));
       for (let attempt = 1; attempt <= maxTries; attempt++) {
+        // Before retrying upload after a transient failure, verify Dentalfy didn't already persist it
+        if (attempt > 1) {
+          const latestMedia = await fetchDentalfyMediaLibrary(params.env).catch(() => []);
+          const existingMatch = latestMedia.find((m) => {
+            const markers = extractHashMarkersFromText(`${m.title || ""} ${m.fileName || ""} ${m.url || ""} ${m.sha256 || ""}`);
+            return markers.sha256s.includes(lowerSha) || markers.sha8s.includes(sha8);
+          });
+          if (existingMatch) {
+            const validExisting = validateUploadedDentalfyMediaUrl(existingMatch.url, dentalfyBaseUrl, candidate.directUrl);
+            if (validExisting.ok) {
+              uploadOutcome = { ok: true, mediaId: existingMatch._id, url: validExisting.resolvedUrl };
+              break;
+            }
+          }
+        }
+
         totalUploadAttempts++;
         if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
         try {
@@ -1884,7 +2136,7 @@ export async function acquireAndUploadFeaturedImage(params: {
             bytes: bin.bytes,
             mimeType: bin.mimeType,
             fileName: bin.fileName,
-            title: `${params.title.slice(0, 120)} [${bin.sha256.slice(0, 8)}]`,
+            title: `${params.title.slice(0, 120)} [${sha8}]`,
             sourceImageUrl: candidate.directUrl,
             jobId: params.jobId,
           });
@@ -1932,6 +2184,11 @@ export async function acquireAndUploadFeaturedImage(params: {
       await recordImageUsageHistory(db, {
         hashSha256: bin.sha256,
         sourceUrl: candidate.directUrl,
+        fallbackUrl: candidate.fallbackUrl,
+        canonicalKeys: [
+          ...extractCanonicalImageKeys(candidate.directUrl),
+          ...(candidate.fallbackUrl ? extractCanonicalImageKeys(candidate.fallbackUrl) : []),
+        ],
         sourceId: candidate.id,
         sourceProvider: candidate.provider,
         dentalfyMediaId: uploadOutcome.mediaId,

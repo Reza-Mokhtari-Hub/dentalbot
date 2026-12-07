@@ -476,16 +476,58 @@ export async function verifyDentalfyConnection(env: WorkerEnv): Promise<{
   };
 }
 
+export interface DentalfyMediaLibraryItem {
+  _id: string;
+  title: string;
+  url: string;
+  fileName?: string;
+  sourceImageUrl?: string;
+  sha256?: string;
+}
+
 export async function fetchDentalfyMediaLibrary(
   env: WorkerEnv
-): Promise<Array<{ _id: string; title: string; url: string }>> {
+): Promise<DentalfyMediaLibraryItem[]> {
+  const extractMediaItems = (parsedMedia: unknown): DentalfyMediaLibraryItem[] => {
+    const list: Array<Record<string, any>> = Array.isArray(parsedMedia)
+      ? parsedMedia
+      : parsedMedia && typeof parsedMedia === "object"
+      ? ((parsedMedia as any).items ||
+        (parsedMedia as any).media ||
+        (parsedMedia as any).assets ||
+        (parsedMedia as any).files ||
+        (Array.isArray((parsedMedia as any).data) ? (parsedMedia as any).data : []))
+      : [];
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((m) => m && (m.url || m.secure_url || m.fileUrl))
+      .map((m, i) => ({
+        _id: String(m._id || m.id || `media-${i}`),
+        title: String(m.title || m.filename || m.fileName || "media"),
+        url: String(m.url || m.secure_url || m.fileUrl),
+        fileName:
+          typeof (m.fileName || m.filename || m.originalName) === "string"
+            ? String(m.fileName || m.filename || m.originalName)
+            : undefined,
+        sourceImageUrl:
+          typeof (m.sourceImageUrl || m.sourceUrl) === "string"
+            ? String(m.sourceImageUrl || m.sourceUrl)
+            : undefined,
+        sha256:
+          typeof (m.sha256 || m.hashSha256 || m.hash) === "string"
+            ? String(m.sha256 || m.hashSha256 || m.hash)
+            : undefined,
+      }));
+  };
+
   const authMode = await resolveActiveDentalfyAuthMode(env);
   if (authMode === "author_session") {
     const authorHeaders = await getAuthorHeadersIfAvailable(env);
     if (!authorHeaders.Authorization) return [];
+    const mediaListPath = env.LOCAL_DENTALFY_FETCH ? "/api/media/list" : "/api/media/list?limit=250";
     const res = await dentalfyFetch(
       env,
-      "/api/media/list",
+      mediaListPath,
       {
         method: "GET",
         headers: authorHeaders,
@@ -494,22 +536,7 @@ export async function fetchDentalfyMediaLibrary(
     ).catch(() => null);
     if (!res?.ok) return [];
     const parsedMedia = await res.json().catch(() => null);
-    const list: Array<{ _id?: string; title?: string; url?: string; filename?: string }> = Array.isArray(parsedMedia)
-      ? parsedMedia
-      : parsedMedia && typeof parsedMedia === "object"
-      ? ((parsedMedia as any).items ||
-        (parsedMedia as any).media ||
-        (parsedMedia as any).assets ||
-        (Array.isArray((parsedMedia as any).data) ? (parsedMedia as any).data : []))
-      : [];
-    if (!Array.isArray(list)) return [];
-    return list
-      .filter((m) => m?.url)
-      .map((m, i) => ({
-        _id: String(m._id || `media-${i}`),
-        title: String(m.title || m.filename || "media"),
-        url: String(m.url),
-      }));
+    return extractMediaItems(parsedMedia);
   }
 
   const token = await resolveDentalfyToken(env);
@@ -524,8 +551,8 @@ export async function fetchDentalfyMediaLibrary(
     6_000
   ).catch(() => null);
   if (!res?.ok) return [];
-  const data = (await res.json().catch(() => ({}))) as { assets?: Array<{ _id: string; title: string; url: string }> };
-  return data.assets || [];
+  const data = (await res.json().catch(() => ({}))) as unknown;
+  return extractMediaItems(data);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
