@@ -1,5 +1,4 @@
 import {
-  fetchDentalfyMediaLibrary,
   resolveDentalfyBaseUrl,
   uploadDentalfyMedia,
   validateUploadedDentalfyMediaUrl,
@@ -136,7 +135,8 @@ const DENTALFY_BOT_USER_AGENT = "DentalfyEditorialBot/1.0 (+https://dentalfy.ir)
 const IMAGE_SETTINGS_KV_KEY = "image_settings";
 const IMAGE_HISTORY_KV_KEY = "image_usage_history";
 const MAX_IMAGE_HISTORY_ITEMS = 300;
-const MAX_REDIRECT_HOPS = 4;
+const MAX_REDIRECT_HOPS = 2;
+const MAX_EXTERNAL_IMAGE_FETCHES = 14;
 
 const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
   [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو|اوبتوراسیون|گوتاپرکا|کانال ریشه|اپکس/i, ["root canal", "endodontics"]],
@@ -1543,7 +1543,27 @@ export async function acquireAndUploadFeaturedImage(params: {
 }): Promise<ImageWorkflowResult> {
   const startMs = Date.now();
   const db = params.env.DB;
-  const externalFetch = params.externalFetchFn || globalThis.fetch;
+  const rawExternalFetch = params.externalFetchFn || globalThis.fetch;
+  let externalFetchesUsed = 0;
+  let subrequestLimitHit = false;
+
+  const externalFetch: typeof fetch = async (input, init) => {
+    if (subrequestLimitHit || externalFetchesUsed >= MAX_EXTERNAL_IMAGE_FETCHES) {
+      throw new Error("IMAGE_SUBREQUEST_BUDGET_REACHED");
+    }
+    externalFetchesUsed++;
+    try {
+      return await rawExternalFetch(input, init);
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      if (/too many subrequests/i.test(msg)) {
+        subrequestLimitHit = true;
+      }
+      throw err;
+    }
+  };
+  const remainingExternalFetches = () =>
+    subrequestLimitHit ? 0 : Math.max(0, MAX_EXTERNAL_IMAGE_FETCHES - externalFetchesUsed);
 
   const { settings, keys } = await loadImageWorkflowSettings(params.env);
   const enabled = params.enableImages !== false && settings.enabled;
@@ -1583,9 +1603,9 @@ export async function acquireAndUploadFeaturedImage(params: {
     details: { queries },
   }).catch(() => {});
 
-  const [history, dentalfyMedia, dentalfyBaseUrl] = await Promise.all([
+  // Read local D1 image history and Dentalfy base URL only (0 external subrequests)
+  const [history, dentalfyBaseUrl] = await Promise.all([
     loadImageUsageHistory(db),
-    fetchDentalfyMediaLibrary(params.env).catch(() => []),
     resolveDentalfyBaseUrl(params.env),
   ]);
 
@@ -1630,47 +1650,18 @@ export async function acquireAndUploadFeaturedImage(params: {
   const usedSourceUrls = new Set(history.map((h) => normalizeUrlForComparison(h.sourceUrl)));
   const usedSourceIds = new Set(history.map((h) => `${h.sourceProvider}:${h.sourceId}`));
   const usedHashesByOtherJobs = new Map<string, ImageUsageHistoryEntry>();
+  const existingMediaTitleMarkers = new Set<string>();
   for (const h of history) {
     if (h.jobId !== params.jobId && h.hashSha256) {
       usedHashesByOtherJobs.set(h.hashSha256, h);
     }
-  }
-  const existingMediaTitleMarkers = new Set(
-    dentalfyMedia.map((m) => String(m.title || "").toLowerCase()).filter(Boolean)
-  );
-
-  // Search enabled providers across prioritized queries
-  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 3_000_000);
-  const runSearchQueries = async (queryBatch: string[]): Promise<Omit<ImageCandidate, "relevanceScore">[]> => {
-    const collected: Omit<ImageCandidate, "relevanceScore">[] = [];
-    const limitedQueries = queryBatch.slice(0, 2);
-    for (const q of limitedQueries) {
-      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
-      const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
-      if (settings.providers.openverse) {
-        searches.push(searchOpenverseCandidates(q, externalFetch));
-      }
-      if (settings.providers.wikimedia) {
-        searches.push(searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch));
-      }
-      if (settings.providers.unsplash && keys.unsplash) {
-        searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
-      }
-      if (settings.providers.pexels && keys.pexels) {
-        searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
-      }
-      if (settings.providers.pixabay && keys.pixabay) {
-        searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
-      }
-      const batch = await Promise.all(searches);
-      for (const items of batch) {
-        collected.push(...items);
-      }
-      if (collected.length >= 16) break;
+    if (h.jobId !== params.jobId && h.title) {
+      existingMediaTitleMarkers.add(String(h.title).toLowerCase());
     }
-    return collected;
-  };
+  }
 
+  // Search enabled providers across prioritized queries while conserving Cloudflare subrequest budget
+  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 3_000_000);
   const scoreAndRankPool = (
     pool: Omit<ImageCandidate, "relevanceScore">[],
     contextQueries: string[]
@@ -1700,14 +1691,61 @@ export async function acquireAndUploadFeaturedImage(params: {
     return scoredList;
   };
 
+  const countEnabledSearchProviders = () => {
+    let n = 0;
+    if (settings.providers.openverse) n++;
+    if (settings.providers.wikimedia) n++;
+    if (settings.providers.unsplash && keys.unsplash) n++;
+    if (settings.providers.pexels && keys.pexels) n++;
+    if (settings.providers.pixabay && keys.pixabay) n++;
+    return n;
+  };
+
+  const runSearchQueries = async (queryBatch: string[]): Promise<Omit<ImageCandidate, "relevanceScore">[]> => {
+    const collected: Omit<ImageCandidate, "relevanceScore">[] = [];
+    const limitedQueries = queryBatch.slice(0, 2);
+    const providerCount = Math.max(1, countEnabledSearchProviders());
+
+    for (let qi = 0; qi < limitedQueries.length; qi++) {
+      if (subrequestLimitHit || remainingExternalFetches() < providerCount + 2) break;
+      const q = limitedQueries[qi];
+      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+      const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
+      if (settings.providers.openverse) {
+        searches.push(searchOpenverseCandidates(q, externalFetch));
+      }
+      if (settings.providers.wikimedia) {
+        searches.push(searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch));
+      }
+      if (settings.providers.unsplash && keys.unsplash) {
+        searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
+      }
+      if (settings.providers.pexels && keys.pexels) {
+        searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
+      }
+      if (settings.providers.pixabay && keys.pixabay) {
+        searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
+      }
+      const batch = await Promise.all(searches);
+      for (const items of batch) {
+        collected.push(...items);
+      }
+      // Stop after Q1 if we already have >= 3 valid scored candidates (saves 2-5 search subrequests)
+      if (scoreAndRankPool(collected, limitedQueries).length >= 3) {
+        break;
+      }
+    }
+    return collected;
+  };
+
   let rawPool = await runSearchQueries(queries);
   let scoredCandidates = scoreAndRankPool(rawPool, queries);
 
-  // If narrow topic queries produced zero usable candidates, broaden to clean dental clinic / dentistry terms
-  if (scoredCandidates.length === 0) {
-    const broadFallbacks = ["dental clinic", "dentist", "dentistry"].filter(
-      (fq) => !queries.some((q) => q.toLowerCase() === fq)
-    );
+  // If narrow topic queries produced zero usable candidates, run ONE broad dentistry fallback query
+  if (scoredCandidates.length === 0 && !subrequestLimitHit && remainingExternalFetches() >= 4) {
+    const broadFallbacks = ["dental clinic", "dentist", "dentistry"]
+      .filter((fq) => !queries.some((q) => q.toLowerCase() === fq))
+      .slice(0, 1);
     if (broadFallbacks.length > 0) {
       const broadPool = await runSearchQueries(broadFallbacks);
       rawPool = [...rawPool, ...broadPool];
@@ -1715,10 +1753,13 @@ export async function acquireAndUploadFeaturedImage(params: {
     }
   }
 
-  let topCandidates = scoredCandidates.slice(0, settings.maxCandidatesToEvaluate);
+  const candidateEvalCap = Math.min(Math.max(1, settings.maxCandidatesToEvaluate), 5);
+  const topCandidates = scoredCandidates.slice(0, candidateEvalCap);
 
   if (topCandidates.length === 0) {
-    const errMsg = "تصویر معتبر و مرتبط با مجوز آزاد از منابع اینترنتی یافت نشد.";
+    const errMsg = subrequestLimitHit
+      ? "به دلیل محدودیت تعداد درخواست‌های مجاز در اجرای Worker، جستجوی تصویر متوقف شد."
+      : "تصویر معتبر و مرتبط با مجوز آزاد از منابع اینترنتی یافت نشد.";
     await recordActivityLog(db, {
       severity: "WARNING",
       category: "image",
@@ -1726,9 +1767,9 @@ export async function acquireAndUploadFeaturedImage(params: {
       description: errMsg,
       status: "warning",
       jobId: params.jobId,
-      errorCode: "IMAGE_NOT_FOUND",
+      errorCode: subrequestLimitHit ? "IMAGE_SUBREQUEST_LIMIT" : "IMAGE_NOT_FOUND",
       durationMs: Date.now() - startMs,
-      details: { queries, rawCount: rawPool.length },
+      details: { queries, rawCount: rawPool.length, externalFetchesUsed },
     }).catch(() => {});
 
     return {
@@ -1740,7 +1781,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       dentalfyUrl: "",
       attempts: 0,
       durationMs: Date.now() - startMs,
-      errorCode: "IMAGE_NOT_FOUND",
+      errorCode: subrequestLimitHit ? "IMAGE_SUBREQUEST_LIMIT" : "IMAGE_NOT_FOUND",
       errorMessage: errMsg,
     };
   }
@@ -1754,6 +1795,11 @@ export async function acquireAndUploadFeaturedImage(params: {
     candidateList: ImageCandidate[]
   ): Promise<ImageWorkflowResult | null> => {
     for (const candidate of candidateList) {
+      if (subrequestLimitHit || remainingExternalFetches() < 1) {
+        lastErrorCode = "IMAGE_SUBREQUEST_BUDGET_REACHED";
+        lastErrorMessage = "سقف ایمن درخواست‌های خارجی برای تهیه تصویر پر شد و مقاله بدون تصویر ادامه می‌یابد.";
+        break;
+      }
       if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
       evaluatedCount++;
 
@@ -1768,6 +1814,8 @@ export async function acquireAndUploadFeaturedImage(params: {
 
       if (
         !dlRes.ok &&
+        !subrequestLimitHit &&
+        remainingExternalFetches() >= 1 &&
         candidate.fallbackUrl &&
         normalizeUrlForComparison(candidate.fallbackUrl) !== normalizeUrlForComparison(candidate.directUrl)
       ) {
@@ -1782,8 +1830,12 @@ export async function acquireAndUploadFeaturedImage(params: {
       }
 
       if (!dlRes.ok) {
-        lastErrorCode = "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
+        lastErrorCode =
+          subrequestLimitHit || dlRes.error.includes("IMAGE_SUBREQUEST_BUDGET_REACHED")
+            ? "IMAGE_SUBREQUEST_BUDGET_REACHED"
+            : "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
         lastErrorMessage = dlRes.error;
+        if (subrequestLimitHit) break;
         continue;
       }
 
@@ -1810,6 +1862,7 @@ export async function acquireAndUploadFeaturedImage(params: {
           mimeType: bin.mimeType,
           sizeBytes: bin.sizeBytes,
           sha256: bin.sha256,
+          externalFetchesUsed,
         },
       }).catch(() => {});
 
@@ -1822,7 +1875,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         message: "آپلود تصویر به دنتالفای انجام نشد",
       };
 
-      const maxTries = 1 + Math.max(0, settings.maxImageRetries);
+      const maxTries = Math.min(2, 1 + Math.max(0, settings.maxImageRetries));
       for (let attempt = 1; attempt <= maxTries; attempt++) {
         totalUploadAttempts++;
         if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
@@ -1840,9 +1893,18 @@ export async function acquireAndUploadFeaturedImage(params: {
         } catch (err: any) {
           const errCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
           const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+          if (/too many subrequests/i.test(errMsg)) {
+            subrequestLimitHit = true;
+          }
           uploadOutcome = { ok: false, code: errCode, message: errMsg };
-          // Non-retryable client auth/validation/payload-size errors stop retrying this candidate immediately
-          if (err?.code === "unauthorized" || err?.code === "forbidden" || err?.code === "validation" || err?.status === 413) {
+          // Non-retryable client auth/validation/payload-size/subrequest errors stop retrying this candidate immediately
+          if (
+            subrequestLimitHit ||
+            err?.code === "unauthorized" ||
+            err?.code === "forbidden" ||
+            err?.code === "validation" ||
+            err?.status === 413
+          ) {
             break;
           }
         }
@@ -1851,8 +1913,12 @@ export async function acquireAndUploadFeaturedImage(params: {
       if (!uploadOutcome.ok) {
         lastErrorCode = uploadOutcome.code;
         lastErrorMessage = uploadOutcome.message;
-        // If Dentalfy upload endpoint rejected due to auth, do not keep spamming other candidates
-        if (uploadOutcome.code.includes("UNAUTHORIZED") || uploadOutcome.code.includes("FORBIDDEN")) {
+        // If Dentalfy upload endpoint rejected due to auth or subrequest ceiling, stop immediately
+        if (
+          subrequestLimitHit ||
+          uploadOutcome.code.includes("UNAUTHORIZED") ||
+          uploadOutcome.code.includes("FORBIDDEN")
+        ) {
           break;
         }
         continue;
@@ -1892,6 +1958,7 @@ export async function acquireAndUploadFeaturedImage(params: {
           height: bin.height,
           sha256: bin.sha256,
           attempts: totalUploadAttempts,
+          externalFetchesUsed,
         },
       }).catch(() => {});
 
@@ -1929,18 +1996,23 @@ export async function acquireAndUploadFeaturedImage(params: {
   const primarySuccess = await tryEvaluateCandidates(topCandidates);
   if (primarySuccess) return primarySuccess;
 
-  // If all primary candidates failed download (e.g. Flickr 403/429) without a Dentalfy auth failure, run one broad Wikimedia/Openverse fallback
-  if (!lastErrorCode.includes("UNAUTHORIZED") && !lastErrorCode.includes("FORBIDDEN")) {
-    const broadFallbacks = ["dental clinic", "dentist", "dentistry"].filter(
-      (fq) => !queries.some((q) => q.toLowerCase() === fq)
-    );
+  // If primary candidates failed download without auth/subrequest ceiling, run ONE broad fallback if budget permits
+  if (
+    !subrequestLimitHit &&
+    remainingExternalFetches() >= 4 &&
+    !lastErrorCode.includes("UNAUTHORIZED") &&
+    !lastErrorCode.includes("FORBIDDEN")
+  ) {
+    const broadFallbacks = ["dental clinic", "dentist", "dentistry"]
+      .filter((fq) => !queries.some((q) => q.toLowerCase() === fq))
+      .slice(0, 1);
     if (broadFallbacks.length > 0) {
       const triedUrls = new Set(topCandidates.map((c) => normalizeUrlForComparison(c.directUrl)));
       const broadPool = await runSearchQueries(broadFallbacks);
       rawPool = [...rawPool, ...broadPool];
       const extraCandidates = scoreAndRankPool(broadPool, broadFallbacks)
         .filter((c) => !triedUrls.has(normalizeUrlForComparison(c.directUrl)))
-        .slice(0, 4);
+        .slice(0, 3);
       if (extraCandidates.length > 0) {
         const fallbackSuccess = await tryEvaluateCandidates(extraCandidates);
         if (fallbackSuccess) return fallbackSuccess;
@@ -1962,6 +2034,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       candidatesFound: rawPool.length,
       candidatesEvaluated: evaluatedCount,
       attempts: totalUploadAttempts,
+      externalFetchesUsed,
     },
   }).catch(() => {});
 

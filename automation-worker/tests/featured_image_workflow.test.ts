@@ -1180,5 +1180,113 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.equal(res.dentalfyMediaId, "media-vercel-blob-2");
     assert.equal(res.dentalfyUrl, "https://xyz.public.blob.vercel-storage.com/dentist-chair.png");
   });
-});
 
+  it("22 & 23. Enforces hard subrequest ceiling (<=14 external fetches), skips /api/media/list, and short-circuits search after Q1 when >=3 candidates pass", async () => {
+    // A. Worst-case failing downloads must never exceed 14 external fetches and must never call /api/media/list
+    const { env } = await setupEnv();
+    let mediaListCalled = false;
+    let externalFetchCount = 0;
+
+    const failingExternalFetch = async (input: RequestInfo | URL) => {
+      externalFetchCount++;
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: Array.from({ length: 10 }, (_, i) => ({
+              id: `ov-fail-${i}`,
+              title: `Endodontic root canal dental tooth treatment image ${i}`,
+              url: `https://cdn.example.org/fail-${i}.jpg`,
+              width: 1280,
+              height: 720,
+              license: "cc0",
+            })),
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      return new Response("Forbidden", { status: 403 });
+    };
+
+    env.LOCAL_DENTALFY_FETCH = async (path) => {
+      if (path === "/api/media/list") {
+        mediaListCalled = true;
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const failRes = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-subreq-cap-22",
+      title: "درمان ریشه و اوبتوراسیون کانال دندان",
+      externalFetchFn: failingExternalFetch as typeof fetch,
+    });
+
+    assert.equal(mediaListCalled, false, "acquireAndUploadFeaturedImage must not waste subrequests on /api/media/list");
+    assert.equal(failRes.status, "failed");
+    assert.ok(
+      externalFetchCount <= 14,
+      `Expected <= 14 external fetches even under total failure, got ${externalFetchCount}`
+    );
+
+    // B. Happy-path Q1 with >=3 scored candidates short-circuits before Q2 (2 search + 1 download = 3 external fetches)
+    const { env: envFast } = await setupEnv();
+    const validPng = makeValidPngBytes(1280, 720, 55);
+    let fastFetchCount = 0;
+    let wikimediaQueryCalls = 0;
+
+    const fastExternalFetch = async (input: RequestInfo | URL) => {
+      fastFetchCount++;
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: "ov-1", title: "Dental implant root surgery room 1", url: "https://cdn.example.org/ok-1.png", width: 1280, height: 720, license: "cc0" },
+              { id: "ov-2", title: "Dental implant root surgery room 2", url: "https://cdn.example.org/ok-2.png", width: 1280, height: 720, license: "cc0" },
+              { id: "ov-3", title: "Dental implant root surgery room 3", url: "https://cdn.example.org/ok-3.png", width: 1280, height: 720, license: "cc0" },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        wikimediaQueryCalls++;
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      if (u.startsWith("https://cdn.example.org/ok-")) {
+        return new Response(toBody(validPng), { status: 200, headers: { "Content-Type": "image/png" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    envFast.LOCAL_DENTALFY_FETCH = async (path) => {
+      if (path === "/api/media/upload") {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            _id: "media-fast-1",
+            url: "https://xyz.public.blob.vercel-storage.com/fast-1.png",
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const fastRes = await acquireAndUploadFeaturedImage({
+      env: envFast,
+      jobId: "job-subreq-fast-23",
+      title: "کاشت ایمپلنت دندانی و استئواینتگریشن",
+      externalFetchFn: fastExternalFetch as typeof fetch,
+    });
+
+    assert.equal(fastRes.status, "uploaded");
+    assert.equal(wikimediaQueryCalls, 1, "Should stop after Q1 when >=3 scored candidates already exist");
+    assert.equal(fastFetchCount, 3, "Expected 2 Q1 searches + 1 image download = 3 external fetches total");
+  });
+});

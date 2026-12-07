@@ -1251,6 +1251,8 @@ export async function checkDentalfySubmissionStatus(
     automationJobId?: string;
     existingPostId?: string;
     skipLocalDbLookup?: boolean;
+    requestedStatus?: "draft" | "pending" | "published";
+    isInitialAttempt?: boolean;
   }
 ): Promise<{
   exists: boolean;
@@ -1393,9 +1395,24 @@ export async function checkDentalfySubmissionStatus(
           }
         }
 
-        for (const path of ["/api/posts?status=pending", "/api/posts?status=draft", "/api/posts", "/api/posts/my"]) {
+        const listProbePaths =
+          lookupHints?.isInitialAttempt && !candidatePostId
+            ? lookupHints.requestedStatus === "draft"
+              ? ["/api/posts?status=draft", "/api/posts?status=pending"]
+              : ["/api/posts?status=pending", "/api/posts"]
+            : ["/api/posts?status=pending", "/api/posts?status=draft", "/api/posts", "/api/posts/my"];
+
+        for (const path of listProbePaths) {
           const isOptional = path === "/api/posts/my";
-          const res = await fetchStatusWithAuthorRetry(path).catch(() => null);
+          const res = await fetchStatusWithAuthorRetry(path).catch((probeErr: any) => {
+            if (/too many subrequests/i.test(String(probeErr?.message || ""))) {
+              sawInconclusive = true;
+              lastErr = redactSensitiveString(String(probeErr.message));
+              return "SUBREQUEST_LIMIT" as const;
+            }
+            return null;
+          });
+          if (res === "SUBREQUEST_LIMIT") break;
           if (!res) {
             if (!isOptional) sawInconclusive = true;
             continue;

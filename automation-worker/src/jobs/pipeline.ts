@@ -2117,42 +2117,72 @@ export async function prepareJobForCheckpointRetry(
     .bind(jobId)
     .all<Record<string, any>>();
 
+  const nextPendingStep = refreshedSteps.results.find((s) => s.status !== "completed");
+  if (!nextPendingStep) {
+    const subStep = refreshedSteps.results.find((s) => s.step_name === "dentalfy_submission");
+    let subOut: { postId?: string; postUrl?: string; status?: string } | null = null;
+    if (subStep?.output_json) {
+      try {
+        subOut = JSON.parse(String(subStep.output_json));
+      } catch {
+        subOut = null;
+      }
+    }
+    if (subOut?.postId) {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'completed', current_stage = 'completed',
+               dentalfy_post_id = COALESCE(dentalfy_post_id, ?),
+               dentalfy_post_url = COALESCE(dentalfy_post_url, ?),
+               error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+               completed_at = COALESCE(completed_at, datetime('now')), updated_at = ?
+           WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
+        )
+        .bind(subOut.postId, subOut.postUrl || null, nowIso, jobId)
+        .run()
+        .catch(() => {});
+      await markContinuationCompleted(db, caps, jobId).catch(() => {});
+    }
+    return { ok: false, statusCode: 409, error: "Completed or submitted jobs cannot be altered" };
+  }
+
   const nextStepToRun =
-    refreshedSteps.results.find((s) => s.status !== "completed")?.step_name ||
+    nextPendingStep.step_name ||
     String(job.current_stage || "topic_selection");
 
-  if (caps.hasJobVisibilityCols) {
-    if (caps.hasJobContinuationCols) {
-      await db
+  const retryUpdateRes = caps.hasJobVisibilityCols
+    ? caps.hasJobContinuationCols
+      ? await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+                 execution_id = NULL, worker_id = NULL, next_retry_at = NULL,
+                 pause_reason = NULL, last_error_code = NULL, continuation_hop = 0, updated_at = ?
+             WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
+          )
+          .bind(nextStepToRun, nowIso, jobId)
+          .run()
+      : await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
+                 execution_id = NULL, worker_id = NULL, next_retry_at = NULL, updated_at = ?
+             WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
+          )
+          .bind(nextStepToRun, nowIso, jobId)
+          .run()
+    : await db
         .prepare(
           `UPDATE article_jobs
-           SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
-               execution_id = NULL, worker_id = NULL, next_retry_at = NULL,
-               pause_reason = NULL, last_error_code = NULL, continuation_hop = 0, updated_at = ?
-           WHERE id = ?`
+           SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
+           WHERE id = ? AND status NOT IN ('completed', 'submitted', 'cancelled')`
         )
-        .bind(nextStepToRun, nowIso, jobId)
+        .bind(nextStepToRun, jobId)
         .run();
-    } else {
-      await db
-        .prepare(
-          `UPDATE article_jobs
-           SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL,
-               execution_id = NULL, worker_id = NULL, next_retry_at = NULL, updated_at = ?
-           WHERE id = ?`
-        )
-        .bind(nextStepToRun, nowIso, jobId)
-        .run();
-    }
-  } else {
-    await db
-      .prepare(
-        `UPDATE article_jobs
-         SET status = 'queued', current_stage = ?, error_summary = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
-         WHERE id = ?`
-      )
-      .bind(nextStepToRun, jobId)
-      .run();
+
+  if (retryUpdateRes.meta && retryUpdateRes.meta.changes === 0) {
+    return { ok: false, statusCode: 409, error: "Completed or submitted jobs cannot be altered" };
   }
 
   const queueId = await enqueueContinuationRecord(db, caps, {
@@ -2193,6 +2223,7 @@ export async function runArticleJobPipeline(params: {
   triggerSource?: string;
   queueRecordId?: string | null;
   continuationHop?: number;
+  isolateSubmissionInvocation?: boolean;
   dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
 }): Promise<{
   status: JobStatus;
@@ -2382,7 +2413,18 @@ export async function runArticleJobPipeline(params: {
       (elapsedMs >= params.maxInvocationDurationMs! ||
         (stepsExecutedThisRun > 0 && remainingMs < minRequiredMs));
 
-    if (!stepsLimitReached && !timeLimitReached) {
+    const hasContinuationPath = Boolean(env.ARTICLE_QUEUE || params.dispatchContinuation);
+    const shouldIsolateForSubrequests =
+      params.isolateSubmissionInvocation ??
+      (hasInvocationBudget && !env.LOCAL_DENTALFY_FETCH && hasContinuationPath);
+    // Guarantee Stage 11 (dentalfy_submission) starts on a fresh Cloudflare Worker invocation
+    // with 0 prior subrequests, and prevent long multi-stage hops from approaching the 50-subrequest ceiling.
+    const submissionIsolationReached =
+      shouldIsolateForSubrequests && nextStepName === "dentalfy_submission" && stepsExecutedThisRun > 0;
+    const subrequestHopCapReached =
+      shouldIsolateForSubrequests && stepsExecutedThisRun >= 3;
+
+    if (!stepsLimitReached && !timeLimitReached && !submissionIsolationReached && !subrequestHopCapReached) {
       return null;
     }
 
@@ -4012,6 +4054,11 @@ export async function runArticleJobPipeline(params: {
             slug: payload.slug,
             title: payload.title,
             automationJobId: jobId,
+            requestedStatus: finalStatus,
+            isInitialAttempt:
+              attemptNumber === 1 &&
+              !job.dentalfy_post_id &&
+              String(job.status) !== "submission_pending_verification",
           }).catch(() => ({
             exists: false,
             verificationStatus: "submission_verification_failed" as const,
@@ -4486,6 +4533,36 @@ export async function runArticleJobPipeline(params: {
         `مقاله "${finalArticle.title}" با امتیاز کیفیت ${qualityAudit.overallScore}/100 و ${verifiedUsedRefs.length} منبع معتبر ثبت و وجود آن در دنتالفای تأیید شد (${submissionExecution.endpointUsed}).`,
         jobId
       );
+    } else if (submissionOut?.postId && !["completed", "submitted"].includes(String(job.status))) {
+      await db
+        .prepare(
+          caps.hasJobContinuationCols
+            ? `UPDATE article_jobs
+               SET status = 'completed', current_stage = 'completed',
+                   dentalfy_post_id = COALESCE(dentalfy_post_id, ?),
+                   dentalfy_post_url = COALESCE(dentalfy_post_url, ?),
+                   requested_submission_status = COALESCE(?, requested_submission_status),
+                   pause_reason = NULL, last_error_code = NULL, error_summary = NULL,
+                   lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                   completed_at = COALESCE(completed_at, datetime('now')), updated_at = datetime('now')
+               WHERE id = ?`
+            : `UPDATE article_jobs
+               SET status = 'completed', current_stage = 'completed',
+                   dentalfy_post_id = COALESCE(dentalfy_post_id, ?),
+                   dentalfy_post_url = COALESCE(dentalfy_post_url, ?),
+                   lease_owner = NULL, lease_expires_at = NULL,
+                   completed_at = COALESCE(completed_at, datetime('now')), updated_at = datetime('now')
+               WHERE id = ?`
+        )
+        .bind(
+          ...(caps.hasJobContinuationCols
+            ? [submissionOut.postId, submissionOut.postUrl || null, submissionOut.status || null, jobId]
+            : [submissionOut.postId, submissionOut.postUrl || null, jobId])
+        )
+        .run()
+        .catch(() => {});
+      await markContinuationCompleted(db, caps, jobId).catch(() => {});
+      leaseReleased = true;
     }
 
     return {

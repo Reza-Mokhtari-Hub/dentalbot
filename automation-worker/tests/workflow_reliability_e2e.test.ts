@@ -968,4 +968,81 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
     assert.ok(!String(failedJobRow.error_summary || "").includes("dfy_test_token_secret_abc"));
     assert.ok(!String(failedJobRow.error_summary || "").includes("secret-gemini-api-key-1234567890"));
   });
+
+  it("D16: isolates dentalfy_submission into a fresh invocation when earlier stages executed, and prevents checkpoint retry from resetting a completed job back to queued", async () => {
+    const submittedPayloads: any[] = [];
+    const { env } = await createTestEnv(submittedPayloads);
+    const jobId = await createArticleJob(env.DB, {
+      triggerType: "manual",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      requestedSubmissionStatus: "pending",
+    });
+
+    // Seed Stages 1..9 complete so Stage 10 runs first in this hop
+    for (const [step, out] of [
+      ["topic_selection", { ...buildStructuredResponse("topic_planning"), categoryName: "اندودنتیکس (درمان ریشه)" }],
+      ["research", { references: await createResearchOverride().providers.pubmed(), sourcesQueried: ["pubmed"] }],
+      ["research_synthesis", buildStructuredResponse("research_synthesis")],
+      ["outlining", buildStructuredResponse("article_outlining")],
+      ["drafting", buildStructuredResponse("article_writing")],
+      ["independent_review", buildStructuredResponse("medical_evidence_review", { needsRevision: false })],
+      ["revision", buildStructuredResponse("article_writing")],
+      ["reference_check", await createResearchOverride().providers.pubmed()],
+      ["duplicate_check", { passed: true, highestScore: 0.1, reason: "unique", matches: [] }],
+    ] as const) {
+      await env.DB
+        .prepare("UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ? WHERE job_id = ? AND step_name = ?")
+        .bind(JSON.stringify(out), jobId, step)
+        .run();
+    }
+
+    let dispatchedNextStep = "";
+    const hop1 = await runArticleJobPipeline({
+      env,
+      jobId,
+      maxInvocationDurationMs: 45_000,
+      isolateSubmissionInvocation: true,
+      adapterFactory: makeMockAdapter(),
+      researchProviderOverride: createResearchOverride(),
+      dispatchContinuation: async (req) => {
+        dispatchedNextStep = req.nextStepName || "";
+      },
+    });
+    assert.equal(hop1.status, "queued");
+    assert.equal(hop1.continued, true);
+    assert.equal(hop1.nextStep, "dentalfy_submission");
+    assert.equal(dispatchedNextStep, "dentalfy_submission");
+    assert.equal(submittedPayloads.length, 0, "dentalfy_submission must yield before executing HTTP POST");
+
+    // Next fresh invocation starts directly on dentalfy_submission and completes
+    const hop2 = await runArticleJobPipeline({
+      env,
+      jobId,
+      maxInvocationDurationMs: 24_000,
+      isolateSubmissionInvocation: true,
+      adapterFactory: makeMockAdapter(),
+      researchProviderOverride: createResearchOverride(),
+    });
+    assert.equal(hop2.status, "completed");
+    assert.equal(submittedPayloads.length, 1);
+
+    // Simulate concurrent race where article_jobs.status was left 'queued' despite all 11 job_steps already completed
+    const { prepareJobForCheckpointRetry } = await import("../src/jobs/pipeline.ts");
+    await env.DB
+      .prepare("UPDATE article_jobs SET status = 'queued', current_stage = 'dentalfy_submission' WHERE id = ?")
+      .bind(jobId)
+      .run();
+
+    const retryAttempt = await prepareJobForCheckpointRetry(env.DB, jobId, { force: true });
+    assert.equal(retryAttempt.ok, false);
+    if (!retryAttempt.ok) assert.equal(retryAttempt.statusCode, 409);
+
+    const reconciledJob = await env.DB
+      .prepare("SELECT status, current_stage, dentalfy_post_id FROM article_jobs WHERE id = ?")
+      .bind(jobId)
+      .first<any>();
+    assert.equal(reconciledJob.status, "completed");
+    assert.equal(reconciledJob.current_stage, "completed");
+    assert.ok(reconciledJob.dentalfy_post_id);
+  });
 });
