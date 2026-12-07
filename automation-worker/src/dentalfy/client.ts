@@ -251,6 +251,14 @@ function classifyDentalfyHttpError(
   if (status === 403) return new DentalfyClientError(msg || "عدم دسترسی در حساب دنتالفای", 403, "forbidden", detailsExtra);
   if (status === 409) return new DentalfyClientError(msg || "تضاد یا مقاله تکراری در دنتالفای", 409, "conflict", detailsExtra);
   if (status === 429) return new DentalfyClientError(msg || "محدودیت نرخ درخواست در دنتالفای", 429, "rate_limited", detailsExtra);
+  if (status === 413) {
+    return new DentalfyClientError(
+      msg || "حجم تصویر ارسالی از سقف مجاز سرور دنتالفای بیشتر است (HTTP 413).",
+      413,
+      "validation",
+      detailsExtra
+    );
+  }
   if (status === 400 || status === 422) return new DentalfyClientError(msg || "خطای اعتبارسنجی ورودی دنتالفای", status, "validation", detailsExtra);
   return new DentalfyClientError(msg || `HTTP ${status}`, status, "unavailable", detailsExtra);
 }
@@ -535,15 +543,23 @@ const DISALLOWED_EXTERNAL_MEDIA_HOSTS = [
   "images.unsplash.com",
   "wikimedia.org",
   "upload.wikimedia.org",
+  "thumb.wikimedia.org",
   "openverse.org",
   "api.openverse.org",
   "pexels.com",
   "images.pexels.com",
   "pixabay.com",
   "cdn.pixabay.com",
+  "staticflickr.com",
+  "live.staticflickr.com",
+  "flickr.com",
   "shutterstock.com",
   "istockphoto.com",
   "gettyimages.com",
+  "depositphotos.com",
+  "dreamstime.com",
+  "123rf.com",
+  "alamy.com",
 ];
 
 function stripWwwHost(host: string): string {
@@ -596,6 +612,16 @@ export function validateUploadedDentalfyMediaUrl(
   }
 
   const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(host)
+  ) {
+    return { ok: false, error: `آدرس رسانه بازگشتی نامعتبر یا محلی است (${host}).` };
+  }
+
   for (const blocked of DISALLOWED_EXTERNAL_MEDIA_HOSTS) {
     if (host === blocked || host.endsWith(`.${blocked}`)) {
       return { ok: false, error: `آدرس بازگشتی به دامنه خارجی غیرمجاز (${host}) اشاره دارد.` };
@@ -605,9 +631,19 @@ export function validateUploadedDentalfyMediaUrl(
   const baseRoot = stripWwwHost(base.hostname);
   const returnedRoot = stripWwwHost(host);
   const isSameDentalfySite = returnedRoot === baseRoot || returnedRoot.endsWith(`.${baseRoot}`);
-  const isDentalfyCloudinary = host === "res.cloudinary.com" || host.endsWith(".cloudinary.com");
+  const isDentalfyStorageCdn =
+    host === "res.cloudinary.com" ||
+    host.endsWith(".cloudinary.com") ||
+    host.endsWith(".blob.vercel-storage.com") ||
+    host.endsWith(".r2.dev") ||
+    host.endsWith(".amazonaws.com") ||
+    host.endsWith(".digitaloceanspaces.com") ||
+    host.endsWith(".supabase.co") ||
+    host === "utfs.io" ||
+    host.endsWith(".ufs.sh") ||
+    host.endsWith(".uploadthing.com");
 
-  if (!isSameDentalfySite && !isDentalfyCloudinary) {
+  if (!isSameDentalfySite && !isDentalfyStorageCdn) {
     return {
       ok: false,
       error: `آدرس رسانه بازگشتی (${host}) متعلق به دامنه دنتالفای یا مخزن رسانه تأییدشده نیست.`,
@@ -664,12 +700,23 @@ export async function uploadDentalfyMedia(
     throw new DentalfyClientError(msg, status, code, { endpoint, authMode: "author_session" });
   }
 
+  // Vercel Serverless Functions enforce a ~4.5 MB JSON body ceiling; base64 expands bytes by ~33.4%.
+  if (input.bytes.byteLength > 3_150_000) {
+    throw new DentalfyClientError(
+      `حجم تصویر (${Math.round(input.bytes.byteLength / 1024)} KB) پس از کدگذاری Base64 از سقف مجاز آپلود عبور می‌کند.`,
+      413,
+      "validation",
+      { endpoint, authMode: "author_session" }
+    );
+  }
+
   const baseUrl = await resolveDentalfyBaseUrl(env);
   const dataUri = `data:${input.mimeType};base64,${bytesToBase64(input.bytes)}`;
   const bodyJson = JSON.stringify({
     file: dataUri,
     fileType: "image",
     title: input.title,
+    fileName: input.fileName,
   });
 
   const sendUpload = async (token: string, cookieHeader?: string) => {
@@ -686,7 +733,7 @@ export async function uploadDentalfyMedia(
         headers,
         body: bodyJson,
       },
-      30_000
+      25_000
     );
   };
 
@@ -739,7 +786,16 @@ export async function uploadDentalfyMedia(
   }
 
   const rawReturnedUrl = String(
-    parsed.url || parsed.fileUrl || parsed.media?.url || parsed.data?.url || parsed.result?.url || ""
+    parsed.url ||
+      parsed.secure_url ||
+      parsed.fileUrl ||
+      parsed.media?.url ||
+      parsed.media?.secure_url ||
+      parsed.data?.url ||
+      parsed.data?.secure_url ||
+      parsed.result?.url ||
+      parsed.file?.url ||
+      ""
   ).trim();
   const validatedUrl = validateUploadedDentalfyMediaUrl(rawReturnedUrl, baseUrl, input.sourceImageUrl);
   if (!validatedUrl.ok) {

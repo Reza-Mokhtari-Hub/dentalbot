@@ -1032,4 +1032,153 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.ok(!serializedLogs.includes("author-cookie-secret-xyz"));
     assert.ok(!serializedLogs.includes("super-secret-author-password"));
   });
+
+  it("21. Recovers via fallbackUrl, broad clinical fallback, HTTP 413 skip, Vercel Blob CDN acceptance, and noise filtering", async () => {
+    // A. Noise filter blocks veterinary, toy, museum, military, and short nonsense titles
+    for (const badTitle of [
+      "Canine periodontal disease in dog",
+      "Wind up chattering teeth toy",
+      "Dental Drill Cochlear Implant museumsvictoria",
+      "US Navy Dental Technician Petty Officer",
+      "!",
+    ]) {
+      const sc = scoreImageCandidate(
+        {
+          provider: "wikimedia",
+          id: "noise",
+          title: badTitle,
+          directUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a1/dental.jpg",
+          width: 1280,
+          height: 853,
+          licenseCode: "CC BY 4.0",
+          queryUsed: "dental implant",
+        },
+        {
+          queries: ["dental implant", "periodontitis"],
+          preferredMinWidth: 1200,
+          preferredMinHeight: 630,
+          hardMinWidth: 800,
+          hardMinHeight: 420,
+        }
+      );
+      assert.equal(sc.accepted, false, `Expected rejection for noisy title: ${badTitle}`);
+    }
+
+    // B. validateUploadedDentalfyMediaUrl accepts Vercel Blob / R2 and rejects Flickr
+    assert.equal(
+      validateUploadedDentalfyMediaUrl(
+        "https://abc123.public.blob.vercel-storage.com/dental-cover.jpg",
+        "https://dentalfy.ir"
+      ).ok,
+      true
+    );
+    assert.equal(
+      validateUploadedDentalfyMediaUrl("https://cdn.r2.dev/dental-cover.jpg", "https://dentalfy.ir").ok,
+      true
+    );
+    assert.equal(
+      validateUploadedDentalfyMediaUrl("https://live.staticflickr.com/123/a_b.jpg", "https://dentalfy.ir").ok,
+      false
+    );
+
+    // C. acquireAndUploadFeaturedImage recovers when primary URL returns 403 -> fallbackUrl, and skips 413 -> second candidate
+    const { env } = await setupEnv();
+    const pngBytes = makeValidPngBytes(1280, 720);
+    let firstCandidateUploadTries = 0;
+
+    const mockExternalFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        const qParam = new URL(u).searchParams.get("gsrsearch") || "";
+        // Narrow query returns nothing; broad fallback ("dental clinic" / "dentist" / "dentistry") returns 2 candidates
+        if (!qParam.includes("dental clinic") && !qParam.includes("dentist")) {
+          return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: {
+                "1": {
+                  pageid: 101,
+                  title: "File:Dental_clinic_room.jpg",
+                  imageinfo: [
+                    {
+                      url: "https://upload.wikimedia.org/wikipedia/commons/1/11/Dental_clinic_room.jpg",
+                      thumburl: "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/11/Dental_clinic_room.jpg/1280px-Dental_clinic_room.jpg",
+                      width: 2400,
+                      height: 1600,
+                      thumbwidth: 1280,
+                      thumbheight: 853,
+                      size: 1_500_000,
+                      mime: "image/jpeg",
+                      extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" } },
+                    },
+                  ],
+                },
+                "2": {
+                  pageid: 102,
+                  title: "File:Dentist_treatment_chair.jpg",
+                  imageinfo: [
+                    {
+                      url: "https://upload.wikimedia.org/wikipedia/commons/2/22/Dentist_treatment_chair.jpg",
+                      width: 1280,
+                      height: 720,
+                      size: 300_000,
+                      mime: "image/jpeg",
+                      extmetadata: { LicenseShortName: { value: "CC0" } },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      // First candidate thumb returns 403, fallback original returns 200 valid PNG, then Dentalfy rejects it with 413
+      if (u.includes("1280px-Dental_clinic_room.jpg")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (u.includes("Dental_clinic_room.jpg") || u.includes("Dentist_treatment_chair.jpg")) {
+        return new Response(toBody(pngBytes), { status: 200, headers: { "Content-Type": "image/png" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    env.LOCAL_DENTALFY_FETCH = async (path, init) => {
+      if (path === "/api/media/list") return new Response(JSON.stringify([]), { status: 200 });
+      if (path === "/api/media/upload") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (String(body.fileName || "").includes("chair") || firstCandidateUploadTries >= 1) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              _id: "media-vercel-blob-2",
+              url: "https://xyz.public.blob.vercel-storage.com/dentist-chair.png",
+            }),
+            { status: 201 }
+          );
+        }
+        firstCandidateUploadTries++;
+        return new Response(JSON.stringify({ error: "Payload Too Large" }), { status: 413 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const res = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-resilience-21",
+      title: "راهنمای بالینی تخصصی برای تشخیص پوسیدگی نهان",
+      externalFetchFn: mockExternalFetch as typeof fetch,
+    });
+
+    assert.equal(res.status, "uploaded");
+    assert.equal(firstCandidateUploadTries, 1, "HTTP 413 must stop retrying the same candidate immediately");
+    assert.equal(res.dentalfyMediaId, "media-vercel-blob-2");
+    assert.equal(res.dentalfyUrl, "https://xyz.public.blob.vercel-storage.com/dentist-chair.png");
+  });
 });
+

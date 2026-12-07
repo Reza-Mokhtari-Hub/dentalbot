@@ -225,7 +225,7 @@ export function EditorialStrategyModule({
   const [imgMinWidth, setImgMinWidth] = React.useState(1200);
   const [imgMinHeight, setImgMinHeight] = React.useState(630);
   const [imgMaxRetries, setImgMaxRetries] = React.useState(2);
-  const [imgMaxDownloadMb, setImgMaxDownloadMb] = React.useState(4);
+  const [imgMaxDownloadMb, setImgMaxDownloadMb] = React.useState(2);
   const [imgIncludeAttrib, setImgIncludeAttrib] = React.useState(false);
   const [imgProviders, setImgProviders] = React.useState({
     openverse: true,
@@ -360,7 +360,7 @@ export function EditorialStrategyModule({
         setImgMinWidth(Number(im.preferredMinWidth || 1200));
         setImgMinHeight(Number(im.preferredMinHeight || 630));
         setImgMaxRetries(Number(im.maxImageRetries ?? 2));
-        setImgMaxDownloadMb(Math.max(1, Math.min(5, Math.round(Number(im.maxDownloadBytes || 4194304) / (1024 * 1024)))));
+        setImgMaxDownloadMb(Math.max(1, Math.min(3, Math.round(Number(im.maxDownloadBytes || 2200000) / (1024 * 1024)))));
         setImgIncludeAttrib(Boolean(im.includeAttributionNote));
         if (im.providers && typeof im.providers === "object") {
           setImgProviders({
@@ -473,7 +473,7 @@ export function EditorialStrategyModule({
                 preferredMinWidth: imgMinWidth,
                 preferredMinHeight: imgMinHeight,
                 maxImageRetries: imgMaxRetries,
-                maxDownloadBytes: Math.max(1, Math.min(5, imgMaxDownloadMb)) * 1024 * 1024,
+                maxDownloadBytes: Math.max(1, Math.min(3, imgMaxDownloadMb)) * 1024 * 1024,
                 includeAttributionNote: imgIncludeAttrib,
                 providers: imgProviders,
                 ...(unsplashKeyInput.trim() ? { unsplashAccessKey: unsplashKeyInput.trim() } : {}),
@@ -821,7 +821,7 @@ export function EditorialStrategyModule({
                 id="img-maxmb"
                 type="number"
                 min={1}
-                max={5}
+                max={3}
                 value={imgMaxDownloadMb}
                 onChange={(e) => setImgMaxDownloadMb(Number(e.target.value))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"

@@ -124,7 +124,7 @@ export const DEFAULT_IMAGE_SETTINGS: ImageWorkflowSettings = {
   preferredMinHeight: 630,
   hardMinWidth: 800,
   hardMinHeight: 420,
-  maxDownloadBytes: 4 * 1024 * 1024, // <= 5 MB Dentalfy AuthorDashboard cap
+  maxDownloadBytes: 2_200_000, // <= 2.2 MB raw (~2.95 MB base64 JSON, safely under Vercel 4.5 MB cap)
   maxCandidatesToEvaluate: 8,
   maxSearchQueries: 4,
   maxImageRetries: 2,
@@ -139,41 +139,36 @@ const MAX_IMAGE_HISTORY_ITEMS = 300;
 const MAX_REDIRECT_HOPS = 4;
 
 const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
-  [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو/i, ["endodontic root canal treatment", "dental root canal"]],
-  [/کانال ریشه|اپکس|فایل اندو|گوتاپرکا/i, ["root canal endodontics tooth"]],
-  [/پالپ|پالپوتومی|پالپکتومی/i, ["dental pulp endodontic"]],
-  [/ایمپلنت|فیکسچر|اباتمنت/i, ["dental implant abutment", "dental implant surgery"]],
-  [/استئواینتگریشن|پیوند استخوان|سینوس لیفت/i, ["dental bone graft implant", "oral surgery implant"]],
-  [/کامپوزیت|رزین کامپوزیت|ترمیم همرنگ/i, ["dental composite filling restoration"]],
-  [/ونیر|لمینت|لامینیت|سرامیک|پرسلین/i, ["dental porcelain veneer ceramic"]],
-  [/زیرکونیا|روکش دندان|پروتز ثابت/i, ["dental crown zirconia ceramic"]],
-  [/اینله|آنله|باندینگ|اسید اچ|ادهزیو/i, ["dental adhesive bonding restoration"]],
-  [/پوسیدگی|دنتین|مینای دندان|فلوراید/i, ["dental caries tooth enamel"]],
-  [/آمالگام|پرکردن دندان/i, ["dental restoration tooth filling"]],
-  [/پریودنتال|پریودنتیت|ژنژیویت|بیماری لثه|لثه/i, ["periodontal gingiva dental examination"]],
-  [/جرم[‌\s]?گیری|بروساژ|پاکت پریودنتال/i, ["dental scaling prophylaxis hygiene"]],
-  [/پیوند لثه|فرنکتومی|جراحی لثه/i, ["periodontal gum surgery dentistry"]],
-  [/ارتودنسی|براکت|الاینر|ریتینر|ارتوپدی فک/i, ["orthodontic dental braces aligner"]],
-  [/مال[‌\s]?اکلوژن|اکلوژن|اورجت|دیپ بایت|کراس بایت/i, ["dental occlusion malocclusion orthodontics"]],
-  [/فضانگهدار|دندان شیری|دندانپزشکی کودکان|اطفال/i, ["pediatric dentistry primary teeth"]],
-  [/فیشور سیلانت|شیارپوش/i, ["dental fissure sealant molar"]],
-  [/پروتز متحرک|دنچر|دست[‌\s]?دندان|بریج/i, ["dental prosthesis denture bridge"]],
-  [/جراحی دهان|دندان عقل|نهفته|کشیدن دندان/i, ["oral surgery impacted wisdom tooth"]],
-  [/آبسه|کیست|عفونت دندانی|سلولیت/i, ["dental abscess radiograph oral"]],
-  [/بی[‌\s]?حسی|لیدوکائین|بلوک عصبی/i, ["dental local anesthesia injection"]],
-  [/رادیوگرافی|پری[‌\s]?اپیکال|بیت[‌\s]?وینگ/i, ["dental radiograph xray tooth"]],
-  [/سی[‌\s]?بی[‌\s]?سی[‌\s]?تی|cbct|opg|پانورامیک/i, ["dental panoramic radiograph cbct"]],
-  [/تی[‌\s]?ام[‌\s]?جی|مفصل گیجگاهی|براکسیسم|دندان[‌\s]?قروچه/i, ["temporomandibular joint dental bruxism"]],
-  [/بلیچینگ|سفید کردن دندان/i, ["dental teeth whitening bleaching"]],
-  [/اسکنر داخل دهانی|دیجیتال|cad[\s/-]*cam/i, ["digital dentistry intraoral scanner"]],
-  [/کنترل عفونت|استریلیزاسیون|اتوکلاو/i, ["dental sterilization autoclave instruments"]],
-  [/لیزر دندانپزشکی|فوتودینامیک/i, ["dental laser therapy clinic"]],
-  [/ضایعه دهانی|پاتولوژی|بیوپسی|زخم دهان|لکوپلاکیا/i, ["oral pathology mucosal examination"]],
-  [/خشکی دهان|زروستومیا|بزاق/i, ["oral health salivary gland dentistry"]],
-  [/بوی بد دهان|هالیتوزیس|بهداشت دهان/i, ["oral hygiene dental care"]],
-  [/تروما|آولشن|شکستگی دندان/i, ["dental trauma fractured tooth"]],
-  [/مولر|پرمولر|کانین|انسیزور/i, ["molar tooth dental anatomy"]],
-  [/فک بالا|ماگزیلا|فک پایین|مندیبل/i, ["maxilla mandible dental anatomy"]],
+  [/درمان ریشه|عصب[‌\s]?کشی|اندودنتیکس|اندو|اوبتوراسیون|گوتاپرکا|کانال ریشه|اپکس/i, ["root canal", "endodontics"]],
+  [/پالپ|پالپوتومی|پالپکتومی/i, ["root canal", "dental tooth"]],
+  [/پری[‌\s-]?ایمپلنت|ایمپلنت|فیکسچر|اباتمنت/i, ["dental implant", "oral surgery"]],
+  [/استئواینتگریشن|پیوند استخوان|سینوس لیفت/i, ["dental implant", "bone graft dental"]],
+  [/کامپوزیت|رزین کامپوزیت|ترمیم همرنگ/i, ["dental composite", "dental filling"]],
+  [/ونیر|لمینت|لامینیت|سرامیک|پرسلین|طراحی لبخند/i, ["dental veneer", "cosmetic dentistry"]],
+  [/زیرکونیا|روکش دندان|پروتز ثابت/i, ["dental crown", "zirconia crown"]],
+  [/اینله|آنله|باندینگ|اسید اچ|ادهزیو/i, ["dental restoration", "dental bonding"]],
+  [/پوسیدگی|دنتین|مینای دندان|فلوراید|فیشور سیلانت|شیارپوش/i, ["dental caries", "tooth enamel"]],
+  [/آمالگام|پرکردن دندان/i, ["dental filling", "dental caries"]],
+  [/پریودنتال|پریودنتیت|ژنژیویت|بیماری لثه|لثه/i, ["periodontitis", "gingivitis"]],
+  [/جرم[‌\s]?گیری|بروساژ|پاکت پریودنتال/i, ["dental scaling", "periodontitis"]],
+  [/پیوند لثه|فرنکتومی|جراحی لثه/i, ["gum surgery dental", "periodontitis"]],
+  [/ارتودنسی|براکت|الاینر|ریتینر|ارتوپدی فک|فضانگهدار/i, ["dental braces", "orthodontics"]],
+  [/مال[‌\s]?اکلوژن|اکلوژن|اورجت|دیپ بایت|کراس بایت/i, ["orthodontics", "dental braces"]],
+  [/دندان شیری|دندانپزشکی کودکان|اطفال/i, ["pediatric dentistry", "child dentist"]],
+  [/پروتز متحرک|دنچر|دست[‌\s]?دندان|بریج|قالب[‌\s]?گیری/i, ["dental denture", "dental prosthesis"]],
+  [/جراحی دهان|دندان عقل|نهفته|کشیدن دندان/i, ["wisdom tooth", "oral surgery"]],
+  [/آبسه|کیست|عفونت دندانی|سلولیت/i, ["dental abscess", "dental xray"]],
+  [/بی[‌\s]?حسی|لیدوکائین|بلوک عصبی/i, ["dental anesthesia", "dentist treatment"]],
+  [/رادیوگرافی|پری[‌\s]?اپیکال|بیت[‌\s]?وینگ|سی[‌\s]?بی[‌\s]?سی[‌\s]?تی|cbct|opg|پانورامیک/i, ["dental radiograph", "dental xray"]],
+  [/تی[‌\s]?ام[‌\s]?جی|مفصل گیجگاهی|براکسیسم|دندان[‌\s]?قروچه/i, ["temporomandibular joint", "dental jaw"]],
+  [/بلیچینگ|سفید کردن دندان|حساسیت دندانی|حساسیت دندان/i, ["teeth whitening", "dental care"]],
+  [/اسکنر داخل دهانی|دیجیتال|اپلیکیشن|کلینیکال|مطب|نرم[‌\s]?افزار|cad[\s/-]*cam/i, ["dental clinic", "digital dentistry"]],
+  [/کنترل عفونت|استریلیزاسیون|اتوکلاو/i, ["dental autoclave", "dental instruments"]],
+  [/لیزر دندانپزشکی|فوتودینامیک/i, ["dental laser", "dental clinic"]],
+  [/ضایعه دهانی|پاتولوژی|بیوپسی|زخم دهان|لکوپلاکیا/i, ["oral pathology", "oral examination"]],
+  [/خشکی دهان|زروستومیا|بزاق|بوی بد دهان|هالیتوزیس|بهداشت دهان/i, ["oral hygiene", "dental care"]],
+  [/تروما|آولشن|شکستگی دندان/i, ["dental trauma", "broken tooth"]],
+  [/مولر|پرمولر|کانین|انسیزور|فک بالا|ماگزیلا|فک پایین|مندیبل/i, ["molar tooth", "dental anatomy"]],
 ];
 
 const QUERY_STOPWORDS = new Set([
@@ -213,6 +208,24 @@ const BANNED_STOCK_OR_UI_TOKENS = [
   "diploma",
   "business-card",
   "qr-code",
+  "cochlear",
+  "chattering teeth",
+  "wind-up",
+  "wind up",
+  "swaging",
+  "museumsvictoria",
+  "state archives",
+  "halloween",
+  "costume",
+  "toy",
+  "veterinary",
+  "animal",
+  "puppy",
+  "feline",
+  "equine",
+  "wildlife",
+  "dog ",
+  "dogs ",
 ];
 
 const OFF_TOPIC_PORTRAIT_TOKENS = [
@@ -229,15 +242,27 @@ const OFF_TOPIC_PORTRAIT_TOKENS = [
   "thumbs up",
   "businesswoman",
   "businessman",
+  "us navy",
+  "petty officer",
+  "corpsman",
+  "air force",
+  "marine corps",
+  "antique",
+  "vintage",
+  "19th century",
+  "18th century",
+  "singer",
+  "actor",
 ];
 
 const DENTAL_DOMAIN_KEYWORDS = [
   "dental", "dentist", "dentistry", "tooth", "teeth", "oral", "molar", "incisor", "canine",
   "enamel", "dentin", "pulp", "root canal", "endodontic", "implant", "abutment", "orthodontic",
-  "braces", "aligner", "periodontal", "gingiva", "gums", "crown", "veneer", "zirconia",
-  "composite", "caries", "radiograph", "x-ray", "xray", "cbct", "panoramic", "prosthesis",
-  "denture", "maxilla", "mandible", "jaw", "hygiene", "fluoride", "sealant", "scaling",
-  "laser", "scanner", "cad/cam", "instrument", "clinic", "surgery", "pathology",
+  "braces", "aligner", "periodontal", "periodontitis", "gingiva", "gingivitis", "gums",
+  "crown", "veneer", "zirconia", "composite", "caries", "radiograph", "x-ray", "xray",
+  "cbct", "panoramic", "prosthesis", "denture", "maxilla", "mandible", "jaw", "hygiene",
+  "fluoride", "sealant", "scaling", "whitening", "bleaching", "laser", "scanner", "cad/cam",
+  "instrument", "clinic", "surgery", "pathology",
 ];
 
 function maskShortKey(raw: string): string {
@@ -274,7 +299,7 @@ export function normalizeImageSettings(raw: unknown): ImageWorkflowSettings {
     preferredMinHeight: clampNum(input.preferredMinHeight, DEFAULT_IMAGE_SETTINGS.preferredMinHeight, 420, 2160),
     hardMinWidth: clampNum(input.hardMinWidth, DEFAULT_IMAGE_SETTINGS.hardMinWidth, 400, 1920),
     hardMinHeight: clampNum(input.hardMinHeight, DEFAULT_IMAGE_SETTINGS.hardMinHeight, 240, 1080),
-    maxDownloadBytes: clampNum(input.maxDownloadBytes, DEFAULT_IMAGE_SETTINGS.maxDownloadBytes, 256 * 1024, 5 * 1024 * 1024),
+    maxDownloadBytes: clampNum(input.maxDownloadBytes, DEFAULT_IMAGE_SETTINGS.maxDownloadBytes, 256 * 1024, 3_000_000),
     maxCandidatesToEvaluate: clampNum(input.maxCandidatesToEvaluate, DEFAULT_IMAGE_SETTINGS.maxCandidatesToEvaluate, 3, 20),
     maxSearchQueries: clampNum(input.maxSearchQueries, DEFAULT_IMAGE_SETTINGS.maxSearchQueries, 1, 6),
     maxImageRetries: clampNum(input.maxImageRetries, DEFAULT_IMAGE_SETTINGS.maxImageRetries, 0, 4),
@@ -676,14 +701,15 @@ export function buildImageSearchQueries(params: {
     .map(([tok]) => tok);
 
   if (topClinicalTokens.length >= 2) {
-    addQuery(`dental ${topClinicalTokens.slice(0, 3).join(" ")}`);
+    addQuery(`dental ${topClinicalTokens.slice(0, 2).join(" ")}`);
   } else if (topClinicalTokens.length === 1) {
-    addQuery(`dental ${topClinicalTokens[0]} clinical`);
+    addQuery(`dental ${topClinicalTokens[0]}`);
   }
 
-  // 3. Fallback clinical dentistry anchor query
-  addQuery("dental clinical treatment tooth");
-  addQuery("dentistry oral health anatomy");
+  // 3. Reliable broad clinical dentistry fallback queries
+  addQuery("dental clinic");
+  addQuery("dentistry");
+  addQuery("dentist");
 
   return queries.slice(0, maxQ);
 }
@@ -713,20 +739,26 @@ export function scoreImageCandidate(
     };
   }
 
-  // 3. Disallow SVG / GIF / stock watermarks / UI icons
+  // 3. Disallow SVG / GIF / TIFF / stock watermarks / UI icons / nonsense titles
   const lowerUrl = candidate.directUrl.toLowerCase();
-  const lowerTitle = String(candidate.title || "").toLowerCase();
+  const lowerTitle = String(candidate.title || "").trim().toLowerCase();
   const lowerMime = String(candidate.mimeType || "").toLowerCase();
   const lowerTags = (candidate.tags || []).join(" ").toLowerCase();
   const allText = `${lowerTitle} ${lowerUrl} ${lowerTags}`;
 
+  if (lowerTitle.replace(/[^a-z0-9\u0600-\u06ff]+/gi, "").length < 3) {
+    return { accepted: false, score: -100, rejectReason: "Candidate title lacks meaningful description" };
+  }
+
   if (
     lowerMime.includes("svg") ||
     lowerMime.includes("gif") ||
+    lowerMime.includes("tiff") ||
+    lowerMime.includes("bmp") ||
     lowerMime.includes("html") ||
-    /\.(svg|gif|bmp|ico|pdf|html)(\?|$)/i.test(lowerUrl)
+    /\.(svg|gif|bmp|ico|pdf|html|tif|tiff|xcf)(\?|$)/i.test(lowerUrl)
   ) {
-    return { accepted: false, score: -100, rejectReason: "Unsupported image format (SVG/GIF/HTML)" };
+    return { accepted: false, score: -100, rejectReason: "Unsupported image format (SVG/GIF/TIFF/HTML)" };
   }
 
   for (const banned of BANNED_STOCK_OR_UI_TOKENS) {
@@ -779,11 +811,24 @@ export function scoreImageCandidate(
     return { accepted: false, score: -20, rejectReason: "Lacks dental/clinical relevance in title or tags" };
   }
 
-  // Penalize generic portrait / office lifestyle fluff
+  // Penalize generic portrait / military / historical / office lifestyle fluff
   for (const fluff of OFF_TOPIC_PORTRAIT_TOKENS) {
     if (allText.includes(fluff)) {
       score -= 35;
     }
+  }
+
+  // Prefer direct reliable image CDNs over Flickr (which frequently returns 403/429 to automated fetchers)
+  if (
+    lowerUrl.includes("upload.wikimedia.org") ||
+    lowerUrl.includes("thumb.wikimedia.org") ||
+    lowerUrl.includes("images.unsplash.com") ||
+    lowerUrl.includes("images.pexels.com") ||
+    lowerUrl.includes("cdn.pixabay.com")
+  ) {
+    score += 15;
+  } else if (lowerUrl.includes("staticflickr.com")) {
+    score -= 15;
   }
 
   // Resolution & landscape bonuses
@@ -810,13 +855,11 @@ export async function searchOpenverseCandidates(
   const url = new URL("https://api.openverse.org/v1/images/");
   url.searchParams.set("q", query);
   url.searchParams.set("license_type", "commercial");
-  url.searchParams.set("page_size", "15");
-  url.searchParams.set("aspect_ratio", "wide");
-  url.searchParams.set("size", "large,medium");
+  url.searchParams.set("page_size", "20");
   url.searchParams.set("mature", "false");
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), 6_000);
   try {
     const res = await fetchFn(url.toString(), {
       method: "GET",
@@ -840,7 +883,7 @@ export async function searchOpenverseCandidates(
         landingUrl: typeof r.foreign_landing_url === "string" ? r.foreign_landing_url : undefined,
         width: Number(r.width || 0) || undefined,
         height: Number(r.height || 0) || undefined,
-        mimeType: typeof r.filetype === "string" ? `image/${r.filetype.replace(/^\./, "")}` : undefined,
+        mimeType: typeof r.filetype === "string" && r.filetype ? `image/${r.filetype.replace(/^\./, "")}` : undefined,
         sizeBytes: Number(r.filesize || 0) || undefined,
         licenseCode: String(r.license || "").toUpperCase(),
         licenseUrl: typeof r.license_url === "string" ? r.license_url : undefined,
@@ -872,10 +915,10 @@ export async function searchWikimediaCandidates(
   url.searchParams.set("gsrlimit", "15");
   url.searchParams.set("prop", "imageinfo");
   url.searchParams.set("iiprop", "url|size|mime|extmetadata");
-  url.searchParams.set("iiurlwidth", "1600");
+  url.searchParams.set("iiurlwidth", "1280");
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), 6_000);
   try {
     const res = await fetchFn(url.toString(), {
       method: "GET",
@@ -900,12 +943,34 @@ export async function searchWikimediaCandidates(
       const artist = String(ext.Artist?.value || "").replace(/<[^>]+>/g, "").trim();
       const desc = String(ext.ImageDescription?.value || "").replace(/<[^>]+>/g, "").trim();
       const origSize = Number(ii.size || 0);
+      const origW = Number(ii.width || 0);
+      const origH = Number(ii.height || 0);
+      const origMime = String(ii.mime || "").toLowerCase();
+      const hasSafeThumb = typeof ii.thumburl === "string" && ii.thumburl.startsWith("https://");
+      const origIsUnsupportedRaster =
+        origMime.includes("tiff") || origMime.includes("bmp") || origMime.includes("xcf");
 
-      // Prefer original direct URL if within maxDownloadBytes; otherwise use 1600px JPEG/PNG thumburl if available
-      const useThumb = origSize > maxDownloadBytes && typeof ii.thumburl === "string" && ii.thumburl.startsWith("https://");
-      const chosenUrl = useThumb ? String(ii.thumburl) : String(ii.url);
-      const chosenW = useThumb ? Number(ii.thumbwidth || ii.width || 0) : Number(ii.width || 0);
-      const chosenH = useThumb ? Number(ii.thumbheight || ii.height || 0) : Number(ii.height || 0);
+      if (origIsUnsupportedRaster && !hasSafeThumb) continue;
+
+      // Prefer 1280px thumbnail whenever original exceeds 900 KB or 1600px width, or is TIFF/BMP (keeps upload fast & well under Vercel 4.5 MB JSON cap)
+      const preferThumb =
+        hasSafeThumb &&
+        (origIsUnsupportedRaster || origSize > Math.min(900_000, maxDownloadBytes) || origW > 1600 || origH > 1400);
+
+      const chosenUrl = preferThumb ? String(ii.thumburl) : String(ii.url);
+      const fallbackUrl =
+        preferThumb && !origIsUnsupportedRaster && origSize > 0 && origSize <= maxDownloadBytes
+          ? String(ii.url)
+          : !preferThumb && hasSafeThumb
+          ? String(ii.thumburl)
+          : undefined;
+      const chosenW = preferThumb ? Number(ii.thumbwidth || origW || 0) : origW;
+      const chosenH = preferThumb ? Number(ii.thumbheight || origH || 0) : origH;
+      const effectiveMime = preferThumb
+        ? chosenUrl.toLowerCase().includes(".png")
+          ? "image/png"
+          : "image/jpeg"
+        : origMime || undefined;
       const titleClean = String(page.title || "")
         .replace(/^File:/i, "")
         .replace(/\.[a-z0-9]+$/i, "")
@@ -916,12 +981,12 @@ export async function searchWikimediaCandidates(
         id: String(page.pageid || chosenUrl),
         title: desc ? `${titleClean} ${desc.slice(0, 140)}` : titleClean,
         directUrl: chosenUrl,
-        fallbackUrl: typeof ii.thumburl === "string" ? ii.thumburl : undefined,
+        fallbackUrl,
         landingUrl: typeof ii.descriptionurl === "string" ? ii.descriptionurl : undefined,
         width: chosenW || undefined,
         height: chosenH || undefined,
-        mimeType: typeof ii.mime === "string" ? ii.mime : undefined,
-        sizeBytes: useThumb ? undefined : origSize || undefined,
+        mimeType: effectiveMime,
+        sizeBytes: preferThumb ? undefined : origSize || undefined,
         licenseCode: licenseShort,
         licenseUrl: licenseUrl || undefined,
         creator: artist || undefined,
@@ -1575,57 +1640,81 @@ export async function acquireAndUploadFeaturedImage(params: {
   );
 
   // Search enabled providers across prioritized queries
-  const rawPool: Omit<ImageCandidate, "relevanceScore">[] = [];
-  for (const q of queries) {
-    if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
-    const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
-    if (settings.providers.openverse) {
-      searches.push(searchOpenverseCandidates(q, externalFetch));
+  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 3_000_000);
+  const runSearchQueries = async (queryBatch: string[]): Promise<Omit<ImageCandidate, "relevanceScore">[]> => {
+    const collected: Omit<ImageCandidate, "relevanceScore">[] = [];
+    for (const q of queryBatch) {
+      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+      const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
+      if (settings.providers.openverse) {
+        searches.push(searchOpenverseCandidates(q, externalFetch));
+      }
+      if (settings.providers.wikimedia) {
+        searches.push(searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch));
+      }
+      if (settings.providers.unsplash && keys.unsplash) {
+        searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
+      }
+      if (settings.providers.pexels && keys.pexels) {
+        searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
+      }
+      if (settings.providers.pixabay && keys.pixabay) {
+        searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
+      }
+      const batch = await Promise.all(searches);
+      for (const items of batch) {
+        collected.push(...items);
+      }
+      if (collected.length >= 28) break;
     }
-    if (settings.providers.wikimedia) {
-      searches.push(searchWikimediaCandidates(q, settings.maxDownloadBytes, externalFetch));
+    return collected;
+  };
+
+  const scoreAndRankPool = (
+    pool: Omit<ImageCandidate, "relevanceScore">[],
+    contextQueries: string[]
+  ): ImageCandidate[] => {
+    const seenCandidateUrl = new Set<string>();
+    const scoredList: ImageCandidate[] = [];
+    for (const cand of pool) {
+      const normUrl = normalizeUrlForComparison(cand.directUrl);
+      if (!normUrl || seenCandidateUrl.has(normUrl)) continue;
+      seenCandidateUrl.add(normUrl);
+
+      if (usedSourceUrls.has(normUrl) || usedSourceIds.has(`${cand.provider}:${cand.id}`)) {
+        continue;
+      }
+
+      const scored = scoreImageCandidate(cand, {
+        queries: contextQueries,
+        preferredMinWidth: settings.preferredMinWidth,
+        preferredMinHeight: settings.preferredMinHeight,
+        hardMinWidth: settings.hardMinWidth,
+        hardMinHeight: settings.hardMinHeight,
+      });
+      if (!scored.accepted) continue;
+      scoredList.push({ ...cand, relevanceScore: scored.score });
     }
-    if (settings.providers.unsplash && keys.unsplash) {
-      searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
+    scoredList.sort((a, b) => b.relevanceScore - a.relevanceScore);
+    return scoredList;
+  };
+
+  let rawPool = await runSearchQueries(queries);
+  let scoredCandidates = scoreAndRankPool(rawPool, queries);
+
+  // If narrow topic queries produced zero usable candidates, broaden to clean dental clinic / dentistry terms
+  if (scoredCandidates.length === 0) {
+    const broadFallbacks = ["dental clinic", "dentist", "dentistry"].filter(
+      (fq) => !queries.some((q) => q.toLowerCase() === fq)
+    );
+    if (broadFallbacks.length > 0) {
+      const broadPool = await runSearchQueries(broadFallbacks);
+      rawPool = [...rawPool, ...broadPool];
+      scoredCandidates = scoreAndRankPool(rawPool, [...queries, ...broadFallbacks]);
     }
-    if (settings.providers.pexels && keys.pexels) {
-      searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
-    }
-    if (settings.providers.pixabay && keys.pixabay) {
-      searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
-    }
-    const batch = await Promise.all(searches);
-    for (const items of batch) {
-      rawPool.push(...items);
-    }
-    if (rawPool.length >= 24) break;
   }
 
-  // Filter, score, and deduplicate candidates
-  const seenCandidateUrl = new Set<string>();
-  const scoredCandidates: ImageCandidate[] = [];
-  for (const cand of rawPool) {
-    const normUrl = normalizeUrlForComparison(cand.directUrl);
-    if (!normUrl || seenCandidateUrl.has(normUrl)) continue;
-    seenCandidateUrl.add(normUrl);
-
-    if (usedSourceUrls.has(normUrl) || usedSourceIds.has(`${cand.provider}:${cand.id}`)) {
-      continue;
-    }
-
-    const scored = scoreImageCandidate(cand, {
-      queries,
-      preferredMinWidth: settings.preferredMinWidth,
-      preferredMinHeight: settings.preferredMinHeight,
-      hardMinWidth: settings.hardMinWidth,
-      hardMinHeight: settings.hardMinHeight,
-    });
-    if (!scored.accepted) continue;
-    scoredCandidates.push({ ...cand, relevanceScore: scored.score });
-  }
-
-  scoredCandidates.sort((a, b) => b.relevanceScore - a.relevanceScore);
-  const topCandidates = scoredCandidates.slice(0, settings.maxCandidatesToEvaluate);
+  let topCandidates = scoredCandidates.slice(0, settings.maxCandidatesToEvaluate);
 
   if (topCandidates.length === 0) {
     const errMsg = "تصویر معتبر و مرتبط با مجوز آزاد از منابع اینترنتی یافت نشد.";
@@ -1660,159 +1749,202 @@ export async function acquireAndUploadFeaturedImage(params: {
   let lastErrorMessage = "دانلود یا آپلود تصویر ناموفق بود.";
   let totalUploadAttempts = 0;
 
-  for (const candidate of topCandidates) {
-    if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
-    evaluatedCount++;
+  const tryEvaluateCandidates = async (
+    candidateList: ImageCandidate[]
+  ): Promise<ImageWorkflowResult | null> => {
+    for (const candidate of candidateList) {
+      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+      evaluatedCount++;
 
-    const dlRes = await downloadAndValidateImageBinary(candidate.directUrl, {
-      maxDownloadBytes: settings.maxDownloadBytes,
-      hardMinWidth: settings.hardMinWidth,
-      hardMinHeight: settings.hardMinHeight,
-      titleHint: candidate.queryUsed || candidate.title,
-      fetchFn: externalFetch,
-    });
+      let dlRes = await downloadAndValidateImageBinary(candidate.directUrl, {
+        maxDownloadBytes: effectiveMaxBytes,
+        hardMinWidth: settings.hardMinWidth,
+        hardMinHeight: settings.hardMinHeight,
+        titleHint: candidate.queryUsed || candidate.title,
+        timeoutMs: 8_000,
+        fetchFn: externalFetch,
+      });
 
-    if (!dlRes.ok) {
-      lastErrorCode = "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
-      lastErrorMessage = dlRes.error;
-      continue;
-    }
+      if (
+        !dlRes.ok &&
+        candidate.fallbackUrl &&
+        normalizeUrlForComparison(candidate.fallbackUrl) !== normalizeUrlForComparison(candidate.directUrl)
+      ) {
+        dlRes = await downloadAndValidateImageBinary(candidate.fallbackUrl, {
+          maxDownloadBytes: effectiveMaxBytes,
+          hardMinWidth: settings.hardMinWidth,
+          hardMinHeight: settings.hardMinHeight,
+          titleHint: candidate.queryUsed || candidate.title,
+          timeoutMs: 8_000,
+          fetchFn: externalFetch,
+        });
+      }
 
-    const bin = dlRes.data;
-    // Duplicate binary hash protection across articles
-    if (usedHashesByOtherJobs.has(bin.sha256) || existingMediaTitleMarkers.has(bin.fileName.toLowerCase())) {
-      lastErrorCode = "IMAGE_DUPLICATE_HASH";
-      lastErrorMessage = "تصویر دانلودشده قبلاً در مقاله دیگری استفاده شده است.";
-      continue;
-    }
+      if (!dlRes.ok) {
+        lastErrorCode = "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
+        lastErrorMessage = dlRes.error;
+        continue;
+      }
 
-    await recordActivityLog(db, {
-      severity: "INFO",
-      category: "image",
-      action: "image_downloaded_and_validated",
-      description: `تصویر معتبر (${bin.mimeType}, ${bin.width}x${bin.height}, ${bin.sizeBytes} بایت) از ${candidate.provider} دریافت و بررسی شد.`,
-      status: "info",
-      jobId: params.jobId,
-      details: {
-        provider: candidate.provider,
-        license: candidate.licenseCode,
+      const bin = dlRes.data;
+      // Duplicate binary hash protection across articles
+      if (usedHashesByOtherJobs.has(bin.sha256) || existingMediaTitleMarkers.has(bin.fileName.toLowerCase())) {
+        lastErrorCode = "IMAGE_DUPLICATE_HASH";
+        lastErrorMessage = "تصویر دانلودشده قبلاً در مقاله دیگری استفاده شده است.";
+        continue;
+      }
+
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "image",
+        action: "image_downloaded_and_validated",
+        description: `تصویر معتبر (${bin.mimeType}, ${bin.width}x${bin.height}, ${bin.sizeBytes} بایت) از ${candidate.provider} دریافت و بررسی شد.`,
+        status: "info",
+        jobId: params.jobId,
+        details: {
+          provider: candidate.provider,
+          license: candidate.licenseCode,
+          width: bin.width,
+          height: bin.height,
+          mimeType: bin.mimeType,
+          sizeBytes: bin.sizeBytes,
+          sha256: bin.sha256,
+        },
+      }).catch(() => {});
+
+      // Upload validated image to Dentalfy via existing author session with bounded retries
+      let uploadOutcome:
+        | { ok: true; mediaId: string; url: string }
+        | { ok: false; code: string; message: string } = {
+        ok: false,
+        code: "IMAGE_UPLOAD_FAILED",
+        message: "آپلود تصویر به دنتالفای انجام نشد",
+      };
+
+      const maxTries = 1 + Math.max(0, settings.maxImageRetries);
+      for (let attempt = 1; attempt <= maxTries; attempt++) {
+        totalUploadAttempts++;
+        if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+        try {
+          const uploaded = await uploadDentalfyMedia(params.env, {
+            bytes: bin.bytes,
+            mimeType: bin.mimeType,
+            fileName: bin.fileName,
+            title: `${params.title.slice(0, 120)} [${bin.sha256.slice(0, 8)}]`,
+            sourceImageUrl: candidate.directUrl,
+            jobId: params.jobId,
+          });
+          uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
+          break;
+        } catch (err: any) {
+          const errCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
+          const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+          uploadOutcome = { ok: false, code: errCode, message: errMsg };
+          // Non-retryable client auth/validation/payload-size errors stop retrying this candidate immediately
+          if (err?.code === "unauthorized" || err?.code === "forbidden" || err?.code === "validation" || err?.status === 413) {
+            break;
+          }
+        }
+      }
+
+      if (!uploadOutcome.ok) {
+        lastErrorCode = uploadOutcome.code;
+        lastErrorMessage = uploadOutcome.message;
+        // If Dentalfy upload endpoint rejected due to auth, do not keep spamming other candidates
+        if (uploadOutcome.code.includes("UNAUTHORIZED") || uploadOutcome.code.includes("FORBIDDEN")) {
+          break;
+        }
+        continue;
+      }
+
+      const attributionNote = formatAttributionNote(candidate);
+      const altText = settings.includeAttributionNote && attributionNote
+        ? `${params.title} (${attributionNote})`
+        : params.title;
+
+      await recordImageUsageHistory(db, {
+        hashSha256: bin.sha256,
+        sourceUrl: candidate.directUrl,
+        sourceId: candidate.id,
+        sourceProvider: candidate.provider,
+        dentalfyMediaId: uploadOutcome.mediaId,
+        dentalfyUrl: uploadOutcome.url,
+        title: bin.fileName,
+        jobId: params.jobId,
+        usedAt: new Date().toISOString(),
+      }).catch(() => {});
+
+      await recordActivityLog(db, {
+        severity: "SUCCESS",
+        category: "image",
+        action: "image_uploaded_to_dentalfy",
+        description: `تصویر شاخص با موفقیت در دنتالفای آپلود شد (${candidate.provider} · ${bin.width}x${bin.height}).`,
+        status: "success",
+        jobId: params.jobId,
+        durationMs: Date.now() - startMs,
+        details: {
+          provider: candidate.provider,
+          dentalfyMediaId: uploadOutcome.mediaId,
+          dentalfyUrl: uploadOutcome.url,
+          license: candidate.licenseCode,
+          width: bin.width,
+          height: bin.height,
+          sha256: bin.sha256,
+          attempts: totalUploadAttempts,
+        },
+      }).catch(() => {});
+
+      return {
+        status: "uploaded",
+        enabled: true,
+        queriesUsed: queries,
+        candidatesFound: rawPool.length,
+        candidatesEvaluated: evaluatedCount,
+        selectedProvider: candidate.provider,
+        selectedSourceUrl: candidate.directUrl,
+        selectedSourceId: candidate.id,
+        dentalfyUrl: uploadOutcome.url,
+        dentalfyMediaId: uploadOutcome.mediaId,
         width: bin.width,
         height: bin.height,
         mimeType: bin.mimeType,
         sizeBytes: bin.sizeBytes,
         sha256: bin.sha256,
-      },
-    }).catch(() => {});
-
-    // Upload validated image to Dentalfy via existing author session with bounded retries
-    let uploadOutcome:
-      | { ok: true; mediaId: string; url: string }
-      | { ok: false; code: string; message: string } = {
-      ok: false,
-      code: "IMAGE_UPLOAD_FAILED",
-      message: "آپلود تصویر به دنتالفای انجام نشد",
-    };
-
-    const maxTries = 1 + Math.max(0, settings.maxImageRetries);
-    for (let attempt = 1; attempt <= maxTries; attempt++) {
-      totalUploadAttempts++;
-      if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
-      try {
-        const uploaded = await uploadDentalfyMedia(params.env, {
-          bytes: bin.bytes,
-          mimeType: bin.mimeType,
-          fileName: bin.fileName,
-          title: `${params.title.slice(0, 120)} [${bin.sha256.slice(0, 8)}]`,
-          sourceImageUrl: candidate.directUrl,
-          jobId: params.jobId,
-        });
-        uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
-        break;
-      } catch (err: any) {
-        const errCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
-        const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
-        uploadOutcome = { ok: false, code: errCode, message: errMsg };
-        // Non-retryable client auth/validation errors stop immediately
-        if (err?.code === "unauthorized" || err?.code === "forbidden" || err?.code === "validation") {
-          break;
-        }
-      }
-    }
-
-    if (!uploadOutcome.ok) {
-      lastErrorCode = uploadOutcome.code;
-      lastErrorMessage = uploadOutcome.message;
-      // If Dentalfy upload endpoint rejected due to auth or availability, do not keep spamming other candidates
-      if (uploadOutcome.code.includes("UNAUTHORIZED") || uploadOutcome.code.includes("FORBIDDEN")) {
-        break;
-      }
-      continue;
-    }
-
-    const attributionNote = formatAttributionNote(candidate);
-    const altText = settings.includeAttributionNote && attributionNote
-      ? `${params.title} (${attributionNote})`
-      : params.title;
-
-    await recordImageUsageHistory(db, {
-      hashSha256: bin.sha256,
-      sourceUrl: candidate.directUrl,
-      sourceId: candidate.id,
-      sourceProvider: candidate.provider,
-      dentalfyMediaId: uploadOutcome.mediaId,
-      dentalfyUrl: uploadOutcome.url,
-      title: bin.fileName,
-      jobId: params.jobId,
-      usedAt: new Date().toISOString(),
-    }).catch(() => {});
-
-    await recordActivityLog(db, {
-      severity: "SUCCESS",
-      category: "image",
-      action: "image_uploaded_to_dentalfy",
-      description: `تصویر شاخص با موفقیت در دنتالفای آپلود شد (${candidate.provider} · ${bin.width}x${bin.height}).`,
-      status: "success",
-      jobId: params.jobId,
-      durationMs: Date.now() - startMs,
-      details: {
-        provider: candidate.provider,
-        dentalfyMediaId: uploadOutcome.mediaId,
-        dentalfyUrl: uploadOutcome.url,
-        license: candidate.licenseCode,
-        width: bin.width,
-        height: bin.height,
-        sha256: bin.sha256,
+        license: {
+          code: candidate.licenseCode,
+          url: candidate.licenseUrl,
+          creator: candidate.creator,
+          landingUrl: candidate.landingUrl,
+        },
+        altText,
+        attributionNote: attributionNote || undefined,
         attempts: totalUploadAttempts,
-      },
-    }).catch(() => {});
+        durationMs: Date.now() - startMs,
+      };
+    }
+    return null;
+  };
 
-    return {
-      status: "uploaded",
-      enabled: true,
-      queriesUsed: queries,
-      candidatesFound: rawPool.length,
-      candidatesEvaluated: evaluatedCount,
-      selectedProvider: candidate.provider,
-      selectedSourceUrl: candidate.directUrl,
-      selectedSourceId: candidate.id,
-      dentalfyUrl: uploadOutcome.url,
-      dentalfyMediaId: uploadOutcome.mediaId,
-      width: bin.width,
-      height: bin.height,
-      mimeType: bin.mimeType,
-      sizeBytes: bin.sizeBytes,
-      sha256: bin.sha256,
-      license: {
-        code: candidate.licenseCode,
-        url: candidate.licenseUrl,
-        creator: candidate.creator,
-        landingUrl: candidate.landingUrl,
-      },
-      altText,
-      attributionNote: attributionNote || undefined,
-      attempts: totalUploadAttempts,
-      durationMs: Date.now() - startMs,
-    };
+  const primarySuccess = await tryEvaluateCandidates(topCandidates);
+  if (primarySuccess) return primarySuccess;
+
+  // If all primary candidates failed download (e.g. Flickr 403/429) without a Dentalfy auth failure, run one broad Wikimedia/Openverse fallback
+  if (!lastErrorCode.includes("UNAUTHORIZED") && !lastErrorCode.includes("FORBIDDEN")) {
+    const broadFallbacks = ["dental clinic", "dentist", "dentistry"].filter(
+      (fq) => !queries.some((q) => q.toLowerCase() === fq)
+    );
+    if (broadFallbacks.length > 0) {
+      const triedUrls = new Set(topCandidates.map((c) => normalizeUrlForComparison(c.directUrl)));
+      const broadPool = await runSearchQueries(broadFallbacks);
+      rawPool = [...rawPool, ...broadPool];
+      const extraCandidates = scoreAndRankPool(broadPool, broadFallbacks)
+        .filter((c) => !triedUrls.has(normalizeUrlForComparison(c.directUrl)))
+        .slice(0, 4);
+      if (extraCandidates.length > 0) {
+        const fallbackSuccess = await tryEvaluateCandidates(extraCandidates);
+        if (fallbackSuccess) return fallbackSuccess;
+      }
+    }
   }
 
   await recordActivityLog(db, {
