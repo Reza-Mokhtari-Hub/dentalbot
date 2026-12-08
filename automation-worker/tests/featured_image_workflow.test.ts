@@ -1681,7 +1681,7 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     });
     assert.equal(mpRes.status, "uploaded");
     assert.equal(mpRes.dentalfyMediaId, "media-mp-26");
-    assert.deepEqual(seenModes, ["json", "json", "multipart"]);
+    assert.deepEqual(seenModes, ["json", "multipart"]);
 
     // B. When continue_without_image fails, activity_logs records WARNING (not ERROR)
     const { db: dbWarn, env: envWarn } = await setupEnv();
@@ -1707,5 +1707,279 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.equal(logRow?.severity, "WARNING");
     assert.equal(logRow?.status, "warning");
   });
+
+  it("27. POST /api/v1/jobs/:id/retry-image uploads and attaches featured image to already-published posts and queued jobs without duplicating uploads", async () => {
+    const { db, env } = await setupEnv();
+    env.BOT_ADMIN_USERNAME = "admin";
+    env.BOT_ADMIN_PASSWORD = "AdminPassword!2026";
+    await syncEnvBootstrapAdmin(env);
+    const adminUser = await db.prepare("SELECT id FROM bot_users WHERE username = 'admin'").first<any>();
+    const session = await createBotSession(db, adminUser.id, "test-agent", 24);
+    const sessionToken = session.sessionToken;
+
+    const imgBytes = makeValidJpegBytes(1280, 720, 77);
+    const extFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-retry-27",
+                title: "Endodontic microscope clinical treatment",
+                url: "https://cdn.example.org/endo-retry-27.jpg",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      return new Response(toBody(imgBytes), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    };
+
+    // Case A: Already completed & published post with missing coverImage
+    const publishedJobId = await createArticleJob(db, { triggerType: "manual", enableImages: true });
+    await seedStages1To10(db, publishedJobId);
+    const publishedPayload = {
+      title: "پروتکل‌های شستشوی کانال ریشه در درمان اندودنتیکس مولرها",
+      slug: "root-canal-irrigation-protocols",
+      summary: "بررسی علمی روش‌های شستشوی کانال ریشه.",
+      coverImage: "",
+      blocks: [{ id: "p-1", type: "text", value: validPersianBody(2) }],
+      tags: ["درمان ریشه"],
+    };
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'completed',
+             current_stage = 'completed',
+             dentalfy_post_id = 'post-pub-27',
+             remote_post_status = 'published',
+             article_payload_json = ?
+         WHERE id = ?`
+      )
+      .bind(JSON.stringify(publishedPayload), publishedJobId)
+      .run();
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'completed',
+             output_json = ?
+         WHERE job_id = ? AND step_name = 'dentalfy_submission'`
+      )
+      .bind(
+        JSON.stringify({
+          postId: "post-pub-27",
+          remoteStatus: "published",
+          imageWorkflow: {
+            status: "failed",
+            enabled: true,
+            error: "آپلود فایل در سرویس ابری Cloudinary ناموفق بود.",
+          },
+        }),
+        publishedJobId
+      )
+      .run();
+
+    let uploadCount = 0;
+    let patchCalls = 0;
+    let shouldFailRemotePatch = true;
+    const patchedBodies: any[] = [];
+
+    env.LOCAL_DENTALFY_FETCH = async (path, init) => {
+      if (path === "/api/media/list") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (path === "/api/media/upload") {
+        uploadCount++;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            _id: "media-retry-27",
+            url: "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg",
+          }),
+          { status: 201 }
+        );
+      }
+      if (path === "/api/posts/post-pub-27" && init?.method === "PATCH") {
+        patchCalls++;
+        patchedBodies.push(JSON.parse(String(init.body || "{}")));
+        if (shouldFailRemotePatch) {
+          return new Response(JSON.stringify({ error: "Temporary post update failure" }), { status: 500 });
+        }
+        return new Response(
+          JSON.stringify({
+            _id: "post-pub-27",
+            status: "published",
+            coverImage: "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    // 1) First call: image uploads cleanly, remote post PATCH fails -> error returned, coverImage NOT falsely marked on article_payload_json
+    const failRetryRes = await handleWorkerRequest(
+      new Request(`https://bot.example.com/api/v1/jobs/${publishedJobId}/retry-image`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { externalImageFetch: extFetch as typeof fetch }
+    );
+    assert.ok(failRetryRes.status === 500 || failRetryRes.status === 502);
+    const failRetryJson = (await failRetryRes.json()) as any;
+    assert.equal(failRetryJson.success, false);
+    assert.equal(failRetryJson.remotePostUpdated, false);
+    assert.equal(uploadCount, 1);
+
+    const afterFailJob = await db
+      .prepare("SELECT article_payload_json FROM article_jobs WHERE id = ?")
+      .bind(publishedJobId)
+      .first<{ article_payload_json: string }>();
+    assert.equal(JSON.parse(afterFailJob!.article_payload_json).coverImage, "");
+
+    // 2) Second call: remote post PATCH succeeds -> reuses uploaded media without re-uploading duplicate
+    shouldFailRemotePatch = false;
+    const okRetryRes = await handleWorkerRequest(
+      new Request(`https://bot.example.com/api/v1/jobs/${publishedJobId}/retry-image`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { externalImageFetch: extFetch as typeof fetch }
+    );
+    assert.equal(okRetryRes.status, 200);
+    const okRetryJson = (await okRetryRes.json()) as any;
+    assert.equal(okRetryJson.success, true);
+    assert.equal(okRetryJson.remotePostUpdated, true);
+    assert.equal(okRetryJson.imageWorkflow.status, "reused_existing");
+    assert.equal(
+      okRetryJson.coverImage,
+      "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg"
+    );
+    assert.equal(uploadCount, 1, "Must reuse already uploaded same-job image without duplicate upload");
+    assert.ok(patchCalls >= 2);
+    const lastPatch = patchedBodies[patchedBodies.length - 1];
+    assert.equal(
+      lastPatch.coverImage,
+      "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg"
+    );
+    assert.ok(lastPatch.status === undefined || lastPatch.status === "published", "Must never downgrade published status");
+
+    // Verify GET /api/v1/articles and GET /api/v1/jobs expose coverImage & imageStatus cleanly
+    const articlesRes = await handleWorkerRequest(
+      new Request("https://bot.example.com/api/v1/articles", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      }),
+      env
+    );
+    assert.equal(articlesRes.status, 200);
+    const articlesJson = (await articlesRes.json()) as any;
+    const matchedArticle = (articlesJson.articles || []).find((a: any) => a.id === publishedJobId);
+    assert.ok(matchedArticle);
+    assert.equal(
+      matchedArticle.coverImage,
+      "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg"
+    );
+    assert.equal(matchedArticle.imageStatus, "uploaded");
+    assert.equal(matchedArticle.imageWorkflow?.status, "reused_existing");
+
+    const jobsListRes = await handleWorkerRequest(
+      new Request("https://bot.example.com/api/v1/jobs", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      }),
+      env
+    );
+    assert.equal(jobsListRes.status, 200);
+    const jobsListJson = (await jobsListRes.json()) as any;
+    const matchedJob = (jobsListJson.jobs || []).find((j: any) => j.id === publishedJobId);
+    assert.ok(matchedJob);
+    assert.equal(
+      matchedJob.coverImage,
+      "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg"
+    );
+    assert.equal(matchedJob.imageStatus, "uploaded");
+    assert.equal(matchedJob.imageWorkflow?.status, "reused_existing");
+
+    // Case B: Failed job without dentalfy_post_id gets coverImage populated locally for subsequent submission
+    const failedJobId = await createArticleJob(db, { triggerType: "manual", enableImages: true });
+    await seedStages1To10(db, failedJobId);
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'failed',
+             current_stage = 'dentalfy_submission',
+             article_payload_json = ?
+         WHERE id = ?`
+      )
+      .bind(JSON.stringify({ ...publishedPayload, coverImage: "" }), failedJobId)
+      .run();
+
+    const imgBytesB = makeValidJpegBytes(1280, 720, 99);
+    const extFetchB = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-retry-27b",
+                title: "Endodontic clinical ultrasonic irrigation",
+                url: "https://cdn.example.org/endo-retry-27b.jpg",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      return new Response(toBody(imgBytesB), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    };
+
+    const failedJobRetryRes = await handleWorkerRequest(
+      new Request(`https://bot.example.com/api/v1/jobs/${failedJobId}/retry-image`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { externalImageFetch: extFetchB as typeof fetch }
+    );
+    assert.equal(failedJobRetryRes.status, 200);
+    const failedJobRetryJson = (await failedJobRetryRes.json()) as any;
+    assert.equal(failedJobRetryJson.success, true);
+    assert.equal(failedJobRetryJson.remotePostUpdated, false);
+    assert.equal(
+      failedJobRetryJson.coverImage,
+      "https://res.cloudinary.com/dentalfy/image/upload/v1/endo-retry-27.jpg"
+    );
+  });
 });
+
 

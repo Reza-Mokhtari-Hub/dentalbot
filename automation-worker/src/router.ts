@@ -70,6 +70,7 @@ import {
   isJobStalled,
   prepareJobForCheckpointRetry,
   processQueuedJobs,
+  retryFeaturedImageForJob,
   runArticleJobPipeline,
   STEP_METADATA,
   syncCategoriesAndArticleIndex,
@@ -287,6 +288,7 @@ export async function handleWorkerRequest(
     researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
     waitUntil?: (p: Promise<unknown>) => void;
     dispatchFetch?: typeof fetch;
+    externalImageFetch?: typeof fetch;
   }
 ): Promise<Response> {
   await ensureAutomationSeedData(env.DB, {
@@ -1965,9 +1967,12 @@ export async function handleWorkerRequest(
     // -----------------------------------------------------------------------
     if (path === "/api/v1/jobs" && method === "GET") {
       const hasQueueTbl = await hasTable(db, "job_continuation_queue");
-      const [rows, runningStepsRows, queuedContRows] = await Promise.all([
+      const [rows, runningStepsRows, submissionStepsRows, queuedContRows] = await Promise.all([
         db.prepare("SELECT * FROM article_jobs ORDER BY created_at DESC LIMIT 100").all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_steps WHERE status = 'running'").all<Record<string, any>>(),
+        db
+          .prepare("SELECT job_id, output_json FROM job_steps WHERE step_name = 'dentalfy_submission' AND output_json IS NOT NULL")
+          .all<{ job_id: string; output_json: string }>(),
         hasQueueTbl
           ? db
               .prepare(
@@ -1983,6 +1988,12 @@ export async function handleWorkerRequest(
         const list = stepsByJob.get(String(s.job_id)) || [];
         list.push(s);
         stepsByJob.set(String(s.job_id), list);
+      }
+      const submissionOutByJob = new Map<string, string>();
+      for (const s of submissionStepsRows.results) {
+        if (s.job_id && s.output_json) {
+          submissionOutByJob.set(String(s.job_id), String(s.output_json));
+        }
       }
       const contByJob = new Map<string, Record<string, any>>();
       for (const q of queuedContRows.results) {
@@ -2000,8 +2011,39 @@ export async function handleWorkerRequest(
           j.status === "queued" &&
           !j.pause_reason &&
           (!j.lease_owner || !j.lease_expires_at || Date.parse(String(j.lease_expires_at)) <= now.getTime());
+
+        let coverImage = "";
+        try {
+          if (j.article_payload_json) {
+            const p = JSON.parse(String(j.article_payload_json));
+            if (typeof p?.coverImage === "string") coverImage = p.coverImage.trim();
+          }
+        } catch {
+          // ignore
+        }
+        let imageWorkflow: Record<string, any> | null = null;
+        const subJson = submissionOutByJob.get(String(j.id));
+        if (subJson) {
+          try {
+            const parsedSub = JSON.parse(subJson);
+            if (parsedSub?.imageWorkflow && typeof parsedSub.imageWorkflow === "object") {
+              imageWorkflow = parsedSub.imageWorkflow;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const imageStatus = coverImage
+          ? "uploaded"
+          : String(imageWorkflow?.status || (j.enable_images ? "missing" : "disabled"));
+        const imageError = !coverImage && imageWorkflow?.errorMessage ? String(imageWorkflow.errorMessage) : null;
+
         return {
           ...j,
+          coverImage,
+          imageStatus,
+          imageError,
+          imageWorkflow,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
@@ -2110,30 +2152,39 @@ export async function handleWorkerRequest(
           // ignore malformed step output
         }
       }
-      if (!imageWorkflow && job.article_payload_json) {
+      let payloadCoverImage = "";
+      if (job.article_payload_json) {
         try {
           const parsedPayload = JSON.parse(String(job.article_payload_json));
-          if (typeof parsedPayload?.coverImage === "string" && parsedPayload.coverImage) {
-            imageWorkflow = {
-              status: "uploaded",
-              enabled: Boolean(job.enable_images),
-              dentalfyUrl: parsedPayload.coverImage,
-              altText: parsedPayload.coverImageAlt || job.title || "",
-            };
+          if (typeof parsedPayload?.coverImage === "string" && parsedPayload.coverImage.trim()) {
+            payloadCoverImage = parsedPayload.coverImage.trim();
+            if (!imageWorkflow) {
+              imageWorkflow = {
+                status: "uploaded",
+                enabled: Boolean(job.enable_images),
+                dentalfyUrl: payloadCoverImage,
+                altText: parsedPayload.coverImageAlt || job.title || "",
+              };
+            }
           }
         } catch {
           // ignore
         }
       }
+      const detailImageStatus = payloadCoverImage
+        ? "uploaded"
+        : String(imageWorkflow?.status || (job.enable_images ? "missing" : "disabled"));
 
       return respond({
         success: true,
         job: {
           ...job,
+          coverImage: payloadCoverImage,
+          imageStatus: detailImageStatus,
+          imageWorkflow,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
-          imageWorkflow,
           waitingForContinuation:
             job.status === "queued" &&
             !job.pause_reason &&
@@ -2154,6 +2205,25 @@ export async function handleWorkerRequest(
       const id = verifyJobMatch[1];
       const result = await verifyOrRecoverJobSubmission(env, id);
       return respond({ success: result.ok, ...result }, result.statusCode || 200);
+    }
+
+    const retryImageMatch = /^\/api\/v1\/jobs\/([^/]+)\/retry-image$/.exec(path);
+    if (retryImageMatch && method === "POST") {
+      const id = retryImageMatch[1];
+      const result = await retryFeaturedImageForJob(env, id, {
+        forceNew: Boolean(body?.forceNew),
+        externalImageFetch: options?.externalImageFetch,
+      });
+      if (result.ok) {
+        await auditEvent(
+          env,
+          actorName,
+          "job_image_retried",
+          id,
+          result.remotePostUpdated ? `Updated Dentalfy post ${result.postId}` : "Updated pending job image"
+        );
+      }
+      return respond({ success: result.ok, ...result }, result.statusCode || (result.ok ? 200 : 500));
     }
 
     if (path === "/api/v1/jobs/generate" && method === "POST") {
@@ -2200,7 +2270,7 @@ export async function handleWorkerRequest(
         jobId,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
-        maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil ? 45_000 : undefined,
         triggerSource: "manual_generate",
         dispatchContinuation,
       });
@@ -2371,21 +2441,65 @@ export async function handleWorkerRequest(
            j.remote_post_status as remotePostStatus,
            j.submission_verified_at as submissionVerifiedAt`
         : "";
-      const rows = await db
-        .prepare(
-          `SELECT j.id, j.title, j.slug, j.category_name as categoryName, j.status,
-                  j.requested_submission_status as submissionStatus, j.quality_score as qualityScore,
-                  j.duplicate_score as duplicateScore, j.models_used_json as modelsUsedJson,
-                  j.references_json as referencesJson, j.dentalfy_post_id as dentalfyPostId,
-                  j.dentalfy_post_url as dentalfyPostUrl, j.article_payload_json as articlePayloadJson,
-                  j.created_at as createdAt, j.completed_at as completedAt${evidenceSelect}
-           FROM article_jobs j
-           WHERE j.status IN ('completed', 'submitted')
-             AND j.dentalfy_post_id IS NOT NULL
-           ORDER BY j.created_at DESC LIMIT 100`
-        )
-        .all();
-      return respond({ success: true, articles: rows.results });
+      const [rows, submissionStepsRows] = await Promise.all([
+        db
+          .prepare(
+            `SELECT j.id, j.title, j.slug, j.category_name as categoryName, j.status,
+                    j.requested_submission_status as submissionStatus, j.quality_score as qualityScore,
+                    j.duplicate_score as duplicateScore, j.models_used_json as modelsUsedJson,
+                    j.references_json as referencesJson, j.dentalfy_post_id as dentalfyPostId,
+                    j.dentalfy_post_url as dentalfyPostUrl, j.article_payload_json as articlePayloadJson,
+                    j.enable_images as enableImages,
+                    j.created_at as createdAt, j.completed_at as completedAt${evidenceSelect}
+             FROM article_jobs j
+             WHERE j.status IN ('completed', 'submitted')
+               AND j.dentalfy_post_id IS NOT NULL
+             ORDER BY j.created_at DESC LIMIT 100`
+          )
+          .all<Record<string, any>>(),
+        db
+          .prepare("SELECT job_id, output_json FROM job_steps WHERE step_name = 'dentalfy_submission' AND output_json IS NOT NULL")
+          .all<{ job_id: string; output_json: string }>(),
+      ]);
+
+      const stepMap = new Map<string, Record<string, any>>();
+      for (const s of submissionStepsRows.results || []) {
+        if (!s.job_id || !s.output_json) continue;
+        try {
+          const parsed = JSON.parse(String(s.output_json));
+          if (parsed?.imageWorkflow && typeof parsed.imageWorkflow === "object") {
+            stepMap.set(String(s.job_id), parsed.imageWorkflow);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const articles = (rows.results || []).map((art) => {
+        let coverImage = "";
+        try {
+          if (art.articlePayloadJson) {
+            const p = JSON.parse(String(art.articlePayloadJson));
+            if (typeof p?.coverImage === "string") coverImage = p.coverImage.trim();
+          }
+        } catch {
+          // ignore
+        }
+        const iw = stepMap.get(String(art.id)) || null;
+        const imageStatus = coverImage
+          ? "uploaded"
+          : String(iw?.status || (art.enableImages ? "missing" : "disabled"));
+        const imageError = !coverImage && iw?.errorMessage ? String(iw.errorMessage) : null;
+        return {
+          ...art,
+          coverImage,
+          imageStatus,
+          imageError,
+          imageWorkflow: iw,
+        };
+      });
+
+      return respond({ success: true, articles });
     }
 
     if (path === "/api/v1/quality-reports" && method === "GET") {

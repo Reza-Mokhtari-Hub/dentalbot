@@ -6,6 +6,7 @@ import {
   fetchDentalfyContentIndex,
   resolveActiveDentalfyAuthMode,
   submitArticleToDentalfy,
+  updateDentalfyPostCoverImage,
   validateUploadedDentalfyMediaUrl,
   verifyDentalfyPostExists,
   type DentalfyVerificationResult,
@@ -148,7 +149,7 @@ export const STEP_METADATA: Record<string, StepDefinition> = {
     order: 11,
     jobStatus: "submitting",
     executionType: "dentalfy_api",
-    defaultTimeoutMs: 45_000,
+    defaultTimeoutMs: 55_000,
   },
 };
 
@@ -169,7 +170,7 @@ export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
-  dentalfy_submission: 20_000,
+  dentalfy_submission: 24_000,
 };
 
 interface SchemaCapabilities {
@@ -3884,8 +3885,8 @@ export async function runArticleJobPipeline(params: {
           enableImages: Boolean(job.enable_images),
           maxDurationMs:
             typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0
-              ? Math.max(8_000, Math.min(14_000, Math.floor(params.maxInvocationDurationMs * 0.45)))
-              : 16_000,
+              ? Math.max(12_000, Math.min(20_000, Math.floor(params.maxInvocationDurationMs * 0.55)))
+              : 20_000,
           externalFetchFn: params.externalImageFetch,
           onHeartbeat: async () => {
             await touchStepHeartbeat(db, caps, jobId, currentStep, {
@@ -5261,3 +5262,313 @@ export async function verifyOrRecoverJobSubmission(
     message: msg,
   };
 }
+
+export async function retryFeaturedImageForJob(
+  env: WorkerEnv,
+  jobId: string,
+  options?: {
+    forceNew?: boolean;
+    externalImageFetch?: typeof fetch;
+  }
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  jobId: string;
+  postId?: string;
+  coverImage?: string;
+  coverImageAlt?: string;
+  dentalfyMediaId?: string;
+  imageWorkflow?: ImageWorkflowResult;
+  remotePostUpdated?: boolean;
+  uploadedToMedia?: boolean;
+  endpointUsed?: string;
+  message?: string;
+  error?: string;
+}> {
+  const db = env.DB;
+  const job = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
+  if (!job) {
+    return { ok: false, statusCode: 404, jobId, error: "Job not found" };
+  }
+
+  const settings = await db
+    .prepare("SELECT dentalfy_base_url FROM automation_settings WHERE id = 'default'")
+    .first<{ dentalfy_base_url?: string }>()
+    .catch(() => null);
+  const baseUrl = (env.DENTALFY_BASE_URL || settings?.dentalfy_base_url || "https://dentalfy.ir").replace(/\/+$/, "");
+
+  const stepsRows = await db
+    .prepare("SELECT step_name, output_json FROM job_steps WHERE job_id = ?")
+    .bind(jobId)
+    .all<{ step_name: string; output_json: string | null }>();
+
+  let topicOut: Record<string, any> | null = null;
+  let submissionOut: Record<string, any> | null = null;
+  for (const row of stepsRows.results || []) {
+    if (!row.output_json) continue;
+    try {
+      const parsed = JSON.parse(row.output_json);
+      if (row.step_name === "topic_selection") topicOut = parsed;
+      if (row.step_name === "dentalfy_submission") submissionOut = parsed;
+    } catch {
+      // ignore malformed step JSON
+    }
+  }
+
+  let payload: Record<string, any> | null = null;
+  if (job.article_payload_json) {
+    try {
+      payload = JSON.parse(String(job.article_payload_json));
+    } catch {
+      payload = null;
+    }
+  }
+
+  let refs: VerifiedReference[] = [];
+  if (Array.isArray(payload?.references)) {
+    refs = payload.references;
+  } else if (job.references_json) {
+    try {
+      const parsedRefs = JSON.parse(String(job.references_json));
+      if (Array.isArray(parsedRefs)) refs = parsedRefs;
+    } catch {
+      refs = [];
+    }
+  }
+
+  const title = String(payload?.title || job.title || topicOut?.title || job.requested_topic || "مقاله دندانپزشکی").trim();
+  const headings: string[] = Array.isArray(payload?.content)
+    ? payload.content
+        .filter((b: any) => b?.type === "heading")
+        .map((b: any) => (typeof b.value === "string" ? b.value : String(b.value?.text || "")))
+        .filter(Boolean)
+    : [];
+
+  const imageWorkflow = await acquireAndUploadFeaturedImage({
+    env,
+    jobId,
+    title,
+    categoryName: String(payload?.category || job.category_name || topicOut?.categoryName || ""),
+    subcategory: topicOut?.subcategory ? String(topicOut.subcategory) : undefined,
+    angle: topicOut?.angle ? String(topicOut.angle) : undefined,
+    summary: String(payload?.summary || job.summary || ""),
+    headings,
+    tags: Array.isArray(payload?.tags) ? payload.tags.map(String) : [],
+    seoKeywords: Array.isArray(payload?.seoKeywords) ? payload.seoKeywords.map(String) : [],
+    references: refs,
+    enableImages: true,
+    ignoreExistingSameJobImage: Boolean(options?.forceNew),
+    maxDurationMs: 25_000,
+    externalFetchFn: options?.externalImageFetch,
+  });
+
+  const mergedSubmissionOut = {
+    ...(submissionOut && typeof submissionOut === "object" ? submissionOut : {}),
+    imageWorkflow,
+  };
+  await db
+    .prepare("UPDATE job_steps SET output_json = ?, updated_at = datetime('now') WHERE job_id = ? AND step_name = 'dentalfy_submission'")
+    .bind(JSON.stringify(mergedSubmissionOut), jobId)
+    .run()
+    .catch(() => {});
+
+  if (imageWorkflow.status !== "uploaded" && imageWorkflow.status !== "reused_existing") {
+    const errMsg = imageWorkflow.errorMessage || "یافتن یا آپلود تصویر شاخص ناموفق بود.";
+    await logJob(db, jobId, "warn", "image", `تلاش مجدد تصویر شاخص ناموفق بود: ${errMsg}`, {
+      errorType: imageWorkflow.errorCode || "IMAGE_WORKFLOW_FAILED",
+    });
+    return {
+      ok: false,
+      statusCode: 422,
+      jobId,
+      imageWorkflow,
+      remotePostUpdated: false,
+      uploadedToMedia: false,
+      error: errMsg,
+    };
+  }
+
+  const urlCheck = validateUploadedDentalfyMediaUrl(
+    imageWorkflow.dentalfyUrl,
+    baseUrl,
+    imageWorkflow.selectedSourceUrl
+  );
+  if (!urlCheck.ok) {
+    const failedWorkflow: ImageWorkflowResult = {
+      ...imageWorkflow,
+      status: "failed",
+      dentalfyUrl: "",
+      errorCode: "IMAGE_URL_VALIDATION_FAILED",
+      errorMessage: urlCheck.error,
+    };
+    await db
+      .prepare("UPDATE job_steps SET output_json = ?, updated_at = datetime('now') WHERE job_id = ? AND step_name = 'dentalfy_submission'")
+      .bind(JSON.stringify({ ...(submissionOut || {}), imageWorkflow: failedWorkflow }), jobId)
+      .run()
+      .catch(() => {});
+    return {
+      ok: false,
+      statusCode: 422,
+      jobId,
+      imageWorkflow: failedWorkflow,
+      remotePostUpdated: false,
+      uploadedToMedia: false,
+      error: urlCheck.error,
+    };
+  }
+
+  const finalCoverUrl = urlCheck.resolvedUrl;
+  const finalCoverAlt = imageWorkflow.altText || title;
+  const postId = job.dentalfy_post_id ? String(job.dentalfy_post_id).trim() : "";
+
+  if (postId) {
+    try {
+      const remoteRes = await updateDentalfyPostCoverImage(env, {
+        postId,
+        coverImage: finalCoverUrl,
+        coverImageAlt: finalCoverAlt,
+        slug: payload?.slug || (job.slug ? String(job.slug) : undefined),
+        title,
+        remoteStatus: job.remote_post_status
+          ? String(job.remote_post_status)
+          : job.requested_submission_status
+          ? String(job.requested_submission_status)
+          : undefined,
+        articlePayload: payload,
+      });
+
+      if (payload) {
+        const updatedPayload = {
+          ...payload,
+          coverImage: finalCoverUrl,
+          coverImageAlt: finalCoverAlt,
+        };
+        await db
+          .prepare("UPDATE article_jobs SET article_payload_json = ?, enable_images = 1, updated_at = datetime('now') WHERE id = ?")
+          .bind(JSON.stringify(updatedPayload), jobId)
+          .run();
+      } else {
+        await db
+          .prepare("UPDATE article_jobs SET enable_images = 1, updated_at = datetime('now') WHERE id = ?")
+          .bind(jobId)
+          .run();
+      }
+
+      await recordActivityLog(db, {
+        severity: "SUCCESS",
+        category: "image",
+        action: "article_featured_image_repaired",
+        description: `تصویر شاخص مقاله «${title}» با موفقیت آپلود و روی مقاله دنتالفای (${postId}) ثبت شد.`,
+        status: "success",
+        jobId,
+        articleId: postId,
+        details: {
+          endpointUsed: remoteRes.endpointUsed,
+          dentalfyMediaId: imageWorkflow.dentalfyMediaId,
+          dentalfyUrl: finalCoverUrl,
+          provider: imageWorkflow.selectedProvider,
+        },
+      }).catch(() => {});
+
+      await logJob(
+        db,
+        jobId,
+        "info",
+        "image",
+        `تصویر شاخص با موفقیت آپلود و روی مقاله منتشرشده/ثبت‌شده (${postId}) متصل شد (${remoteRes.endpointUsed}).`,
+        { details: { dentalfyUrl: finalCoverUrl, mediaId: imageWorkflow.dentalfyMediaId } }
+      );
+
+      return {
+        ok: true,
+        statusCode: 200,
+        jobId,
+        postId,
+        coverImage: finalCoverUrl,
+        coverImageAlt: finalCoverAlt,
+        dentalfyMediaId: imageWorkflow.dentalfyMediaId,
+        imageWorkflow,
+        remotePostUpdated: true,
+        uploadedToMedia: true,
+        endpointUsed: remoteRes.endpointUsed,
+        message: "تصویر شاخص با موفقیت آپلود و روی مقاله دنتالفای ثبت شد.",
+      };
+    } catch (err: any) {
+      const errMsg = redactSensitiveString(String(err?.message || err || "خطا در به‌روزرسانی مقاله دنتالفای"));
+      const httpStatus = err instanceof DentalfyClientError && err.status ? err.status : 502;
+      await recordActivityLog(db, {
+        severity: "ERROR",
+        category: "image",
+        action: "article_featured_image_remote_update_failed",
+        description: `تصویر شاخص در رسانه آپلود شد اما اتصال آن به مقاله دنتالفای (${postId}) ناموفق بود: ${errMsg}`,
+        status: "failed",
+        jobId,
+        articleId: postId,
+        errorCode: "REMOTE_POST_IMAGE_UPDATE_FAILED",
+        details: {
+          dentalfyUrl: finalCoverUrl,
+          dentalfyMediaId: imageWorkflow.dentalfyMediaId,
+          endpoint: err instanceof DentalfyClientError ? err.endpoint : undefined,
+        },
+      }).catch(() => {});
+
+      await logJob(db, jobId, "error", "image", `اتصال تصویر به مقاله دنتالفای ناموفق بود: ${errMsg}`, {
+        errorType: "REMOTE_POST_IMAGE_UPDATE_FAILED",
+      });
+
+      return {
+        ok: false,
+        statusCode: httpStatus >= 400 ? httpStatus : 502,
+        jobId,
+        postId,
+        coverImage: finalCoverUrl,
+        coverImageAlt: finalCoverAlt,
+        dentalfyMediaId: imageWorkflow.dentalfyMediaId,
+        imageWorkflow,
+        remotePostUpdated: false,
+        uploadedToMedia: true,
+        error: `تصویر در کتابخانه رسانه دنتالفای آپلود شد، اما به‌روزرسانی مقاله ناموفق بود: ${errMsg}`,
+      };
+    }
+  }
+
+  // No remote Dentalfy post yet — save coverImage into D1 payload so upcoming submission attaches it
+  if (payload) {
+    const updatedPayload = {
+      ...payload,
+      coverImage: finalCoverUrl,
+      coverImageAlt: finalCoverAlt,
+    };
+    await db
+      .prepare("UPDATE article_jobs SET article_payload_json = ?, enable_images = 1, updated_at = datetime('now') WHERE id = ?")
+      .bind(JSON.stringify(updatedPayload), jobId)
+      .run();
+  } else {
+    await db
+      .prepare("UPDATE article_jobs SET enable_images = 1, updated_at = datetime('now') WHERE id = ?")
+      .bind(jobId)
+      .run();
+  }
+
+  await logJob(
+    db,
+    jobId,
+    "info",
+    "image",
+    `تصویر شاخص با موفقیت آپلود شد و آماده ارسال به همراه مقاله است (${imageWorkflow.dentalfyMediaId || finalCoverUrl}).`
+  );
+
+  return {
+    ok: true,
+    statusCode: 200,
+    jobId,
+    coverImage: finalCoverUrl,
+    coverImageAlt: finalCoverAlt,
+    dentalfyMediaId: imageWorkflow.dentalfyMediaId,
+    imageWorkflow,
+    remotePostUpdated: false,
+    uploadedToMedia: true,
+    message: "تصویر شاخص با موفقیت تهیه و آپلود شد و برای ارسال مقاله آماده است.",
+  };
+}
+

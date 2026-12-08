@@ -977,8 +977,8 @@ export function scoreImageCandidate(
   }
   const knownBytes = Number(candidate.sizeBytes || 0);
   if (knownBytes > 0) {
-    if (knownBytes <= 850_000) score += 10;
-    else if (knownBytes > 1_350_000) score -= 20;
+    if (knownBytes <= 750_000) score += 15;
+    else if (knownBytes > 1_100_000) score -= 25;
   }
 
   // Resolution & landscape bonuses
@@ -1727,6 +1727,7 @@ export async function acquireAndUploadFeaturedImage(params: {
   seoKeywords?: string[];
   references?: VerifiedReference[];
   enableImages?: boolean;
+  ignoreExistingSameJobImage?: boolean;
   maxDurationMs?: number;
   onHeartbeat?: () => Promise<void>;
   externalFetchFn?: typeof fetch;
@@ -1804,9 +1805,10 @@ export async function acquireAndUploadFeaturedImage(params: {
   ]);
 
   // If this exact job already has a recorded uploaded Dentalfy image (e.g., retry during submission), reuse it cleanly
-  const sameJobHistory =
-    history.find((h) => h.jobId === params.jobId && h.dentalfyUrl) ||
-    stepHistory.find((s) => s.jobId === params.jobId && s.dentalfyUrl);
+  const sameJobHistory = params.ignoreExistingSameJobImage
+    ? undefined
+    : history.find((h) => h.jobId === params.jobId && h.dentalfyUrl) ||
+      stepHistory.find((s) => s.jobId === params.jobId && s.dentalfyUrl);
   if (sameJobHistory && sameJobHistory.dentalfyUrl) {
     const sameSourceUrl = "sourceUrl" in sameJobHistory ? sameJobHistory.sourceUrl : sameJobHistory.selectedSourceUrl;
     const sameProvider = "sourceProvider" in sameJobHistory ? sameJobHistory.sourceProvider : sameJobHistory.selectedProvider;
@@ -1910,7 +1912,7 @@ export async function acquireAndUploadFeaturedImage(params: {
   }
 
   // Search enabled providers across prioritized queries while keeping payloads fast and reliable for Vercel/Cloudinary
-  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 1_500_000);
+  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 2_200_000);
   const scoreAndRankPool = (
     pool: Omit<ImageCandidate, "relevanceScore">[],
     contextQueries: string[]
@@ -2050,6 +2052,7 @@ export async function acquireAndUploadFeaturedImage(params: {
   let lastErrorMessage = "دانلود یا آپلود تصویر ناموفق بود.";
   let totalUploadAttempts = 0;
   let seenCloudinaryRejection = false;
+  let preferredUploadMode: "json" | "multipart" = "json";
   let bestMultipartFallback: { candidate: ImageCandidate; bin: ValidatedImageBinary; cleanTitle: string } | null = null;
 
   const tryEvaluateCandidates = async (
@@ -2172,14 +2175,19 @@ export async function acquireAndUploadFeaturedImage(params: {
 
       const cleanUploadTitle =
         String(params.title || "")
-          .replace(/[\[\]|=<>{}\\?#%&"«»]+/g, " ")
-          .replace(/[:;]+/g, " ")
+          .replace(/[\u200B-\u200F\uFEFF\u064B-\u065F\u0670]+/g, " ")
+          .replace(/[\[\]|=<>{}\\?#%&"«»‘’“”'~^*()]+/g, " ")
+          .replace(/[:;،؛]+/g, " ")
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 100) || "تصویر مقاله دندانپزشکی";
 
-      const candidateRetries = totalUploadAttempts >= 2 ? 1 : Math.min(2, 1 + Math.max(0, settings.maxImageRetries));
+      const candidateRetries = totalUploadAttempts >= 3 ? 1 : Math.min(2, Math.max(2, 1 + Math.max(0, settings.maxImageRetries)));
       let lastWasGatewayOrNetwork = false;
+      let triedModesOnCandidate = new Set<"json" | "multipart">();
+      let candidateAttemptMode: "json" | "multipart" =
+        bin.mimeType === "image/webp" ? "json" : preferredUploadMode;
+
       for (let attempt = 1; attempt <= candidateRetries; attempt++) {
         // Before retrying upload after a gateway/timeout/network failure, verify Dentalfy didn't already persist it
         if (attempt > 1 && lastWasGatewayOrNetwork) {
@@ -2198,6 +2206,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         }
 
         totalUploadAttempts++;
+        triedModesOnCandidate.add(candidateAttemptMode);
         if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
         try {
           const uploaded = await uploadDentalfyMedia(params.env, {
@@ -2207,12 +2216,17 @@ export async function acquireAndUploadFeaturedImage(params: {
             title: cleanUploadTitle,
             sourceImageUrl: candidate.directUrl,
             jobId: params.jobId,
-            asciiTitleFallback: seenCloudinaryRejection,
+            uploadMode: candidateAttemptMode,
+            asciiTitleFallback: candidateAttemptMode === "multipart" || seenCloudinaryRejection || attempt > 1,
           });
           uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
           break;
         } catch (err: any) {
-          const errMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+          const baseErrMsg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+          const errMsg =
+            err?.status && !baseErrMsg.includes(String(err.status))
+              ? `${baseErrMsg} (HTTP ${err.status})`
+              : baseErrMsg;
           const hitCfLimit = /too many subrequests/i.test(errMsg);
           if (hitCfLimit) {
             subrequestLimitHit = true;
@@ -2230,25 +2244,47 @@ export async function acquireAndUploadFeaturedImage(params: {
             err?.status === 408 ||
             err?.code === "timeout" ||
             /timeout|gateway/i.test(errMsg);
-          const isCloudinaryRejection = /cloudinary|formdata|multipart/i.test(errMsg);
-          if (isCloudinaryRejection) {
+          const isCloudinaryOrProtocolRejection =
+            /cloudinary|formdata|multipart|ناموفق|unsupported/i.test(errMsg) ||
+            err?.status === 400 ||
+            err?.status === 415 ||
+            err?.status === 500 ||
+            err?.status === 502;
+          if (isCloudinaryOrProtocolRejection) {
             seenCloudinaryRejection = true;
             if (
-              !bestMultipartFallback ||
-              (bin.mimeType !== "image/webp" && bestMultipartFallback.bin.mimeType === "image/webp")
+              bin.mimeType !== "image/webp" &&
+              (!bestMultipartFallback || bestMultipartFallback.bin.mimeType === "image/webp")
             ) {
               bestMultipartFallback = { candidate, bin, cleanTitle: cleanUploadTitle };
             }
           }
-          // Non-retryable errors or heavy/Cloudinary-rejected binaries skip immediately to the next distinct candidate
+
           if (
             subrequestLimitHit ||
             err?.code === "unauthorized" ||
             err?.code === "forbidden" ||
-            err?.code === "validation" ||
             err?.status === 413 ||
-            (isCloudinaryRejection && (bin.sizeBytes > 800_000 || bin.mimeType === "image/webp"))
+            bin.mimeType === "image/webp"
           ) {
+            break;
+          }
+
+          // Immediately switch between JSON <-> multipart/form-data on the very same downloaded JPEG/PNG binary
+          if (isCloudinaryOrProtocolRejection) {
+            if (candidateAttemptMode === "json" && !triedModesOnCandidate.has("multipart")) {
+              candidateAttemptMode = "multipart";
+              preferredUploadMode = "multipart";
+              continue;
+            }
+            if (candidateAttemptMode === "multipart" && !triedModesOnCandidate.has("json")) {
+              candidateAttemptMode = "json";
+              preferredUploadMode = "json";
+              continue;
+            }
+          }
+
+          if (err?.code === "validation" || (isCloudinaryOrProtocolRejection && bin.sizeBytes > 800_000)) {
             break;
           }
         }

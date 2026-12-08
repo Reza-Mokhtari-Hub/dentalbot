@@ -262,6 +262,28 @@ export async function autoApi<T = any>(
   };
 }
 
+export async function retryJobFeaturedImage(
+  jobId: string,
+  options?: { forceNew?: boolean }
+) {
+  return autoApi<{
+    success: boolean;
+    jobId: string;
+    postId?: string;
+    coverImage?: string;
+    coverImageAlt?: string;
+    dentalfyMediaId?: string;
+    remotePostUpdated?: boolean;
+    uploadedToMedia?: boolean;
+    imageWorkflow?: any;
+    message?: string;
+    error?: string;
+  }>(`/jobs/${encodeURIComponent(jobId)}/retry-image`, {
+    method: "POST",
+    body: { forceNew: Boolean(options?.forceNew) },
+  });
+}
+
 export async function downloadBotFile(subPath: string, fallbackFilename: string): Promise<{ ok: boolean; error?: string }> {
   const normalizedPath = subPath.startsWith("/api/")
     ? subPath

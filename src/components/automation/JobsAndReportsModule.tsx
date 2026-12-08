@@ -32,6 +32,7 @@ import { ARTICLE_FORMAT_OPTIONS, ARTICLE_LENGTH_OPTIONS } from "./EditorialStrat
 import {
   autoApi,
   JOB_STATUS_LABELS,
+  retryJobFeaturedImage,
   STEP_EXECUTION_STATE_META,
   STEP_EXECUTION_TYPE_LABELS,
   SUBMISSION_VERIFICATION_LABELS,
@@ -455,6 +456,43 @@ export function JobsAndReportsModule({
     if (res.ok) setSelectedJobDetail(res.data);
   }, []);
 
+  const handleRetryFeaturedImage = React.useCallback(
+    async (jobId: string, opts?: { forceNew?: boolean }) => {
+      const busyKey = `retry-img-${jobId}`;
+      setBusy(busyKey);
+      try {
+        const res = await retryJobFeaturedImage(jobId, opts);
+        if (res.ok && res.data?.success) {
+          showToast(res.data?.message || "تصویر شاخص با موفقیت آپلود و روی مقاله ثبت شد.", "success");
+        } else {
+          showToast(res.data?.error || res.error || "خطا در تهیه یا ثبت تصویر شاخص مقاله", "error");
+        }
+        await loadData();
+        if (selectedJobDetail?.job?.id === jobId) {
+          await openJobInspector(jobId);
+        }
+        if (previewArticle?.id === jobId && res.ok && res.data?.coverImage) {
+          setPreviewArticle((prev: any) =>
+            prev
+              ? {
+                  ...prev,
+                  coverImage: res.data!.coverImage,
+                  imageStatus: "uploaded",
+                  imageError: null,
+                  payload: prev.payload
+                    ? { ...prev.payload, coverImage: res.data!.coverImage, coverImageAlt: res.data!.coverImageAlt }
+                    : prev.payload,
+                }
+              : prev
+          );
+        }
+      } finally {
+        setBusy("");
+      }
+    },
+    [loadData, openJobInspector, previewArticle, selectedJobDetail, showToast]
+  );
+
   React.useEffect(() => {
     if (mode !== "queue") return;
     const hasActiveJob = jobs.some(
@@ -737,32 +775,62 @@ export function JobsAndReportsModule({
               />
             </div>
           ) : (
-            articles.map((art) => (
-              <div key={art.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="space-y-1 min-w-0">
-                  <p className="font-black text-slate-900 dark:text-white">{art.title}</p>
-                  <p className="text-[11px] text-slate-500 tabular-nums">
-                    دسته: {art.categoryName} · وضعیت ارسالی: {art.submissionStatus} · کیفیت:{" "}
-                    {art.qualityScore ?? "—"} · شناسه دنتالفای: {art.dentalfyPostId || "—"}
-                  </p>
+            articles.map((art) => {
+              let parsedPayload: any = null;
+              try {
+                parsedPayload = art.articlePayloadJson ? JSON.parse(art.articlePayloadJson) : null;
+              } catch {
+                parsedPayload = null;
+              }
+              const coverImg = String(art.coverImage || parsedPayload?.coverImage || "").trim();
+              const hasCoverImage = Boolean(coverImg);
+              const isRetryingImg = busy === `retry-img-${art.id}`;
+              return (
+                <div key={art.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-black text-slate-900 dark:text-white">{art.title}</p>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          hasCoverImage
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                            : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                        }`}
+                      >
+                        {hasCoverImage ? "دارای تصویر شاخص" : "بدون تصویر شاخص"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 tabular-nums">
+                      دسته: {art.categoryName} · وضعیت ارسالی: {art.submissionStatus} · کیفیت:{" "}
+                      {art.qualityScore ?? "—"} · شناسه دنتالفای: {art.dentalfyPostId || "—"}
+                    </p>
+                    {!hasCoverImage && art.imageError && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">{art.imageError}</p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!hasCoverImage && (
+                      <button
+                        type="button"
+                        disabled={isRetryingImg}
+                        onClick={() => handleRetryFeaturedImage(art.id)}
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        {isRetryingImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPreviewArticle({ ...art, coverImage: coverImg, payload: parsedPayload })}
+                      className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 rounded-lg font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      پیش‌نمایش ساختار و منابع
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    let payload: any = null;
-                    try {
-                      payload = art.articlePayloadJson ? JSON.parse(art.articlePayloadJson) : null;
-                    } catch {
-                      payload = null;
-                    }
-                    setPreviewArticle({ ...art, payload });
-                  }}
-                  className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 rounded-lg font-bold cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  پیش‌نمایش ساختار و منابع
-                </button>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -783,6 +851,51 @@ export function JobsAndReportsModule({
                   <X className="w-5 h-5" />
                 </button>
               </div>
+              {(() => {
+                const modalCover = String(previewArticle.coverImage || previewArticle.payload?.coverImage || "").trim();
+                const isRetryingModalImg = busy === `retry-img-${previewArticle.id}`;
+                if (modalCover) {
+                  return (
+                    <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-bold text-emerald-800 dark:text-emerald-200">تصویر شاخص متصل‌شده:</p>
+                        <p dir="ltr" className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300 truncate">
+                          {modalCover}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRetryingModalImg}
+                        onClick={() => handleRetryFeaturedImage(previewArticle.id, { forceNew: true })}
+                        className="px-2.5 py-1 border border-emerald-300 dark:border-emerald-800 rounded-lg text-[11px] font-bold cursor-pointer shrink-0"
+                      >
+                        {isRetryingModalImg ? "در حال تغییر..." : "جایگزینی تصویر"}
+                      </button>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <p className="font-black text-amber-900 dark:text-amber-200">
+                        این مقاله هنوز تصویر شاخص ندارد
+                      </p>
+                      {previewArticle.imageError && (
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300">{previewArticle.imageError}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRetryingModalImg}
+                      onClick={() => handleRetryFeaturedImage(previewArticle.id)}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      {isRetryingModalImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                    </button>
+                  </div>
+                );
+              })()}
               <div className="space-y-3 border-t border-slate-100 dark:border-slate-800 pt-4 text-xs">
                 {(previewArticle.payload?.content || []).map((b: any, idx: number) => (
                   <div key={idx} className="leading-relaxed">
@@ -1337,6 +1450,13 @@ export function JobsAndReportsModule({
                     ? `${j.activeStep.provider_id} / ${j.activeStep.model_id}`
                     : STEP_EXECUTION_TYPE_LABELS[j.activeStep.execution_type] || j.activeStep.execution_type
                   : null;
+                const hasCoverImage = Boolean(j.coverImage);
+                const needsImageRetry =
+                  !hasCoverImage &&
+                  (Boolean(j.dentalfy_post_id) ||
+                    ["failed", "not_found"].includes(j.imageStatus || "") ||
+                    ["completed", "submitted", "submission_failed", "submission_verification_failed"].includes(j.status));
+                const isRetryingRowImg = busy === `retry-img-${j.id}`;
                 return (
                   <div key={j.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
                     <div className="space-y-1 min-w-0">
@@ -1374,6 +1494,13 @@ export function JobsAndReportsModule({
                             {verMeta.label}
                           </span>
                         )}
+                        {needsImageRetry && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                            {j.imageStatus === "failed" || j.imageStatus === "not_found"
+                              ? "خطای تصویر شاخص"
+                              : "بدون تصویر شاخص"}
+                          </span>
+                        )}
                         {j.status === "paused" && j.pause_reason === "manual" && (
                           <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                             توقف دستی
@@ -1409,6 +1536,11 @@ export function JobsAndReportsModule({
                           اجرای این مرحله بدون ضربان قلب فعال متوقف شده است (Lease منقضی). ({j.stalledReason})
                         </p>
                       )}
+                      {needsImageRetry && j.imageError && !j.error_summary && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          تصویر شاخص: {j.imageError}
+                        </p>
+                      )}
                       {j.error_summary && (
                         <p className="text-[11px] text-rose-600 dark:text-rose-400">
                           {j.error_summary}
@@ -1436,6 +1568,17 @@ export function JobsAndReportsModule({
                         <Eye className="w-3.5 h-3.5" />
                         جزئیات مراحل
                       </button>
+                      {needsImageRetry && (
+                        <button
+                          type="button"
+                          disabled={isRetryingRowImg}
+                          onClick={() => handleRetryFeaturedImage(j.id)}
+                          className="px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          {isRetryingRowImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                        </button>
+                      )}
                       {canVerifySubmission && (
                         <button
                           type="button"
@@ -1668,66 +1811,100 @@ export function JobsAndReportsModule({
                 </div>
               )}
 
-              {selectedJobDetail.job?.imageWorkflow && (
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                      <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                      وضعیت تصویر شاخص مقاله
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                        selectedJobDetail.job.imageWorkflow.status === "uploaded" ||
-                        selectedJobDetail.job.imageWorkflow.status === "reused_existing"
-                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                          : selectedJobDetail.job.imageWorkflow.status === "disabled"
-                          ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                          : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
-                      }`}
-                    >
-                      {selectedJobDetail.job.imageWorkflow.status === "uploaded"
-                        ? "آپلود و متصل به مقاله"
-                        : selectedJobDetail.job.imageWorkflow.status === "reused_existing"
-                        ? "استفاده مجدد از رسانه دنتالفای"
-                        : selectedJobDetail.job.imageWorkflow.status === "disabled"
-                        ? "غیرفعال"
-                        : selectedJobDetail.job.imageWorkflow.status === "not_found"
-                        ? "تصویر مناسب یافت نشد"
-                        : "خطا در تهیه/آپلود تصویر"}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                    {selectedJobDetail.job.imageWorkflow.selectedProvider && (
-                      <span>منبع: {selectedJobDetail.job.imageWorkflow.selectedProvider}</span>
-                    )}
-                    {selectedJobDetail.job.imageWorkflow.license?.code && (
-                      <span dir="ltr" className="font-mono">
-                        license: {selectedJobDetail.job.imageWorkflow.license.code}
-                      </span>
-                    )}
-                    {selectedJobDetail.job.imageWorkflow.width && selectedJobDetail.job.imageWorkflow.height && (
-                      <span dir="ltr" className="font-mono">
-                        {selectedJobDetail.job.imageWorkflow.width}x{selectedJobDetail.job.imageWorkflow.height}
-                      </span>
-                    )}
-                    {selectedJobDetail.job.imageWorkflow.dentalfyMediaId && (
-                      <span dir="ltr" className="font-mono">
-                        media_id: {selectedJobDetail.job.imageWorkflow.dentalfyMediaId}
-                      </span>
-                    )}
-                  </div>
-                  {selectedJobDetail.job.imageWorkflow.dentalfyUrl && (
-                    <p dir="ltr" className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 truncate">
-                      {selectedJobDetail.job.imageWorkflow.dentalfyUrl}
-                    </p>
-                  )}
-                  {selectedJobDetail.job.imageWorkflow.errorMessage && (
-                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                      {selectedJobDetail.job.imageWorkflow.errorMessage}
-                    </p>
-                  )}
-                </div>
-              )}
+              {(selectedJobDetail.job?.imageWorkflow ||
+                selectedJobDetail.job?.dentalfy_post_id ||
+                !selectedJobDetail.job?.coverImage) &&
+                (() => {
+                  const iw = selectedJobDetail.job?.imageWorkflow;
+                  const attachedCover = String(selectedJobDetail.job?.coverImage || "").trim();
+                  const hasAttachedImage = Boolean(attachedCover);
+                  const isRetryingDetailImg = busy === `retry-img-${selectedJobDetail.job.id}`;
+                  const iwStatus = iw?.status || (hasAttachedImage ? "uploaded" : "missing");
+                  return (
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                          <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                          وضعیت تصویر شاخص مقاله
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              hasAttachedImage && (iwStatus === "uploaded" || iwStatus === "reused_existing")
+                                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                : iwStatus === "disabled" && !selectedJobDetail.job?.dentalfy_post_id
+                                ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                                : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                            }`}
+                          >
+                            {hasAttachedImage
+                              ? iwStatus === "reused_existing"
+                                ? "استفاده مجدد و متصل به مقاله"
+                                : "آپلود و متصل به مقاله"
+                              : iwStatus === "uploaded" || iwStatus === "reused_existing"
+                              ? "آپلود شده (در انتظار اتصال به مقاله)"
+                              : iwStatus === "disabled"
+                              ? "بدون تصویر / غیرفعال"
+                              : iwStatus === "not_found"
+                              ? "تصویر مناسب یافت نشد"
+                              : iwStatus === "missing"
+                              ? "بدون تصویر شاخص"
+                              : "خطا در تهیه/آپلود تصویر"}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isRetryingDetailImg}
+                            onClick={() =>
+                              handleRetryFeaturedImage(selectedJobDetail.job.id, {
+                                forceNew: hasAttachedImage,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60 ${
+                              hasAttachedImage
+                                ? "border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                : "bg-amber-600 hover:bg-amber-700 text-white"
+                            }`}
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            {isRetryingDetailImg
+                              ? "در حال پردازش..."
+                              : hasAttachedImage
+                              ? "جایگزینی تصویر شاخص"
+                              : "تلاش مجدد تصویر شاخص"}
+                          </button>
+                        </div>
+                      </div>
+                      {iw && (
+                        <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                          {iw.selectedProvider && <span>منبع: {iw.selectedProvider}</span>}
+                          {iw.license?.code && (
+                            <span dir="ltr" className="font-mono">
+                              license: {iw.license.code}
+                            </span>
+                          )}
+                          {iw.width && iw.height && (
+                            <span dir="ltr" className="font-mono">
+                              {iw.width}x{iw.height}
+                            </span>
+                          )}
+                          {iw.dentalfyMediaId && (
+                            <span dir="ltr" className="font-mono">
+                              media_id: {iw.dentalfyMediaId}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {(attachedCover || iw?.dentalfyUrl) && (
+                        <p dir="ltr" className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 truncate">
+                          {attachedCover || iw?.dentalfyUrl}
+                        </p>
+                      )}
+                      {iw?.errorMessage && !hasAttachedImage && (
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300">{iw.errorMessage}</p>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {selectedJobDetail.qualityReport && (
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">

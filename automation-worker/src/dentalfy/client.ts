@@ -774,8 +774,9 @@ export async function uploadDentalfyMedia(
       .slice(0, 80) || "dental article image";
   const sanitizedTitle =
     String(input.title || "")
-      .replace(/[\[\]|=<>{}\\?#%&"«»]+/g, " ")
-      .replace(/[:;]+/g, " ")
+      .replace(/[\u200B-\u200F\uFEFF\u064B-\u065F\u0670]+/g, " ")
+      .replace(/[\[\]|=<>{}\\?#%&"«»‘’“”'~^*()]+/g, " ")
+      .replace(/[:;،؛]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 100) || "تصویر مقاله دندانپزشکی";
@@ -804,8 +805,11 @@ export async function uploadDentalfyMedia(
       const form = new FormData();
       const copy = new Uint8Array(input.bytes.byteLength);
       copy.set(input.bytes);
-      const blob = new Blob([copy.buffer], { type: input.mimeType });
-      form.append("file", blob, safeUploadFileName);
+      const filePart: Blob =
+        typeof File !== "undefined"
+          ? new File([copy.buffer], safeUploadFileName, { type: input.mimeType })
+          : new Blob([copy.buffer], { type: input.mimeType });
+      form.append("file", filePart, safeUploadFileName);
       form.append("fileType", "image");
       form.append("title", safeUploadTitle);
       form.append("fileName", safeUploadFileName);
@@ -1954,3 +1958,245 @@ export async function submitArticleToDentalfy(
     throw err;
   }
 }
+
+export async function updateDentalfyPostCoverImage(
+  env: WorkerEnv,
+  input: {
+    postId: string;
+    coverImage: string;
+    coverImageAlt?: string;
+    slug?: string;
+    title?: string;
+    remoteStatus?: string;
+    articlePayload?: Record<string, any> | null;
+  }
+): Promise<{
+  updated: true;
+  postId: string;
+  endpointUsed: string;
+  finalUrl?: string;
+  httpStatus: number;
+}> {
+  const postId = String(input.postId || "").trim();
+  if (!postId) {
+    throw new DentalfyClientError("شناسه مقاله دنتالفای برای ثبت تصویر شاخص مشخص نیست.", 400, "validation");
+  }
+
+  const baseUrl = await resolveDentalfyBaseUrl(env);
+  const urlCheck = validateUploadedDentalfyMediaUrl(input.coverImage, baseUrl);
+  if (!urlCheck.ok) {
+    throw new DentalfyClientError(urlCheck.error, 400, "validation");
+  }
+
+  const coverImage = urlCheck.resolvedUrl;
+  const coverImageAlt = String(input.coverImageAlt || input.title || input.articlePayload?.title || "تصویر شاخص مقاله").trim();
+  const patchPayload: Record<string, any> = {
+    coverImage,
+    coverImageAlt,
+  };
+
+  const payloadObj = input.articlePayload && typeof input.articlePayload === "object" ? input.articlePayload : null;
+  const putPayload: Record<string, any> = {
+    ...(payloadObj?.title || input.title ? { title: String(payloadObj?.title || input.title) } : {}),
+    ...(payloadObj?.slug || input.slug ? { slug: String(payloadObj?.slug || input.slug) } : {}),
+    ...(payloadObj?.summary ? { summary: payloadObj.summary } : {}),
+    ...(payloadObj?.category ? { category: payloadObj.category } : {}),
+    ...(Array.isArray(payloadObj?.tags) ? { tags: payloadObj.tags } : {}),
+    ...(Array.isArray(payloadObj?.content) ? { content: payloadObj.content } : {}),
+    ...(Array.isArray(payloadObj?.references) ? { references: payloadObj.references } : {}),
+    ...(payloadObj?.seoTitle ? { seoTitle: payloadObj.seoTitle } : {}),
+    ...(payloadObj?.seoDescription ? { seoDescription: payloadObj.seoDescription } : {}),
+    ...(Array.isArray(payloadObj?.seoKeywords) ? { seoKeywords: payloadObj.seoKeywords } : {}),
+    ...(input.remoteStatus ? { status: input.remoteStatus } : payloadObj?.status ? { status: payloadObj.status } : {}),
+    coverImage,
+    coverImageAlt,
+  };
+
+  const authMode = await resolveActiveDentalfyAuthMode(env);
+  const encodedId = encodeURIComponent(postId);
+
+  if (authMode === "author_session") {
+    let activeAuth: Awaited<ReturnType<typeof ensureActiveAuthorSession>>;
+    try {
+      activeAuth = await ensureActiveAuthorSession(env, false);
+    } catch (err: any) {
+      const msg = err instanceof AuthorAuthError ? err.message : String(err?.message || "احراز هویت حساب نویسنده ناموفق بود");
+      const status = err instanceof AuthorAuthError ? err.status : 401;
+      const code =
+        err instanceof AuthorAuthError && err.code === "rate_limited"
+          ? "rate_limited"
+          : err instanceof AuthorAuthError && err.code === "unavailable"
+          ? "unavailable"
+          : err instanceof AuthorAuthError && err.code === "forbidden"
+          ? "forbidden"
+          : "unauthorized";
+      throw new DentalfyClientError(msg, status, code, {
+        endpoint: `PATCH /api/posts/${postId}`,
+        authMode: "author_session",
+      });
+    }
+
+    const candidates: Array<{ method: "PATCH" | "PUT"; path: string; body: Record<string, any> }> = [
+      { method: "PATCH", path: `/api/posts/${encodedId}`, body: patchPayload },
+      { method: "PUT", path: `/api/posts/${encodedId}`, body: putPayload },
+      { method: "PATCH", path: `/api/posts/update`, body: { _id: postId, id: postId, postId, ...patchPayload } },
+      { method: "PUT", path: `/api/posts/update`, body: { _id: postId, id: postId, postId, ...putPayload } },
+    ];
+
+    let lastNotFoundErr: DentalfyClientError | null = null;
+    for (const cand of candidates) {
+      const endpointLabel = `${cand.method} ${cand.path}`;
+      const sendReq = async (token: string, cookieHeader?: string) => {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        };
+        if (cookieHeader) headers.Cookie = cookieHeader;
+        return dentalfyFetchWithMeta(
+          env,
+          cand.path,
+          {
+            method: cand.method,
+            headers,
+            body: JSON.stringify(cand.body),
+          },
+          20_000
+        );
+      };
+
+      let { response: res, finalUrl } = await sendReq(activeAuth.session.token, activeAuth.session.cookieHeader);
+      if (res.status === 401) {
+        try {
+          activeAuth = await ensureActiveAuthorSession(env, true);
+          const retried = await sendReq(activeAuth.session.token, activeAuth.session.cookieHeader);
+          res = retried.response;
+          finalUrl = retried.finalUrl;
+        } catch (reauthErr: any) {
+          throw new DentalfyClientError(
+            reauthErr instanceof Error ? reauthErr.message : "تمدید نشست نویسنده هنگام ویرایش مقاله ناموفق بود",
+            401,
+            "unauthorized",
+            { endpoint: endpointLabel, authMode: "author_session" }
+          );
+        }
+      }
+
+      if (res.status === 404 || res.status === 405) {
+        const txt = await res.text().catch(() => "");
+        lastNotFoundErr = classifyDentalfyHttpError(res.status, txt, {
+          endpoint: endpointLabel,
+          authMode: "author_session",
+        });
+        continue;
+      }
+
+      const text = await res.text().catch(() => "");
+      if (!res.ok) {
+        throw classifyDentalfyHttpError(res.status, text, {
+          endpoint: endpointLabel,
+          authMode: "author_session",
+        });
+      }
+
+      if (text.trim()) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && (parsed.success === false || parsed.ok === false)) {
+            throw new DentalfyClientError(
+              redactSensitiveString(String(parsed.error || parsed.message || "سرور دنتالفای ویرایش تصویر مقاله را رد کرد.")),
+              400,
+              "validation",
+              { endpoint: endpointLabel, authMode: "author_session", responseDetails: redactSensitiveString(text).slice(0, 400) }
+            );
+          }
+        } catch (parseErr: any) {
+          if (parseErr instanceof DentalfyClientError) throw parseErr;
+        }
+      }
+
+      return {
+        updated: true,
+        postId,
+        endpointUsed: endpointLabel,
+        finalUrl,
+        httpStatus: res.status,
+      };
+    }
+
+    throw (
+      lastNotFoundErr ||
+      new DentalfyClientError(
+        "سرور دنتالفای مسیر ویرایش مقاله برای اتصال تصویر شاخص را ندارد (404/405).",
+        404,
+        "unavailable",
+        { endpoint: `PATCH /api/posts/${postId}`, authMode: "author_session" }
+      )
+    );
+  }
+
+  // Automation token mode
+  const token = await resolveDentalfyToken(env);
+  if (!token) {
+    throw new DentalfyClientError("Dentalfy author API token missing", 401, "unauthorized", {
+      endpoint: `PATCH /api/automation/posts/${postId}`,
+      authMode: "automation_token",
+    });
+  }
+
+  const autoCandidates: Array<{ method: "PATCH" | "PUT"; path: string; body: Record<string, any> }> = [
+    { method: "PATCH", path: `/api/automation/posts/${encodedId}`, body: patchPayload },
+    { method: "PUT", path: `/api/automation/posts/${encodedId}`, body: putPayload },
+    { method: "PATCH", path: "/api/automation/posts", body: { _id: postId, id: postId, postId, ...patchPayload } },
+  ];
+
+  let lastAutoErr: DentalfyClientError | null = null;
+  for (const cand of autoCandidates) {
+    const endpointLabel = `${cand.method} ${cand.path}`;
+    const { response: res, finalUrl } = await dentalfyFetchWithMeta(
+      env,
+      cand.path,
+      {
+        method: cand.method,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(cand.body),
+      },
+      20_000
+    );
+    if (res.status === 404 || res.status === 405) {
+      const txt = await res.text().catch(() => "");
+      lastAutoErr = classifyDentalfyHttpError(res.status, txt, {
+        endpoint: endpointLabel,
+        authMode: "automation_token",
+      });
+      continue;
+    }
+    const text = await res.text().catch(() => "");
+    if (!res.ok) {
+      throw classifyDentalfyHttpError(res.status, text, {
+        endpoint: endpointLabel,
+        authMode: "automation_token",
+      });
+    }
+    return {
+      updated: true,
+      postId,
+      endpointUsed: endpointLabel,
+      finalUrl,
+      httpStatus: res.status,
+    };
+  }
+
+  throw (
+    lastAutoErr ||
+    new DentalfyClientError(
+      "endpoint اتوماسیون دنتالفای مسیر ویرایش تصویر مقاله را ندارد (404/405).",
+      404,
+      "unavailable",
+      { endpoint: `PATCH /api/automation/posts/${postId}`, authMode: "automation_token" }
+    )
+  );
+}
+
