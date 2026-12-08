@@ -1727,10 +1727,13 @@ export async function acquireAndUploadFeaturedImage(params: {
   seoKeywords?: string[];
   references?: VerifiedReference[];
   enableImages?: boolean;
+  maxDurationMs?: number;
   onHeartbeat?: () => Promise<void>;
   externalFetchFn?: typeof fetch;
 }): Promise<ImageWorkflowResult> {
   const startMs = Date.now();
+  const workflowDeadlineMs = startMs + Math.max(4_000, params.maxDurationMs ?? 16_000);
+  const timeRemainingMs = () => Math.max(0, workflowDeadlineMs - Date.now());
   const db = params.env.DB;
   const rawExternalFetch = params.externalFetchFn || globalThis.fetch;
   let externalFetchesUsed = 0;
@@ -1963,7 +1966,7 @@ export async function acquireAndUploadFeaturedImage(params: {
     const providerCount = Math.max(1, countEnabledSearchProviders());
 
     for (let qi = 0; qi < limitedQueries.length; qi++) {
-      if (subrequestLimitHit || remainingExternalFetches() < providerCount + 2) break;
+      if (subrequestLimitHit || remainingExternalFetches() < providerCount + 2 || timeRemainingMs() < 3_500) break;
       const q = limitedQueries[qi];
       if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
       const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
@@ -2046,6 +2049,8 @@ export async function acquireAndUploadFeaturedImage(params: {
   let lastErrorCode = "IMAGE_WORKFLOW_FAILED";
   let lastErrorMessage = "دانلود یا آپلود تصویر ناموفق بود.";
   let totalUploadAttempts = 0;
+  let seenCloudinaryRejection = false;
+  let bestMultipartFallback: { candidate: ImageCandidate; bin: ValidatedImageBinary; cleanTitle: string } | null = null;
 
   const tryEvaluateCandidates = async (
     candidateList: ImageCandidate[]
@@ -2054,6 +2059,9 @@ export async function acquireAndUploadFeaturedImage(params: {
       if (subrequestLimitHit || remainingExternalFetches() < 1) {
         lastErrorCode = "IMAGE_SUBREQUEST_BUDGET_REACHED";
         lastErrorMessage = "سقف ایمن درخواست‌های خارجی برای تهیه تصویر پر شد و مقاله بدون تصویر ادامه می‌یابد.";
+        break;
+      }
+      if (evaluatedCount > 0 && timeRemainingMs() < 2_500) {
         break;
       }
       if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
@@ -2199,6 +2207,7 @@ export async function acquireAndUploadFeaturedImage(params: {
             title: cleanUploadTitle,
             sourceImageUrl: candidate.directUrl,
             jobId: params.jobId,
+            asciiTitleFallback: seenCloudinaryRejection,
           });
           uploadOutcome = { ok: true, mediaId: uploaded.mediaId, url: uploaded.url };
           break;
@@ -2221,7 +2230,16 @@ export async function acquireAndUploadFeaturedImage(params: {
             err?.status === 408 ||
             err?.code === "timeout" ||
             /timeout|gateway/i.test(errMsg);
-          const isCloudinaryRejection = /cloudinary/i.test(errMsg);
+          const isCloudinaryRejection = /cloudinary|formdata|multipart/i.test(errMsg);
+          if (isCloudinaryRejection) {
+            seenCloudinaryRejection = true;
+            if (
+              !bestMultipartFallback ||
+              (bin.mimeType !== "image/webp" && bestMultipartFallback.bin.mimeType === "image/webp")
+            ) {
+              bestMultipartFallback = { candidate, bin, cleanTitle: cleanUploadTitle };
+            }
+          }
           // Non-retryable errors or heavy/Cloudinary-rejected binaries skip immediately to the next distinct candidate
           if (
             subrequestLimitHit ||
@@ -2331,6 +2349,7 @@ export async function acquireAndUploadFeaturedImage(params: {
   if (
     !subrequestLimitHit &&
     remainingExternalFetches() >= 4 &&
+    timeRemainingMs() >= 4_000 &&
     !lastErrorCode.includes("UNAUTHORIZED") &&
     !lastErrorCode.includes("FORBIDDEN")
   ) {
@@ -2351,12 +2370,112 @@ export async function acquireAndUploadFeaturedImage(params: {
     }
   }
 
+  // Last-resort multipart/form-data upload fallback if JSON uploads were rejected by Cloudinary/FormData endpoint
+  const mp = bestMultipartFallback as {
+    candidate: ImageCandidate;
+    bin: ValidatedImageBinary;
+    cleanTitle: string;
+  } | null;
+  if (
+    seenCloudinaryRejection &&
+    mp &&
+    mp.bin.mimeType !== "image/webp" &&
+    !subrequestLimitHit &&
+    timeRemainingMs() >= 2_000
+  ) {
+    totalUploadAttempts++;
+    try {
+      const uploadedMp = await uploadDentalfyMedia(params.env, {
+        bytes: mp.bin.bytes,
+        mimeType: mp.bin.mimeType,
+        fileName: mp.bin.fileName,
+        title: mp.cleanTitle,
+        sourceImageUrl: mp.candidate.directUrl,
+        jobId: params.jobId,
+        uploadMode: "multipart",
+        asciiTitleFallback: true,
+      });
+      const attributionNote = formatAttributionNote(mp.candidate);
+      const altText =
+        settings.includeAttributionNote && attributionNote ? `${params.title} (${attributionNote})` : params.title;
+
+      await recordImageUsageHistory(db, {
+        hashSha256: mp.bin.sha256,
+        sourceUrl: mp.candidate.directUrl,
+        fallbackUrl: mp.candidate.fallbackUrl,
+        canonicalKeys: [
+          ...extractCanonicalImageKeys(mp.candidate.directUrl),
+          ...(mp.candidate.fallbackUrl ? extractCanonicalImageKeys(mp.candidate.fallbackUrl) : []),
+        ],
+        sourceId: mp.candidate.id,
+        sourceProvider: mp.candidate.provider,
+        dentalfyMediaId: uploadedMp.mediaId,
+        dentalfyUrl: uploadedMp.url,
+        title: mp.bin.fileName,
+        jobId: params.jobId,
+        usedAt: new Date().toISOString(),
+      }).catch(() => {});
+
+      await recordActivityLog(db, {
+        severity: "SUCCESS",
+        category: "image",
+        action: "image_uploaded_to_dentalfy",
+        description: `تصویر شاخص با موفقیت از طریق FormData در دنتالفای آپلود شد (${mp.candidate.provider} · ${mp.bin.width}x${mp.bin.height}).`,
+        status: "success",
+        jobId: params.jobId,
+        durationMs: Date.now() - startMs,
+        details: {
+          provider: mp.candidate.provider,
+          dentalfyMediaId: uploadedMp.mediaId,
+          dentalfyUrl: uploadedMp.url,
+          uploadMode: "multipart",
+          sha256: mp.bin.sha256,
+          attempts: totalUploadAttempts,
+        },
+      }).catch(() => {});
+
+      return {
+        status: "uploaded",
+        enabled: true,
+        queriesUsed: queries,
+        candidatesFound: rawPool.length,
+        candidatesEvaluated: evaluatedCount,
+        selectedProvider: mp.candidate.provider,
+        selectedSourceUrl: mp.candidate.directUrl,
+        selectedSourceId: mp.candidate.id,
+        dentalfyUrl: uploadedMp.url,
+        dentalfyMediaId: uploadedMp.mediaId,
+        width: mp.bin.width,
+        height: mp.bin.height,
+        mimeType: mp.bin.mimeType,
+        sizeBytes: mp.bin.sizeBytes,
+        sha256: mp.bin.sha256,
+        license: {
+          code: mp.candidate.licenseCode,
+          url: mp.candidate.licenseUrl,
+          creator: mp.candidate.creator,
+          landingUrl: mp.candidate.landingUrl,
+        },
+        altText,
+        attributionNote: attributionNote || undefined,
+        attempts: totalUploadAttempts,
+        durationMs: Date.now() - startMs,
+      };
+    } catch (mpErr: any) {
+      const mpMsg = redactSensitiveString(String(mpErr?.message || mpErr || ""));
+      if (/too many subrequests/i.test(mpMsg)) {
+        lastErrorCode = "CF_SUBREQUEST_LIMIT_HIT";
+        lastErrorMessage = mpMsg;
+      }
+    }
+  }
+
   await recordActivityLog(db, {
-    severity: "ERROR",
+    severity: settings.failurePolicy === "fail_job" ? "ERROR" : "WARNING",
     category: "image",
     action: "image_workflow_failed",
     description: `انتخاب یا آپلود تصویر شاخص ناموفق بود: ${lastErrorMessage}`,
-    status: "failed",
+    status: settings.failurePolicy === "fail_job" ? "failed" : "warning",
     jobId: params.jobId,
     errorCode: lastErrorCode,
     durationMs: Date.now() - startMs,
@@ -2366,6 +2485,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       candidatesEvaluated: evaluatedCount,
       attempts: totalUploadAttempts,
       externalFetchesUsed,
+      failurePolicy: settings.failurePolicy,
     },
   }).catch(() => {});
 

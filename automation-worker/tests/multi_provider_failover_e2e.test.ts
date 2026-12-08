@@ -463,7 +463,7 @@ describe("Comprehensive Multi-Provider Failover, Recovery & E2E Article Pipeline
     const cfModels = await cfAdapter.listModels();
     assert.ok(cfModels.some((m) => m.modelId === "@cf/meta/llama-3.3-70b-instruct-fp8-fast" && m.supportsTextOutput));
     assert.ok(cfModels.some((m) => m.modelId === "@cf/mistralai/mistral-small-3.1-24b-instruct" && m.supportsTextOutput));
-    assert.ok(cfModels.some((m) => m.modelId === "@cf/meta/llama-3.1-8b-instruct-fp8" && m.supportsTextOutput));
+    assert.ok(cfModels.some((m) => m.modelId === "@cf/meta/llama-3.1-8b-instruct-fast" && m.supportsTextOutput));
     assert.ok(cfModels.some((m) => m.modelId === "@cf/baai/bge-m3" && m.supportsEmbeddings));
   });
 

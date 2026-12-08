@@ -313,7 +313,9 @@ export function classifyHttpError(
     lower.includes("decommissioned") ||
     lower.includes("retired") ||
     lower.includes("end of life") ||
-    lower.includes("no longer supported")
+    lower.includes("no longer supported") ||
+    lower.includes("no longer available") ||
+    lower.includes("5028")
   ) {
     return {
       category: "model_deprecated",
@@ -1131,8 +1133,17 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
         { role: "user", content: req.userPrompt },
       ],
     };
+    const lowerModelId = modelId.toLowerCase();
+    const isReasoningStyleModel =
+      lowerModelId.includes("qwen") ||
+      lowerModelId.includes("r1") ||
+      lowerModelId.includes("reason") ||
+      lowerModelId.includes("thinking") ||
+      lowerModelId.includes("glm");
     if (typeof req.temperature === "number") body.temperature = req.temperature;
-    if (typeof req.maxOutputTokens === "number") body.max_tokens = req.maxOutputTokens;
+    if (typeof req.maxOutputTokens === "number") {
+      body.max_tokens = isReasoningStyleModel ? Math.max(req.maxOutputTokens, 2048) : req.maxOutputTokens;
+    }
     if (req.jsonMode) body.response_format = { type: "json_object" };
 
     const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
@@ -1150,7 +1161,22 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     }
 
     const parsed = JSON.parse(rawText) as Record<string, any>;
-    const content = String(parsed.choices?.[0]?.message?.content || "");
+    const msgObj = parsed.choices?.[0]?.message || {};
+    let content = String(msgObj.content || "");
+    if (!content.trim() && req.jsonMode) {
+      const reasoningRaw = String(msgObj.reasoning_content || msgObj.reasoning || "");
+      const braceStart = reasoningRaw.indexOf("{");
+      const braceEnd = reasoningRaw.lastIndexOf("}");
+      if (braceStart >= 0 && braceEnd > braceStart) {
+        const candidateJson = reasoningRaw.slice(braceStart, braceEnd + 1);
+        try {
+          JSON.parse(candidateJson);
+          content = candidateJson;
+        } catch {
+          // leave content empty so normal failover handles incomplete reasoning
+        }
+      }
+    }
     if (!content.trim()) {
       throw new ProviderApiError({
         category: "empty_response",
@@ -1631,7 +1657,10 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       );
       if (res.ok) {
         const data = JSON.parse(rawText) as { result?: Array<Record<string, any>> };
-        return (data.result || []).map((m) => {
+        const DEPRECATED_CF_MODELS = new Set(["@cf/meta/llama-3.1-8b-instruct-fp8"]);
+        return (data.result || [])
+          .filter((m) => !DEPRECATED_CF_MODELS.has(String(m.name || "")))
+          .map((m) => {
           const taskName = String(m.task?.name || "").toLowerCase();
           const isEmbedding = taskName.includes("embedding");
           const isVision = taskName.includes("image");
@@ -1706,8 +1735,8 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
         pricingSummary: "Workers AI Neurons quota (env.AI binding)",
       },
       {
-        modelId: "@cf/meta/llama-3.1-8b-instruct-fp8",
-        displayName: "Llama 3.1 8B Instruct FP8 (Workers AI)",
+        modelId: "@cf/meta/llama-3.1-8b-instruct-fast",
+        displayName: "Llama 3.1 8B Instruct Fast (Workers AI)",
         contextWindow: 128000,
         maxOutputTokens: 4096,
         inputModalities: ["text"],

@@ -1612,4 +1612,100 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
       assert.ok(/^[a-zA-Z0-9._-]+$/.test(p.fileName), `fileName must be pure ASCII, got: ${p.fileName}`);
     }
   });
+
+  it("26. Falls back to multipart/form-data on Cloudinary JSON rejection and logs non-fatal failures as WARNING instead of ERROR", async () => {
+    // A. Multipart FormData fallback succeeds when JSON /api/media/upload rejects with Cloudinary error
+    const { db, env } = await setupEnv();
+    const imgBytes = makeValidJpegBytes(1280, 720, 55);
+    const seenModes: string[] = [];
+
+    const extFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-mp-1",
+                title: "Dental crown preparation clinical step",
+                url: "https://cdn.example.org/mp-crown.jpg",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      return new Response(toBody(imgBytes), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    };
+
+    env.LOCAL_DENTALFY_FETCH = async (path, init) => {
+      if (path === "/api/media/list") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (path === "/api/media/upload") {
+        if (init?.body instanceof FormData) {
+          seenModes.push("multipart");
+          const fileEntry = init.body.get("file");
+          const titleEntry = String(init.body.get("title") || "");
+          assert.ok(fileEntry instanceof Blob, "Expected multipart file field");
+          assert.ok(/^[\x20-\x7E]+$/.test(titleEntry), `Expected pure ASCII multipart title, got: ${titleEntry}`);
+          return new Response(
+            JSON.stringify({
+              success: true,
+              _id: "media-mp-26",
+              url: "https://res.cloudinary.com/dentalfy/image/upload/v1/mp-crown.jpg",
+            }),
+            { status: 201 }
+          );
+        }
+        seenModes.push("json");
+        return new Response(
+          JSON.stringify({ error: "آپلود فایل در سرویس ابری Cloudinary ناموفق بود. لطفاً چند لحظه دیگر دوباره تلاش کنید." }),
+          { status: 500 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const mpRes = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-mp-26a",
+      title: "تراش دندان برای روکش سرامیکی و اصول قالب‌گیری",
+      externalFetchFn: extFetch as typeof fetch,
+    });
+    assert.equal(mpRes.status, "uploaded");
+    assert.equal(mpRes.dentalfyMediaId, "media-mp-26");
+    assert.deepEqual(seenModes, ["json", "json", "multipart"]);
+
+    // B. When continue_without_image fails, activity_logs records WARNING (not ERROR)
+    const { db: dbWarn, env: envWarn } = await setupEnv();
+    await saveImageWorkflowSettings(envWarn, { enabled: true, failurePolicy: "continue_without_image" });
+    envWarn.LOCAL_DENTALFY_FETCH = async (path) => {
+      if (path === "/api/media/list") return new Response(JSON.stringify([]), { status: 200 });
+      if (path === "/api/media/upload") {
+        return new Response(JSON.stringify({ error: "Cloudinary down" }), { status: 500 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    const failRes = await acquireAndUploadFeaturedImage({
+      env: envWarn,
+      jobId: "job-warn-26b",
+      title: "ترمیم کامپوزیت دندان",
+      externalFetchFn: extFetch as typeof fetch,
+    });
+    assert.equal(failRes.status, "failed");
+    const logRow = await dbWarn
+      .prepare("SELECT severity, status FROM activity_logs WHERE job_id = ? AND action = 'image_workflow_failed'")
+      .bind("job-warn-26b")
+      .first<{ severity: string; status: string }>();
+    assert.equal(logRow?.severity, "WARNING");
+    assert.equal(logRow?.status, "warning");
+  });
 });
+

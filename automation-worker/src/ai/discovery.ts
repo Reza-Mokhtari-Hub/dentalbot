@@ -284,11 +284,19 @@ export async function discoverProviderModels(
                provider_id, model_id, audit_classification, health_status, is_deprecated, duplicate_of, updated_at
              ) VALUES (?, ?, ?, 'unknown', 0, ?, datetime('now'))
              ON CONFLICT(provider_id, model_id) DO UPDATE SET
-               is_deprecated = 0,
+               is_deprecated = CASE
+                 WHEN model_health.last_error_category IN ('model_deprecated', 'model_unavailable')
+                   OR model_health.audit_classification = 'MODEL_NOT_FOUND'
+                 THEN model_health.is_deprecated
+                 ELSE 0
+               END,
                duplicate_of = excluded.duplicate_of,
                audit_classification = CASE
+                 WHEN model_health.last_error_category IN ('model_deprecated', 'model_unavailable')
+                   OR model_health.audit_classification = 'MODEL_NOT_FOUND'
+                 THEN model_health.audit_classification
                  WHEN excluded.duplicate_of IS NOT NULL THEN 'MODEL_DUPLICATE'
-                 WHEN model_health.audit_classification IN ('MODEL_DEPRECATED', 'MODEL_NOT_FOUND') THEN 'UNKNOWN'
+                 WHEN model_health.audit_classification = 'MODEL_DEPRECATED' THEN 'UNKNOWN'
                  ELSE model_health.audit_classification
                END,
                updated_at = datetime('now')`
@@ -303,6 +311,11 @@ export async function discoverProviderModels(
       for (const old of existingRows.results) {
         if (!discoveredSet.has(old.model_id)) {
           deprecatedCount++;
+          await db
+            .prepare("UPDATE provider_models SET is_enabled = 0, health_status = 'deprecated' WHERE provider_id = ? AND model_id = ?")
+            .bind(providerId, old.model_id)
+            .run()
+            .catch(() => {});
           if (hasMh) {
             await db
               .prepare(

@@ -718,6 +718,8 @@ export async function uploadDentalfyMedia(
     title: string;
     sourceImageUrl?: string;
     jobId?: string;
+    uploadMode?: "json" | "multipart";
+    asciiTitleFallback?: boolean;
   }
 ): Promise<DentalfyUploadedMediaResult> {
   const endpoint = "POST /api/media/upload";
@@ -759,38 +761,67 @@ export async function uploadDentalfyMedia(
   }
 
   const baseUrl = await resolveDentalfyBaseUrl(env);
-  const safeUploadTitle =
+  const safeUploadFileName =
+    String(input.fileName || "dentalfy-image.jpg")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "dentalfy-image.jpg";
+  const asciiStem =
+    safeUploadFileName
+      .replace(/\.[a-z0-9]+$/i, "")
+      .replace(/[-_]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80) || "dental article image";
+  const sanitizedTitle =
     String(input.title || "")
       .replace(/[\[\]|=<>{}\\?#%&"«»]+/g, " ")
       .replace(/[:;]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 100) || "تصویر مقاله دندانپزشکی";
-  const safeUploadFileName =
-    String(input.fileName || "dentalfy-image.jpg")
-      .replace(/[^a-zA-Z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "dentalfy-image.jpg";
-  const dataUri = `data:${input.mimeType};base64,${bytesToBase64(input.bytes)}`;
-  const bodyJson = JSON.stringify({
-    file: dataUri,
-    fileType: "image",
-    title: safeUploadTitle,
-    fileName: safeUploadFileName,
-  });
+  const safeUploadTitle = input.asciiTitleFallback
+    ? sanitizedTitle.replace(/[^\x20-\x7E]+/g, " ").replace(/\s+/g, " ").trim() || asciiStem
+    : sanitizedTitle;
+
+  const isMultipart = input.uploadMode === "multipart";
+  const bodyJson = isMultipart
+    ? null
+    : JSON.stringify({
+        file: `data:${input.mimeType};base64,${bytesToBase64(input.bytes)}`,
+        fileType: "image",
+        title: safeUploadTitle,
+        fileName: safeUploadFileName,
+      });
 
   const sendUpload = async (token: string, cookieHeader?: string) => {
     const headers: Record<string, string> = {
-      "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     };
     if (cookieHeader) headers.Cookie = cookieHeader;
+
+    let body: BodyInit;
+    if (isMultipart) {
+      const form = new FormData();
+      const copy = new Uint8Array(input.bytes.byteLength);
+      copy.set(input.bytes);
+      const blob = new Blob([copy.buffer], { type: input.mimeType });
+      form.append("file", blob, safeUploadFileName);
+      form.append("fileType", "image");
+      form.append("title", safeUploadTitle);
+      form.append("fileName", safeUploadFileName);
+      body = form;
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = bodyJson!;
+    }
+
     return dentalfyFetchWithMeta(
       env,
       "/api/media/upload",
       {
         method: "POST",
         headers,
-        body: bodyJson,
+        body,
       },
       25_000
     );

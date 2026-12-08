@@ -33,6 +33,7 @@ import {
   verifyStoredAuthorSession,
 } from "./dentalfy/authorAuth.ts";
 import {
+  DentalfyClientError,
   resolveActiveDentalfyAuthMode,
   resolveDentalfyToken,
   verifyDentalfyConnection,
@@ -454,7 +455,7 @@ export async function handleWorkerRequest(
       jobId: contJobId,
       adapterFactory: options?.adapterFactory,
       researchProviderOverride: options?.researchProviderOverride,
-      maxInvocationDurationMs: 24_000,
+      maxInvocationDurationMs: 45_000,
       triggerSource: `continue:${triggerSource}`,
       queueRecordId: queueId,
       dispatchContinuation,
@@ -1487,10 +1488,24 @@ export async function handleWorkerRequest(
     }
 
     if (path === "/api/v1/categories/sync" && method === "POST") {
-      const result = await syncCategoriesAndArticleIndex(env);
-      const report = await computeCategoryBalance(db, 30);
-      await auditEvent(env, actorName, "categories_synced", `${result.categoriesSynced} categories, ${result.articlesIndexed} articles`);
-      return respond({ success: true, ...result, report });
+      try {
+        const result = await syncCategoriesAndArticleIndex(env);
+        const report = await computeCategoryBalance(db, 30);
+        await auditEvent(env, actorName, "categories_synced", `${result.categoriesSynced} categories, ${result.articlesIndexed} articles`);
+        return respond({ success: true, ...result, report });
+      } catch (syncErr: any) {
+        const safeMsg = redactSensitiveString(String(syncErr?.message || "خطا در همگام‌سازی دسته‌بندی‌ها با سایت دنتالفای"));
+        const errStatus = syncErr instanceof DentalfyClientError ? syncErr.status : null;
+        const statusCode = errStatus !== null && errStatus >= 400 && errStatus < 600 ? errStatus : 503;
+        return respond(
+          {
+            success: false,
+            error: safeMsg,
+            code: syncErr instanceof DentalfyClientError ? syncErr.code : "DENTALFY_SYNC_UNAVAILABLE",
+          },
+          statusCode
+        );
+      }
     }
 
     if (path === "/api/v1/categories/equalize" && method === "POST") {
@@ -2334,7 +2349,7 @@ export async function handleWorkerRequest(
         jobId: id,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
-        maxInvocationDurationMs: options?.waitUntil ? 24_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil ? 45_000 : undefined,
         triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
         queueRecordId: prep.queueId,
         dispatchContinuation,

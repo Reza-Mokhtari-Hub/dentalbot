@@ -604,13 +604,14 @@ export async function recordModelFailure(params: {
     )
     .run();
 
+  const isDeprecatedModel = category === "model_deprecated";
   await db
     .prepare(
       `UPDATE provider_models
-       SET health_status = ?, last_tested_at = datetime('now'), last_error = ?
+       SET health_status = ?, is_enabled = CASE WHEN ? = 1 THEN 0 ELSE is_enabled END, last_tested_at = datetime('now'), last_error = ?
        WHERE provider_id = ? AND model_id = ?`
     )
-    .bind(modelStatus, message.slice(0, 300), providerId, modelId)
+    .bind(modelStatus, isDeprecatedModel ? 1 : 0, message.slice(0, 300), providerId, modelId)
     .run();
 
   if (hasMh) {
@@ -673,7 +674,7 @@ export async function recordModelFailure(params: {
         mhCooldown,
         retryAfterSeconds,
         resetAt,
-        category === "model_deprecated" ? 1 : 0,
+        category === "model_deprecated" || category === "model_unavailable" ? 1 : 0,
         httpStatus,
         category,
         message.slice(0, 400),

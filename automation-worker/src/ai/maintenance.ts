@@ -205,7 +205,7 @@ export async function recoverWaitingJobs(
       : await processQueuedJobs(env, {
           now,
           limit: canDispatchIsolated ? 3 : 1,
-          maxInvocationDurationMs: 24_000,
+          maxInvocationDurationMs: 45_000,
           adapterFactory: params.adapterFactory,
           dispatchContinuation: params.dispatchContinuation,
           preferContinuationDispatch: params.preferContinuationDispatch ?? true,

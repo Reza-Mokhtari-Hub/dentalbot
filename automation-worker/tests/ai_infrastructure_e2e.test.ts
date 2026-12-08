@@ -1137,5 +1137,94 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
       request: { systemPrompt: "sys", userPrompt: "topic" },
     });
     assert.equal(legResult.output.title, "موضوع تست سازگاری");
+
+    // #56: Cloudflare 5028 & Gemini 'no longer available' classify as model_deprecated, disable model, and survive discovery refreshes
+    const cf5028 = classifyHttpError(400, "5028: @cf/meta/llama-3.1-8b-instruct-fp8 was deprecated on 2026-11-20");
+    assert.equal(cf5028.category, "model_deprecated");
+    const gemRetired = classifyHttpError(404, "This model models/gemini-2.5-pro is no longer available to new users.");
+    assert.equal(gemRetired.category, "model_deprecated");
+
+    const envDep = await setupFullEnv();
+    await seedProvider(envDep, { id: "p-gem-dep", name: "Google Gemini", protocol: "gemini" });
+    await seedModel(envDep, { providerId: "p-gem-dep", modelId: "gemini-2.5-pro" });
+    await seedModel(envDep, { providerId: "p-gem-dep", modelId: "gemini-2.5-flash" });
+
+    await recordModelFailure({
+      db: envDep.DB,
+      providerId: "p-gem-dep",
+      modelId: "gemini-2.5-pro",
+      category: gemRetired.category,
+      httpStatus: 404,
+      message: gemRetired.message,
+      retryAfterSeconds: null,
+    });
+
+    // Even if Google's discovery API still lists gemini-2.5-pro, discovery must NOT clear is_deprecated=1
+    await discoverProviderModels(envDep, "p-gem-dep", {
+      adapterFactory: () =>
+        makeMockAdapter({
+          models: [
+            { modelId: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", contextWindow: 1000000, maxOutputTokens: 8192, inputModalities: ["text"], outputModalities: ["text"], supportsJson: true, supportsTools: true, supportsReasoning: true, supportsVision: true, supportsEmbeddings: false, isFreeTier: true, pricingSummary: "Free" },
+            { modelId: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", contextWindow: 1000000, maxOutputTokens: 8192, inputModalities: ["text"], outputModalities: ["text"], supportsJson: true, supportsTools: true, supportsReasoning: true, supportsVision: true, supportsEmbeddings: false, isFreeTier: true, pricingSummary: "Free" },
+          ],
+        }),
+    });
+
+    const proHealthAfterDisc = await envDep.DB
+      .prepare("SELECT is_deprecated, audit_classification FROM model_health WHERE provider_id = 'p-gem-dep' AND model_id = 'gemini-2.5-pro'")
+      .first<any>();
+    assert.equal(proHealthAfterDisc.is_deprecated, 1);
+    const proEnabledRow = await envDep.DB
+      .prepare("SELECT is_enabled FROM provider_models WHERE provider_id = 'p-gem-dep' AND model_id = 'gemini-2.5-pro'")
+      .first<any>();
+    assert.equal(proEnabledRow.is_enabled, 0);
+
+    const postDiscPlan = await selectModelCandidatesForTask(envDep.DB, "topic_planning");
+    assert.equal(postDiscPlan.candidates.some((c) => c.modelId === "gemini-2.5-pro"), false);
+    assert.equal(postDiscPlan.candidates.some((c) => c.modelId === "gemini-2.5-flash"), true);
+
+    // #57: OpenAICompatibleAdapter bumps max_tokens to >=2048 on reasoning/Qwen models and salvages JSON from reasoning_content if content is empty
+    const { OpenAICompatibleAdapter } = await import("../src/providers/adapters.ts");
+    const origGlobalFetch = globalThis.fetch;
+    let capturedBody: any = null;
+    try {
+      globalThis.fetch = (async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body || "{}"));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: "",
+                  reasoning_content: 'Thinking... {"title":"موضوع ایمپلنت","englishQuery":"dental implant"}',
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const qwenAdapter = new OpenAICompatibleAdapter({
+        id: "p-cer",
+        slug: "cerebras",
+        name: "Cerebras",
+        protocol: "openai_compatible",
+        baseUrl: "https://api.cerebras.ai/v1",
+        apiKey: "test-key",
+        billingTier: "free_tier",
+      });
+      const qwenOut = await qwenAdapter.generateStructuredOutput<{ title: string; englishQuery: string }>("qwen-3.8-27b", {
+        systemPrompt: "JSON",
+        userPrompt: "Topic",
+        maxOutputTokens: 900,
+      });
+      assert.equal(capturedBody.max_tokens, 2048);
+      assert.equal(qwenOut.data.title, "موضوع ایمپلنت");
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
   });
 });
+

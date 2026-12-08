@@ -160,7 +160,7 @@ export const MAX_CONTINUATION_HOPS = 24;
 
 export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   topic_selection: 10_000,
-  research: 10_000,
+  research: 18_000,
   research_synthesis: 12_000,
   outlining: 12_000,
   drafting: 16_000,
@@ -169,7 +169,7 @@ export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
-  dentalfy_submission: 18_000,
+  dentalfy_submission: 20_000,
 };
 
 interface SchemaCapabilities {
@@ -2600,7 +2600,14 @@ export async function runArticleJobPipeline(params: {
       const baseTimeout = Math.max(1000, params.stepTimeoutMs ?? STEP_METADATA[stepName]?.defaultTimeoutMs ?? 60_000);
       if (typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0) {
         const remainingMs = Math.max(0, params.maxInvocationDurationMs - (Date.now() - pipelineStartMs));
-        const safeCap = Math.max(params.stepTimeoutMs ? 100 : 3_500, remainingMs - 1_500);
+        const minFloor = params.stepTimeoutMs
+          ? 100
+          : stepName === "dentalfy_submission"
+          ? 22_000
+          : stepName === "research"
+          ? 16_000
+          : 6_000;
+        const safeCap = Math.max(minFloor, remainingMs - 1_500);
         return Math.min(baseTimeout, safeCap);
       }
       return baseTimeout;
@@ -3875,6 +3882,10 @@ export async function runArticleJobPipeline(params: {
           seoKeywords: finalArticle.seoKeywords || [],
           references: verifiedUsedRefs,
           enableImages: Boolean(job.enable_images),
+          maxDurationMs:
+            typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0
+              ? Math.max(8_000, Math.min(14_000, Math.floor(params.maxInvocationDurationMs * 0.45)))
+              : 16_000,
           externalFetchFn: params.externalImageFetch,
           onHeartbeat: async () => {
             await touchStepHeartbeat(db, caps, jobId, currentStep, {

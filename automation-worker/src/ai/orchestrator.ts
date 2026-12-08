@@ -457,6 +457,7 @@ export async function orchestrateAiTask<T = string>(params: {
     const maxAttempts = Math.max(1, Math.min(3, candidate.maxRetries || 1));
     let validationCorrectionTried = false;
     let disableJsonMode = false;
+    let boostMaxTokens = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const remainingMs = deadlineMs - Date.now();
@@ -511,6 +512,9 @@ export async function orchestrateAiTask<T = string>(params: {
           ? {
               ...request,
               jsonMode: disableJsonMode ? false : request.jsonMode,
+              maxOutputTokens: boostMaxTokens
+                ? Math.max(request.maxOutputTokens || 1024, 2400)
+                : request.maxOutputTokens,
               userPrompt: `${request.userPrompt}\n\nIMPORTANT: Respond strictly with complete, non-empty valid JSON matching all required keys in Persian where appropriate.`,
               timeoutMs: effectiveTimeoutMs,
             }
@@ -712,6 +716,9 @@ export async function orchestrateAiTask<T = string>(params: {
             validationCorrectionTried = true;
             if (classified.category === "unsupported_parameter") {
               disableJsonMode = true;
+            }
+            if (classified.category === "empty_response") {
+              boostMaxTokens = true;
             }
           }
           const expBackoffSec = Math.min(8, Math.pow(2, attempt - 1));

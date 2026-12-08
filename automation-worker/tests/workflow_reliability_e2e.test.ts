@@ -1163,4 +1163,91 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
     assert.equal(postYieldJob.last_error_code, "CF_SUBREQUEST_LIMIT_YIELDED");
     assert.equal(postYieldJob.dentalfy_post_id, null);
   });
+
+  it("D18: handles POST /api/v1/categories/sync 503 cleanly without 500 WORKER_INTERNAL_ERROR and preserves submission timeout floor after image delay", async () => {
+    const submittedPayloads: any[] = [];
+    const { env, authHeader } = await createTestEnv(submittedPayloads);
+
+    // 1. Category sync receiving 503 Database offline returns 503 cleanly without WORKER_INTERNAL_ERROR activity log
+    const prevFetch = env.LOCAL_DENTALFY_FETCH;
+    env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
+      if (reqPath === "/api/automation/categories") {
+        return new Response(
+          JSON.stringify({ error: "پایگاه داده در دسترس نیست (Database connection offline)" }),
+          { status: 503 }
+        );
+      }
+      return prevFetch ? prevFetch(reqPath, init) : new Response("Not found", { status: 404 });
+    };
+
+    const syncRes = await handleWorkerRequest(
+      new Request("https://my-bot.workers.dev/api/v1/categories/sync", {
+        method: "POST",
+        headers: { Authorization: authHeader },
+      }),
+      env
+    );
+    assert.equal(syncRes.status, 503);
+    const syncBody = (await syncRes.json()) as any;
+    assert.equal(syncBody.success, false);
+    const errLogs = await env.DB
+      .prepare("SELECT COUNT(*) as cnt FROM activity_logs WHERE action = 'api_request_error' AND error_code = 'WORKER_INTERNAL_ERROR'")
+      .first<{ cnt: number }>();
+    assert.equal(Number(errLogs?.cnt || 0), 0, "Category sync 503 should not log WORKER_INTERNAL_ERROR");
+
+    // 2. Stage 11 still completes cleanly without 3500ms STEP_TIMEOUT even when image upload uses most of maxInvocationDurationMs before POST /api/posts
+    env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify([]), { status: 200 });
+      if (reqPath === "/api/media/upload") {
+        return new Response(JSON.stringify({ error: "Cloudinary unavailable" }), { status: 500 });
+      }
+      return prevFetch ? prevFetch(reqPath, init) : new Response("Not found", { status: 404 });
+    };
+
+    const jobId = await createArticleJob(env.DB, {
+      triggerType: "manual",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      requestedSubmissionStatus: "pending",
+      enableImages: true,
+    });
+    for (const [step, out] of [
+      ["topic_selection", { ...buildStructuredResponse("topic_planning"), categoryName: "اندودنتیکس (درمان ریشه)" }],
+      ["research", { references: await createResearchOverride().providers.pubmed(), sourcesQueried: ["pubmed"] }],
+      ["research_synthesis", buildStructuredResponse("research_synthesis")],
+      ["outlining", buildStructuredResponse("article_outlining")],
+      ["drafting", buildStructuredResponse("article_writing")],
+      ["independent_review", buildStructuredResponse("medical_evidence_review", { needsRevision: false })],
+      ["revision", buildStructuredResponse("article_writing")],
+      ["reference_check", await createResearchOverride().providers.pubmed()],
+      ["duplicate_check", { passed: true, highestScore: 0.1, reason: "unique", matches: [] }],
+      [
+        "quality_evaluation",
+        {
+          overallScore: 93,
+          passed: true,
+          thresholdUsed: 85,
+          dimensions: {},
+          safetyFlags: [],
+          verifiedReferencesCount: 1,
+          unverifiedReferencesCount: 0,
+        },
+      ],
+    ] as const) {
+      await env.DB
+        .prepare("UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ? WHERE job_id = ? AND step_name = ?")
+        .bind(JSON.stringify(out), jobId, step)
+        .run();
+    }
+
+    const subRes = await runArticleJobPipeline({
+      env,
+      jobId,
+      maxInvocationDurationMs: 45_000,
+      adapterFactory: makeMockAdapter(),
+      researchProviderOverride: createResearchOverride(),
+    });
+    assert.equal(subRes.status, "completed");
+    assert.equal(submittedPayloads.length, 1);
+  });
 });
+
