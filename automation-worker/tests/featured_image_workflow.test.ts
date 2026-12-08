@@ -1503,4 +1503,113 @@ describe("Featured Image Search, Validation, Upload & Pipeline Suite", () => {
     assert.equal(retryRes.dentalfyMediaId, "media-persisted-after-timeout");
     assert.equal(retryRes.dentalfyUrl, "https://xyz.public.blob.vercel-storage.com/persisted-r1.png");
   });
+
+  it("25. Sanitizes upload title/fileName for Cloudinary, rejects truncated JPEG/PNG binaries pre-upload, and fails over cleanly across candidates on Cloudinary rejection", async () => {
+    const { env } = await setupEnv();
+
+    // A. Truncated 5000-byte JPEG without EOI (0xFF 0xD9) is rejected locally
+    const truncatedJpeg = new Uint8Array(5000);
+    truncatedJpeg.set(makeValidJpegBytes(1280, 720, 41), 0);
+    const truncInspect = await inspectImageBinary(truncatedJpeg, { hardMinWidth: 800, hardMinHeight: 420 });
+    assert.equal(truncInspect.ok, false);
+    if (!truncInspect.ok) {
+      assert.ok(truncInspect.error.includes("EOI"));
+    }
+
+    // Complete 5000-byte JPEG ending with EOI passes cleanly
+    const validCompleteJpeg = new Uint8Array(5000);
+    validCompleteJpeg.set(truncatedJpeg, 0);
+    validCompleteJpeg[4998] = 0xff;
+    validCompleteJpeg[4999] = 0xd9;
+    const validInspect = await inspectImageBinary(validCompleteJpeg, { hardMinWidth: 800, hardMinHeight: 420 });
+    assert.equal(validInspect.ok, true);
+
+    // B. Sanitization & failover: Candidate 1 returns WebP rejected by Cloudinary -> fails over immediately to Candidate 2 JPEG with clean sanitized title
+    const webpBytes = makeValidWebpVp8xBytes(1400, 800);
+    const seenPayloads: Array<{ title: string; fileName: string; isWebp: boolean }> = [];
+    let uploadCalls = 0;
+
+    const extFetch = async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-webp",
+                title: "Dental root canal treatment xray clinical microscope",
+                url: "https://cdn.example.org/cand-1.webp",
+                width: 1400,
+                height: 800,
+                license: "cc0",
+              },
+              {
+                id: "ov-jpg",
+                title: "Dental root canal clinic radiograph",
+                url: "https://cdn.example.org/cand-2.jpg",
+                width: 1280,
+                height: 720,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) {
+        return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      }
+      if (u.includes("cand-1.webp")) {
+        return new Response(toBody(webpBytes), { status: 200, headers: { "Content-Type": "image/webp" } });
+      }
+      return new Response(toBody(validCompleteJpeg), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    };
+
+    env.LOCAL_DENTALFY_FETCH = async (path, init) => {
+      if (path === "/api/media/list") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (path === "/api/media/upload") {
+        uploadCalls++;
+        const body = JSON.parse(String(init?.body || "{}"));
+        const isWebp = String(body.file || "").startsWith("data:image/webp;");
+        seenPayloads.push({
+          title: String(body.title || ""),
+          fileName: String(body.fileName || ""),
+          isWebp,
+        });
+        if (isWebp) {
+          return new Response(
+            JSON.stringify({ error: "آپلود فایل در سرویس ابری Cloudinary ناموفق بود. لطفاً چند لحظه دیگر دوباره تلاش کنید." }),
+            { status: 500 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            _id: "media-cloudinary-ok-25",
+            url: "https://res.cloudinary.com/dentalfy/image/upload/v1/cand-2.jpg",
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const res = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-cloudinary-25",
+      title: "نقش ماتریکس در ترمیم دندان‌های خلفی: راهنمای گام به گام [تست=۱]",
+      externalFetchFn: extFetch as typeof fetch,
+    });
+
+    assert.equal(res.status, "uploaded");
+    assert.equal(res.dentalfyMediaId, "media-cloudinary-ok-25");
+    assert.ok(res.dentalfyUrl.includes("res.cloudinary.com"));
+    assert.equal(uploadCalls, 2, "WebP Cloudinary rejection should immediately fail over to Candidate 2 JPEG without retrying WebP");
+    for (const p of seenPayloads) {
+      assert.ok(!/[\[\]|=:]/.test(p.title), `Upload title must be sanitized for Cloudinary, got: ${p.title}`);
+      assert.ok(/^[a-zA-Z0-9._-]+$/.test(p.fileName), `fileName must be pure ASCII, got: ${p.fileName}`);
+    }
+  });
 });

@@ -969,6 +969,18 @@ export function scoreImageCandidate(
     score -= 15;
   }
 
+  // Prefer JPEG/PNG over WebP and compact sizes for fast, reliable Vercel/Cloudinary uploads
+  if (lowerMime.includes("jpeg") || lowerMime.includes("jpg") || lowerMime.includes("png")) {
+    score += 10;
+  } else if (lowerMime.includes("webp")) {
+    score -= 10;
+  }
+  const knownBytes = Number(candidate.sizeBytes || 0);
+  if (knownBytes > 0) {
+    if (knownBytes <= 850_000) score += 10;
+    else if (knownBytes > 1_350_000) score -= 20;
+  }
+
   // Resolution & landscape bonuses
   if (w >= searchContext.preferredMinWidth && h >= searchContext.preferredMinHeight) {
     score += 20;
@@ -1090,10 +1102,10 @@ export async function searchWikimediaCandidates(
 
       if (origIsUnsupportedRaster && !hasSafeThumb) continue;
 
-      // Prefer 1280px thumbnail whenever original exceeds 900 KB or 1600px width, or is TIFF/BMP (keeps upload fast & well under Vercel 4.5 MB JSON cap)
+      // Prefer 1200px thumbnail whenever original exceeds 600 KB or 1400px width, or is TIFF/BMP (keeps upload fast & well under Vercel/Cloudinary caps)
       const preferThumb =
         hasSafeThumb &&
-        (origIsUnsupportedRaster || origSize > Math.min(900_000, maxDownloadBytes) || origW > 1600 || origH > 1400);
+        (origIsUnsupportedRaster || origSize > Math.min(600_000, maxDownloadBytes) || origW > 1400 || origH > 1000);
 
       const chosenUrl = preferThumb ? String(ii.thumburl) : String(ii.url);
       const fallbackUrl =
@@ -1224,6 +1236,7 @@ export async function searchPexelsCandidates(
         id: String(r.id || r.url),
         title: String(r.alt || query),
         directUrl: String(r.src.large2x || r.src.large),
+        fallbackUrl: typeof r.src?.large === "string" && r.src.large !== r.src.large2x ? String(r.src.large) : undefined,
         landingUrl: typeof r.url === "string" ? r.url : undefined,
         width: Number(r.width || 0) || undefined,
         height: Number(r.height || 0) || undefined,
@@ -1472,6 +1485,35 @@ export async function inspectImageBinary(
     return { ok: false, error: `Could not read valid ${mimeType} dimensions from image header` };
   }
 
+  // Verify binary completeness for real downloaded images (>= 4 KB) so truncated streams never reach Cloudinary
+  if (bytes.length >= 4096) {
+    const tailStart = Math.max(0, bytes.length - 256);
+    if (mimeType === "image/jpeg") {
+      let hasEoi = false;
+      for (let i = tailStart; i < bytes.length - 1; i++) {
+        if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
+          hasEoi = true;
+          break;
+        }
+      }
+      if (!hasEoi) {
+        return { ok: false, error: "Truncated or corrupted JPEG image (missing EOI marker)" };
+      }
+    } else if (mimeType === "image/png") {
+      let hasIend = false;
+      const pngTailStart = Math.max(0, bytes.length - 64);
+      for (let i = pngTailStart; i <= bytes.length - 4; i++) {
+        if (bytes[i] === 0x49 && bytes[i + 1] === 0x45 && bytes[i + 2] === 0x4e && bytes[i + 3] === 0x44) {
+          hasIend = true;
+          break;
+        }
+      }
+      if (!hasIend) {
+        return { ok: false, error: "Truncated or corrupted PNG image (missing IEND chunk)" };
+      }
+    }
+  }
+
   if (dims.width < options.hardMinWidth || dims.height < options.hardMinHeight) {
     return {
       ok: false,
@@ -1546,6 +1588,15 @@ async function readResponseBytesWithCap(
     }
   } catch (err: any) {
     return { ok: false, error: redactSensitiveString(String(err?.message || "Failed reading image stream")) };
+  }
+
+  const isUncompressed = !res.headers.get("content-encoding");
+  const declaredLen = lenHeader ? Number(lenHeader) : 0;
+  if (isUncompressed && Number.isFinite(declaredLen) && declaredLen > 0 && total < declaredLen) {
+    return {
+      ok: false,
+      error: `Truncated image download (${total} of ${declaredLen} bytes received)`,
+    };
   }
 
   const out = new Uint8Array(total);
@@ -1855,8 +1906,8 @@ export async function acquireAndUploadFeaturedImage(params: {
     for (const s8 of markers.sha8s) usedSha8ByOtherJobs.add(s8);
   }
 
-  // Search enabled providers across prioritized queries while conserving Cloudflare subrequest budget
-  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 3_000_000);
+  // Search enabled providers across prioritized queries while keeping payloads fast and reliable for Vercel/Cloudinary
+  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 1_500_000);
   const scoreAndRankPool = (
     pool: Omit<ImageCandidate, "relevanceScore">[],
     contextQueries: string[]
@@ -2111,10 +2162,19 @@ export async function acquireAndUploadFeaturedImage(params: {
         message: "آپلود تصویر به دنتالفای انجام نشد",
       };
 
-      const maxTries = Math.min(2, 1 + Math.max(0, settings.maxImageRetries));
-      for (let attempt = 1; attempt <= maxTries; attempt++) {
-        // Before retrying upload after a transient failure, verify Dentalfy didn't already persist it
-        if (attempt > 1) {
+      const cleanUploadTitle =
+        String(params.title || "")
+          .replace(/[\[\]|=<>{}\\?#%&"«»]+/g, " ")
+          .replace(/[:;]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 100) || "تصویر مقاله دندانپزشکی";
+
+      const candidateRetries = totalUploadAttempts >= 2 ? 1 : Math.min(2, 1 + Math.max(0, settings.maxImageRetries));
+      let lastWasGatewayOrNetwork = false;
+      for (let attempt = 1; attempt <= candidateRetries; attempt++) {
+        // Before retrying upload after a gateway/timeout/network failure, verify Dentalfy didn't already persist it
+        if (attempt > 1 && lastWasGatewayOrNetwork) {
           const latestMedia = await fetchDentalfyMediaLibrary(params.env).catch(() => []);
           const existingMatch = latestMedia.find((m) => {
             const markers = extractHashMarkersFromText(`${m.title || ""} ${m.fileName || ""} ${m.url || ""} ${m.sha256 || ""}`);
@@ -2136,7 +2196,7 @@ export async function acquireAndUploadFeaturedImage(params: {
             bytes: bin.bytes,
             mimeType: bin.mimeType,
             fileName: bin.fileName,
-            title: `${params.title.slice(0, 120)} [${sha8}]`,
+            title: cleanUploadTitle,
             sourceImageUrl: candidate.directUrl,
             jobId: params.jobId,
           });
@@ -2154,13 +2214,22 @@ export async function acquireAndUploadFeaturedImage(params: {
             ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}`
             : "IMAGE_UPLOAD_FAILED";
           uploadOutcome = { ok: false, code: errCode, message: errMsg };
-          // Non-retryable client auth/validation/payload-size/subrequest errors stop retrying this candidate immediately
+          lastWasGatewayOrNetwork =
+            err?.status === 502 ||
+            err?.status === 503 ||
+            err?.status === 504 ||
+            err?.status === 408 ||
+            err?.code === "timeout" ||
+            /timeout|gateway/i.test(errMsg);
+          const isCloudinaryRejection = /cloudinary/i.test(errMsg);
+          // Non-retryable errors or heavy/Cloudinary-rejected binaries skip immediately to the next distinct candidate
           if (
             subrequestLimitHit ||
             err?.code === "unauthorized" ||
             err?.code === "forbidden" ||
             err?.code === "validation" ||
-            err?.status === 413
+            err?.status === 413 ||
+            (isCloudinaryRejection && (bin.sizeBytes > 800_000 || bin.mimeType === "image/webp"))
           ) {
             break;
           }

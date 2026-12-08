@@ -759,12 +759,23 @@ export async function uploadDentalfyMedia(
   }
 
   const baseUrl = await resolveDentalfyBaseUrl(env);
+  const safeUploadTitle =
+    String(input.title || "")
+      .replace(/[\[\]|=<>{}\\?#%&"«»]+/g, " ")
+      .replace(/[:;]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100) || "تصویر مقاله دندانپزشکی";
+  const safeUploadFileName =
+    String(input.fileName || "dentalfy-image.jpg")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "dentalfy-image.jpg";
   const dataUri = `data:${input.mimeType};base64,${bytesToBase64(input.bytes)}`;
   const bodyJson = JSON.stringify({
     file: dataUri,
     fileType: "image",
-    title: input.title,
-    fileName: input.fileName,
+    title: safeUploadTitle,
+    fileName: safeUploadFileName,
   });
 
   const sendUpload = async (token: string, cookieHeader?: string) => {
