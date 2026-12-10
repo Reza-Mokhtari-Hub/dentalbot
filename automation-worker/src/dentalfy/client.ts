@@ -701,6 +701,126 @@ export function validateUploadedDentalfyMediaUrl(
   return { ok: true, resolvedUrl: parsed.toString() };
 }
 
+export interface MediaUploadPreflightResult {
+  canUpload: boolean;
+  authMode: AuthorAuthMode;
+  connectionStatus: string;
+  authorEmail?: string;
+  authorName?: string;
+  errorCode?: string;
+  message: string;
+  actionHint?: string;
+}
+
+export async function checkDentalfyMediaUploadPreflight(
+  env: WorkerEnv
+): Promise<MediaUploadPreflightResult> {
+  const authMode = await resolveActiveDentalfyAuthMode(env);
+  let row: {
+    email?: string;
+    author_name?: string | null;
+    connection_status?: string | null;
+    encrypted_password?: string | null;
+    encrypted_session_json?: string | null;
+    session_expires_at?: string | null;
+    rate_limited_until?: string | null;
+    last_error_message?: string | null;
+  } | null = null;
+
+  try {
+    row = await env.DB
+      .prepare(
+        `SELECT email, author_name, connection_status, encrypted_password,
+                encrypted_session_json, session_expires_at, rate_limited_until, last_error_message
+         FROM author_connections WHERE id = 'default'`
+      )
+      .first();
+  } catch {
+    row = null;
+  }
+
+  const connectionStatus = String(row?.connection_status || "disconnected");
+
+  if (authMode !== "author_session") {
+    return {
+      canUpload: false,
+      authMode,
+      connectionStatus,
+      authorEmail: row?.email || undefined,
+      authorName: row?.author_name || undefined,
+      errorCode: "MEDIA_PREFLIGHT_AUTH_MODE_UNSUPPORTED",
+      message:
+        "آپلود تصویر به دنتالفای فقط در حالت اتصال حساب نویسنده (author_session) ممکن است؛ هم‌اکنون حالت توکن اتوماسیون فعال است. لطفاً در بخش «اتصال حساب نویسنده» با ایمیل و رمز عبور حساب نویسنده وارد شوید.",
+      actionHint: "تغییر حالت به «نشست حساب نویسنده (author_session)» و تست اتصال",
+    };
+  }
+
+  if (!row || (!row.encrypted_session_json && (!row.email || !row.encrypted_password))) {
+    return {
+      canUpload: false,
+      authMode,
+      connectionStatus,
+      errorCode: "MEDIA_PREFLIGHT_NO_CREDENTIALS",
+      message:
+        "حساب نویسنده دنتالفای متصل نیست و امکان آپلود تصویر وجود ندارد. لطفاً در بخش «اتصال حساب نویسنده»، ایمیل و رمز عبور حساب را ثبت و گزینه «آزمایش و اتصال» را اجرا کنید.",
+      actionHint: "ثبت و تست اتصال در بخش اتصال حساب نویسنده",
+    };
+  }
+
+  if (row.rate_limited_until && Date.parse(row.rate_limited_until) > Date.now()) {
+    return {
+      canUpload: false,
+      authMode,
+      connectionStatus: connectionStatus || "unavailable",
+      authorEmail: row.email || undefined,
+      authorName: row.author_name || undefined,
+      errorCode: "MEDIA_PREFLIGHT_RATE_LIMITED",
+      message:
+        "حساب نویسنده دنتالفای موقتاً در محدودیت نرخ ورود (Rate Limit) قرار دارد. پس از پایان زمان انتظار، از بخش «اتصال حساب نویسنده» دوباره متصل شوید.",
+      actionHint: "تمدید اتصال در بخش اتصال حساب نویسنده پس از اتمام محدودیت",
+    };
+  }
+
+  if (connectionStatus === "disconnected" || (connectionStatus === "failed" && !row.encrypted_password)) {
+    return {
+      canUpload: false,
+      authMode,
+      connectionStatus,
+      authorEmail: row.email || undefined,
+      authorName: row.author_name || undefined,
+      errorCode: "MEDIA_PREFLIGHT_SESSION_DISCONNECTED",
+      message:
+        "نشست حساب نویسنده دنتالفای قطع است. لطفاً به بخش «اتصال حساب نویسنده» بروید و روی «آزمایش و اتصال» کلیک کنید.",
+      actionHint: "اتصال مجدد در بخش اتصال حساب نویسنده",
+    };
+  }
+
+  if (connectionStatus === "expired" && !row.encrypted_password) {
+    return {
+      canUpload: false,
+      authMode,
+      connectionStatus,
+      authorEmail: row.email || undefined,
+      authorName: row.author_name || undefined,
+      errorCode: "MEDIA_PREFLIGHT_SESSION_EXPIRED",
+      message:
+        "نشست حساب نویسنده منقضی شده و رمز عبور ذخیره نشده است. لطفاً رمز عبور نویسنده را دوباره در بخش «اتصال حساب نویسنده» ثبت و آزمایش کنید.",
+      actionHint: "ورود مجدد در بخش اتصال حساب نویسنده",
+    };
+  }
+
+  return {
+    canUpload: true,
+    authMode,
+    connectionStatus: connectionStatus || "connected",
+    authorEmail: row.email || undefined,
+    authorName: row.author_name || undefined,
+    message: row.author_name
+      ? `آپلود رسانه از طریق حساب نویسنده «${row.author_name}» آماده است.`
+      : "آپلود رسانه از طریق نشست فعال حساب نویسنده آماده است.",
+  };
+}
+
 export interface DentalfyUploadedMediaResult {
   mediaId: string;
   url: string;
@@ -1965,6 +2085,7 @@ export async function updateDentalfyPostCoverImage(
     postId: string;
     coverImage: string;
     coverImageAlt?: string;
+    content?: DentalfyBlock[];
     slug?: string;
     title?: string;
     remoteStatus?: string;
@@ -1990,9 +2111,11 @@ export async function updateDentalfyPostCoverImage(
 
   const coverImage = urlCheck.resolvedUrl;
   const coverImageAlt = String(input.coverImageAlt || input.title || input.articlePayload?.title || "تصویر شاخص مقاله").trim();
+  const normalizedUpdatedContent = Array.isArray(input.content) && input.content.length > 0 ? input.content : undefined;
   const patchPayload: Record<string, any> = {
     coverImage,
     coverImageAlt,
+    ...(normalizedUpdatedContent ? { content: normalizedUpdatedContent } : {}),
   };
 
   const payloadObj = input.articlePayload && typeof input.articlePayload === "object" ? input.articlePayload : null;
@@ -2002,7 +2125,11 @@ export async function updateDentalfyPostCoverImage(
     ...(payloadObj?.summary ? { summary: payloadObj.summary } : {}),
     ...(payloadObj?.category ? { category: payloadObj.category } : {}),
     ...(Array.isArray(payloadObj?.tags) ? { tags: payloadObj.tags } : {}),
-    ...(Array.isArray(payloadObj?.content) ? { content: payloadObj.content } : {}),
+    ...(normalizedUpdatedContent
+      ? { content: normalizedUpdatedContent }
+      : Array.isArray(payloadObj?.content)
+      ? { content: payloadObj.content }
+      : {}),
     ...(Array.isArray(payloadObj?.references) ? { references: payloadObj.references } : {}),
     ...(payloadObj?.seoTitle ? { seoTitle: payloadObj.seoTitle } : {}),
     ...(payloadObj?.seoDescription ? { seoDescription: payloadObj.seoDescription } : {}),

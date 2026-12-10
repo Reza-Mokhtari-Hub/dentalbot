@@ -1,12 +1,17 @@
+import { selectModelCandidatesForTask } from "../ai/selection.ts";
 import {
+  checkDentalfyMediaUploadPreflight,
   fetchDentalfyMediaLibrary,
   resolveDentalfyBaseUrl,
   uploadDentalfyMedia,
   validateUploadedDentalfyMediaUrl,
+  type MediaUploadPreflightResult,
 } from "../dentalfy/client.ts";
+import { composeLayeredSystemPrompt } from "../editorial/prompts.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
+import { executeWithFailover, type AdapterFactory } from "../providers/router.ts";
 import { decryptSecret, encryptSecret } from "../security/crypto.ts";
-import type { D1DatabaseLike, VerifiedReference, WorkerEnv } from "../types.ts";
+import type { D1DatabaseLike, DentalfyBlock, VerifiedReference, WorkerEnv } from "../types.ts";
 
 export type ImageProviderName = "openverse" | "wikimedia" | "unsplash" | "pexels" | "pixabay";
 export type ImageFailurePolicy = "continue_without_image" | "save_as_draft" | "fail_job";
@@ -83,6 +88,17 @@ export interface ImageUsageHistoryEntry {
   usedAt: string;
 }
 
+export interface ProviderImageDiagnostics {
+  provider: ImageProviderName;
+  queriesUsed: string[];
+  candidatesFound: number;
+  rejectedCount: number;
+  rejectionReasons: string[];
+  downloadErrors: string[];
+  uploadErrors: string[];
+  succeededCount: number;
+}
+
 export interface ImageWorkflowResult {
   status: "uploaded" | "reused_existing" | "disabled" | "not_found" | "failed";
   enabled: boolean;
@@ -111,6 +127,10 @@ export interface ImageWorkflowResult {
   durationMs: number;
   errorCode?: string;
   errorMessage?: string;
+  preflight?: MediaUploadPreflightResult;
+  providerDiagnostics?: ProviderImageDiagnostics[];
+  visionChecked?: boolean;
+  visionAccepted?: boolean;
 }
 
 export const DEFAULT_IMAGE_SETTINGS: ImageWorkflowSettings = {
@@ -150,6 +170,7 @@ const PERSIAN_TO_ENGLISH_DENTAL_MAP: Array<[RegExp, string[]]> = [
   [/ونیر|لمینت|لامینیت|سرامیک|پرسلین|طراحی لبخند/i, ["dental veneer", "cosmetic dentistry"]],
   [/زیرکونیا|روکش دندان|پروتز ثابت/i, ["dental crown", "zirconia crown"]],
   [/اینله|آنله|باندینگ|اسید اچ|ادهزیو/i, ["dental restoration", "dental bonding"]],
+  [/ترمیم\s*دندان|ماتریکس|حفره\s*دندانی|دندان[‌\s]*های\s*خلفی/i, ["dental restoration", "operative dentistry"]],
   [/پوسیدگی|دنتین|مینای دندان|فلوراید|فیشور سیلانت|شیارپوش/i, ["dental caries", "tooth enamel"]],
   [/آمالگام|پرکردن دندان/i, ["dental filling", "dental caries"]],
   [/پریودنتال|پریودنتیت|ژنژیویت|بیماری لثه|لثه/i, ["periodontitis", "gingivitis"]],
@@ -844,12 +865,237 @@ export function buildImageSearchQueries(params: {
     addQuery(`dental ${topClinicalTokens[0]}`);
   }
 
-  // 3. Reliable broad clinical dentistry fallback queries
+  // 3. Fallback clinical dentistry queries (only if specific queries didn't fill budget)
+  addQuery("dental procedure");
+  addQuery("dental examination");
   addQuery("dental clinic");
   addQuery("dentistry");
-  addQuery("dentist");
 
   return queries.slice(0, maxQ);
+}
+
+const GENERIC_STOCK_PHRASE_PATTERNS: RegExp[] = [
+  /\bsmiling\b/i,
+  /\bhappy\s+(family|patient|woman|man|couple|people|person)\b/i,
+  /\bdentist\s+portrait\b/i,
+  /\bportrait\s+of\b/i,
+  /\breceptionist\b/i,
+  /\bwaiting\s+room\b/i,
+  /\boffice\s+lobby\b/i,
+  /\bthumbs\s+up\b/i,
+  /^(dental clinic|dentistry|dentist|tooth|teeth|doctor|medical)$/i,
+];
+
+export function isGenericStockImageQuery(query: string): boolean {
+  const clean = String(query || "").trim().toLowerCase();
+  if (clean.length < 5) return true;
+  return GENERIC_STOCK_PHRASE_PATTERNS.some((re) => re.test(clean));
+}
+
+export function sanitizeClinicalImageQuery(raw: string): string | null {
+  const cleaned = String(raw || "")
+    .replace(/[^\w\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 5 || isGenericStockImageQuery(cleaned)) return null;
+  return cleaned.slice(0, 80);
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+export async function generateSmartImageQueriesWithAi(params: {
+  env: WorkerEnv;
+  jobId: string;
+  title: string;
+  categoryName?: string;
+  subcategory?: string;
+  headings?: string[];
+  references?: VerifiedReference[];
+  maxFeaturedQueries?: number;
+  adapterFactory?: AdapterFactory;
+}): Promise<{
+  usedAi: boolean;
+  featuredQueries: string[];
+  sectionQueries: Record<string, string[]>;
+}> {
+  const fallbackFeatured = buildImageSearchQueries({
+    title: params.title,
+    categoryName: params.categoryName,
+    subcategory: params.subcategory,
+    headings: params.headings,
+    references: params.references,
+    maxQueries: params.maxFeaturedQueries || 4,
+  });
+
+  try {
+    const selection = await selectModelCandidatesForTask(params.env.DB, "image_query_generation", {
+      workersAiAvailable: Boolean(params.env.AI || (params.env.CLOUDFLARE_ACCOUNT_ID && params.env.CLOUDFLARE_API_TOKEN)),
+    }).catch(() => ({ candidates: [] as any[] }));
+
+    if (!params.adapterFactory && (!selection.candidates || selection.candidates.length === 0)) {
+      return { usedAi: false, featuredQueries: fallbackFeatured, sectionQueries: {} };
+    }
+    if (selection.candidates && selection.candidates.length === 0) {
+      return { usedAi: false, featuredQueries: fallbackFeatured, sectionQueries: {} };
+    }
+
+    const headingsList = (params.headings || []).slice(0, 8);
+    const sysPrompt = await composeLayeredSystemPrompt({
+      db: params.env.DB,
+      taskType: "image_query_generation",
+      taskInstructions:
+        "Translate the Persian dental article title and H2 section headings into 2 to 4 concrete, specific English clinical/anatomical/procedural image search queries per item (e.g., 'rubber dam isolation molar', 'MTA pulp capping radiograph', 'zirconia crown margin preparation'). " +
+        "STRICTLY AVOID generic stock phrases such as 'smiling', 'happy family', 'dentist portrait', 'dental clinic', 'dentistry', 'waiting room'. " +
+        "Return ONLY valid JSON: { \"featuredQueries\": string[], \"sectionQueries\": { [sectionHeading: string]: string[] } }.",
+    });
+
+    const refTitles = (params.references || [])
+      .slice(0, 4)
+      .map((r) => r.title)
+      .filter(Boolean)
+      .join(" | ");
+
+    const res = await executeWithFailover<{
+      featuredQueries?: string[];
+      sectionQueries?: Record<string, string[]>;
+    }>({
+      env: params.env,
+      taskType: "image_query_generation",
+      jobId: params.jobId,
+      structured: true,
+      adapterFactory: params.adapterFactory,
+      maxTotalDurationMs: 12_000,
+      request: {
+        systemPrompt: sysPrompt,
+        userPrompt:
+          `Article Title: ${params.title}\n` +
+          `Category: ${params.categoryName || ""}\n` +
+          `Subcategory: ${params.subcategory || ""}\n` +
+          `H2 Headings: ${JSON.stringify(headingsList)}\n` +
+          (refTitles ? `Reference Context: ${refTitles}` : ""),
+        maxOutputTokens: 700,
+      },
+    });
+
+    const out = res?.output;
+    if (!out || typeof out !== "object") {
+      return { usedAi: false, featuredQueries: fallbackFeatured, sectionQueries: {} };
+    }
+
+    const cleanList = (arr: unknown): string[] => {
+      if (!Array.isArray(arr)) return [];
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const item of arr) {
+        const s = sanitizeClinicalImageQuery(String(item || ""));
+        if (!s) continue;
+        const k = s.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        cleaned.push(s);
+      }
+      return cleaned;
+    };
+
+    const aiFeatured = cleanList(out.featuredQueries).slice(0, params.maxFeaturedQueries || 4);
+    const mergedFeatured = Array.from(
+      new Set([
+        ...aiFeatured,
+        ...fallbackFeatured.filter((q) => !isGenericStockImageQuery(q)),
+        ...fallbackFeatured,
+      ])
+    ).slice(0, Math.max(2, params.maxFeaturedQueries || 4));
+
+    const sectionQueries: Record<string, string[]> = {};
+    if (out.sectionQueries && typeof out.sectionQueries === "object") {
+      for (const [k, v] of Object.entries(out.sectionQueries)) {
+        const cleanedSec = cleanList(v).slice(0, 4);
+        if (cleanedSec.length > 0) {
+          sectionQueries[String(k)] = cleanedSec;
+        }
+      }
+    }
+
+    return {
+      usedAi: aiFeatured.length > 0 || Object.keys(sectionQueries).length > 0,
+      featuredQueries: mergedFeatured,
+      sectionQueries,
+    };
+  } catch {
+    return { usedAi: false, featuredQueries: fallbackFeatured, sectionQueries: {} };
+  }
+}
+
+export async function evaluateImageRelevanceWithVision(params: {
+  env: WorkerEnv;
+  jobId: string;
+  topicTitle: string;
+  sectionHeading?: string;
+  candidateTitle: string;
+  queryUsed: string;
+  binary: ValidatedImageBinary;
+  adapterFactory?: AdapterFactory;
+}): Promise<{ checked: boolean; accepted: boolean; confidence?: number; reason?: string }> {
+  try {
+    const selection = await selectModelCandidatesForTask(params.env.DB, "image_relevance_check", {
+      workersAiAvailable: Boolean(params.env.AI || (params.env.CLOUDFLARE_ACCOUNT_ID && params.env.CLOUDFLARE_API_TOKEN)),
+    }).catch(() => ({ candidates: [] as any[] }));
+
+    if (!selection.candidates || selection.candidates.length === 0) {
+      return { checked: false, accepted: true, reason: "no_vision_model_available" };
+    }
+
+    const base64 = uint8ToBase64(params.binary.bytes);
+    const sysPrompt =
+      "You are a dental editorial visual reviewer. Inspect the attached clinical/educational image and decide whether it is clinically appropriate and visually relevant to the target dental topic/section (reject unrelated lifestyle portraits, happy smiling stock families, clinic reception lobbies, watermarks, or off-topic scenes). " +
+      'Return ONLY JSON: { "relevant": boolean, "confidence": number (0..1), "reason": string }.';
+
+    const res = await executeWithFailover<{
+      relevant?: boolean;
+      confidence?: number;
+      reason?: string;
+    }>({
+      env: params.env,
+      taskType: "image_relevance_check",
+      jobId: params.jobId,
+      structured: true,
+      adapterFactory: params.adapterFactory,
+      maxTotalDurationMs: 10_000,
+      request: {
+        systemPrompt: sysPrompt,
+        userPrompt:
+          `Article Title: ${params.topicTitle}\n` +
+          (params.sectionHeading ? `Section Heading: ${params.sectionHeading}\n` : "") +
+          `Search Query: ${params.queryUsed}\n` +
+          `Candidate Description: ${params.candidateTitle}`,
+        images: [{ base64, mimeType: params.binary.mimeType }],
+        maxOutputTokens: 250,
+      },
+    });
+
+    const out = res?.output;
+    if (!out || typeof out.relevant !== "boolean") {
+      return { checked: false, accepted: true, reason: "vision_unstructured_fallback" };
+    }
+
+    const confidence = typeof out.confidence === "number" ? out.confidence : 0.8;
+    const accepted = out.relevant || confidence < 0.55;
+    return {
+      checked: true,
+      accepted,
+      confidence,
+      reason: out.reason ? String(out.reason).slice(0, 160) : undefined,
+    };
+  } catch {
+    return { checked: false, accepted: true, reason: "vision_check_skipped_fallback" };
+  }
 }
 
 export function scoreImageCandidate(
@@ -1185,6 +1431,7 @@ export async function searchUnsplashCandidates(
         id: String(r.id || r.urls.regular),
         title: String(r.alt_description || r.description || query),
         directUrl: String(r.urls.regular),
+        fallbackUrl: typeof r.urls?.small === "string" && r.urls.small !== r.urls.regular ? String(r.urls.small) : undefined,
         landingUrl: typeof r.links?.html === "string" ? r.links.html : undefined,
         width: Number(r.width || 0) || undefined,
         height: Number(r.height || 0) || undefined,
@@ -1230,23 +1477,32 @@ export async function searchPexelsCandidates(
     const data = (await res.json().catch(() => null)) as { photos?: Array<Record<string, any>> } | null;
     if (!data || !Array.isArray(data.photos)) return [];
     return data.photos
-      .filter((r) => typeof r?.src?.large2x === "string" || typeof r?.src?.large === "string")
-      .map((r) => ({
-        provider: "pexels" as const,
-        id: String(r.id || r.url),
-        title: String(r.alt || query),
-        directUrl: String(r.src.large2x || r.src.large),
-        fallbackUrl: typeof r.src?.large === "string" && r.src.large !== r.src.large2x ? String(r.src.large) : undefined,
-        landingUrl: typeof r.url === "string" ? r.url : undefined,
-        width: Number(r.width || 0) || undefined,
-        height: Number(r.height || 0) || undefined,
-        mimeType: "image/jpeg",
-        licenseCode: "Pexels License",
-        licenseUrl: "https://www.pexels.com/license/",
-        creator: typeof r.photographer === "string" ? r.photographer : undefined,
-        creatorUrl: typeof r.photographer_url === "string" ? r.photographer_url : undefined,
-        queryUsed: query,
-      }));
+      .filter((r) => typeof r?.src?.large === "string" || typeof r?.src?.large2x === "string")
+      .map((r) => {
+        const primaryUrl = String(r.src.large || r.src.large2x);
+        const altUrl =
+          typeof r.src?.medium === "string" && r.src.medium !== primaryUrl
+            ? String(r.src.medium)
+            : typeof r.src?.large2x === "string" && r.src.large2x !== primaryUrl
+            ? String(r.src.large2x)
+            : undefined;
+        return {
+          provider: "pexels" as const,
+          id: String(r.id || r.url),
+          title: String(r.alt || query),
+          directUrl: primaryUrl,
+          fallbackUrl: altUrl,
+          landingUrl: typeof r.url === "string" ? r.url : undefined,
+          width: Number(r.width || 0) || undefined,
+          height: Number(r.height || 0) || undefined,
+          mimeType: "image/jpeg",
+          licenseCode: "Pexels License",
+          licenseUrl: "https://www.pexels.com/license/",
+          creator: typeof r.photographer === "string" ? r.photographer : undefined,
+          creatorUrl: typeof r.photographer_url === "string" ? r.photographer_url : undefined,
+          queryUsed: query,
+        };
+      });
   } catch {
     return [];
   } finally {
@@ -1731,6 +1987,12 @@ export async function acquireAndUploadFeaturedImage(params: {
   maxDurationMs?: number;
   onHeartbeat?: () => Promise<void>;
   externalFetchFn?: typeof fetch;
+  aiQueries?: string[];
+  adapterFactory?: AdapterFactory;
+  skipPreflightCheck?: boolean;
+  excludeHashes?: Iterable<string>;
+  excludeUrls?: Iterable<string>;
+  enableVisionCheck?: boolean;
 }): Promise<ImageWorkflowResult> {
   const startMs = Date.now();
   const workflowDeadlineMs = startMs + Math.max(4_000, params.maxDurationMs ?? 16_000);
@@ -1770,10 +2032,66 @@ export async function acquireAndUploadFeaturedImage(params: {
       dentalfyUrl: "",
       attempts: 0,
       durationMs: Date.now() - startMs,
+      providerDiagnostics: [],
     };
   }
 
-  const queries = buildImageSearchQueries({
+  let preflightResult: MediaUploadPreflightResult | undefined;
+  if (!params.skipPreflightCheck) {
+    preflightResult = await checkDentalfyMediaUploadPreflight(params.env);
+    if (!preflightResult.canUpload) {
+      await recordActivityLog(db, {
+        severity: settings.failurePolicy === "fail_job" ? "ERROR" : "WARNING",
+        category: "image",
+        action: "media_preflight_failed",
+        description: preflightResult.message,
+        status: settings.failurePolicy === "fail_job" ? "failed" : "warning",
+        jobId: params.jobId,
+        errorCode: preflightResult.errorCode || "MEDIA_PREFLIGHT_FAILED",
+        details: { preflight: preflightResult },
+      }).catch(() => {});
+      return {
+        status: "failed",
+        enabled: true,
+        queriesUsed: [],
+        candidatesFound: 0,
+        candidatesEvaluated: 0,
+        dentalfyUrl: "",
+        attempts: 0,
+        durationMs: Date.now() - startMs,
+        errorCode: preflightResult.errorCode || "MEDIA_PREFLIGHT_FAILED",
+        errorMessage: preflightResult.message,
+        preflight: preflightResult,
+        providerDiagnostics: [],
+      };
+    }
+  }
+
+  const diagMap = new Map<ImageProviderName, ProviderImageDiagnostics>();
+  const ensureProviderDiag = (provider: ImageProviderName): ProviderImageDiagnostics => {
+    let d = diagMap.get(provider);
+    if (!d) {
+      d = {
+        provider,
+        queriesUsed: [],
+        candidatesFound: 0,
+        rejectedCount: 0,
+        rejectionReasons: [],
+        downloadErrors: [],
+        uploadErrors: [],
+        succeededCount: 0,
+      };
+      diagMap.set(provider, d);
+    }
+    return d;
+  };
+  const pushReason = (arr: string[], msg: string, cap = 6) => {
+    const clean = redactSensitiveString(msg).slice(0, 180);
+    if (clean && !arr.includes(clean) && arr.length < cap) arr.push(clean);
+  };
+  const getProviderDiagnosticsList = (): ProviderImageDiagnostics[] => Array.from(diagMap.values());
+
+  const fallbackQueries = buildImageSearchQueries({
     title: params.title,
     categoryName: params.categoryName,
     subcategory: params.subcategory,
@@ -1785,6 +2103,17 @@ export async function acquireAndUploadFeaturedImage(params: {
     references: params.references,
     maxQueries: settings.maxSearchQueries,
   });
+
+  const cleanAiQueries = (params.aiQueries || [])
+    .map((q) => sanitizeClinicalImageQuery(q))
+    .filter((q): q is string => Boolean(q));
+  const queries = Array.from(
+    new Set([
+      ...cleanAiQueries,
+      ...fallbackQueries.filter((q) => !isGenericStockImageQuery(q)),
+      ...fallbackQueries,
+    ])
+  ).slice(0, settings.maxSearchQueries);
 
   await recordActivityLog(db, {
     severity: "INFO",
@@ -1846,6 +2175,8 @@ export async function acquireAndUploadFeaturedImage(params: {
         altText: params.title,
         attempts: 0,
         durationMs: Date.now() - startMs,
+        preflight: preflightResult,
+        providerDiagnostics: getProviderDiagnosticsList(),
       };
     }
   }
@@ -1865,12 +2196,23 @@ export async function acquireAndUploadFeaturedImage(params: {
     }
   };
 
+  for (const h of params.excludeHashes || []) {
+    const low = String(h || "").trim().toLowerCase();
+    if (low) {
+      usedHashesByOtherJobs.add(low);
+      if (low.length >= 8) usedSha8ByOtherJobs.add(low.slice(0, 8));
+    }
+  }
+  for (const u of params.excludeUrls || []) {
+    registerExternalUrlKeys(u);
+  }
+
   for (const h of history) {
     registerExternalUrlKeys(h.sourceUrl);
     registerExternalUrlKeys(h.fallbackUrl);
     for (const ck of h.canonicalKeys || []) usedCanonicalKeys.add(ck);
     if (h.sourceProvider && h.sourceId) usedSourceIds.add(`${h.sourceProvider}:${h.sourceId}`);
-    if (h.jobId !== params.jobId) {
+    if (h.jobId !== params.jobId || params.ignoreExistingSameJobImage) {
       if (h.hashSha256) {
         const lowerSha = String(h.hashSha256).toLowerCase();
         usedHashesByOtherJobs.add(lowerSha);
@@ -1888,7 +2230,7 @@ export async function acquireAndUploadFeaturedImage(params: {
   for (const sh of stepHistory) {
     registerExternalUrlKeys(sh.selectedSourceUrl);
     if (sh.selectedProvider && sh.selectedSourceId) usedSourceIds.add(`${sh.selectedProvider}:${sh.selectedSourceId}`);
-    if (sh.jobId !== params.jobId && sh.sha256) {
+    if ((sh.jobId !== params.jobId || params.ignoreExistingSameJobImage) && sh.sha256) {
       const lowerSha = String(sh.sha256).toLowerCase();
       usedHashesByOtherJobs.add(lowerSha);
       if (lowerSha.length >= 8) usedSha8ByOtherJobs.add(lowerSha.slice(0, 8));
@@ -1915,7 +2257,8 @@ export async function acquireAndUploadFeaturedImage(params: {
   const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 2_200_000);
   const scoreAndRankPool = (
     pool: Omit<ImageCandidate, "relevanceScore">[],
-    contextQueries: string[]
+    contextQueries: string[],
+    recordRejections = true
   ): ImageCandidate[] => {
     const seenCandidateUrl = new Set<string>();
     const scoredList: ImageCandidate[] = [];
@@ -1924,6 +2267,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       if (!normUrl || seenCandidateUrl.has(normUrl)) continue;
       seenCandidateUrl.add(normUrl);
 
+      const d = ensureProviderDiag(cand.provider);
       const normFallback = cand.fallbackUrl ? normalizeUrlForComparison(cand.fallbackUrl) : "";
       const directCanonical = extractCanonicalImageKeys(cand.directUrl);
       const fallbackCanonical = cand.fallbackUrl ? extractCanonicalImageKeys(cand.fallbackUrl) : [];
@@ -1935,6 +2279,10 @@ export async function acquireAndUploadFeaturedImage(params: {
         fallbackCanonical.some((k) => usedCanonicalKeys.has(k));
 
       if (alreadyUsedBeforeDownload) {
+        if (recordRejections) {
+          d.rejectedCount++;
+          pushReason(d.rejectionReasons, "قبلاً در دنتالفای یا کار دیگری استفاده شده است");
+        }
         continue;
       }
 
@@ -1945,7 +2293,13 @@ export async function acquireAndUploadFeaturedImage(params: {
         hardMinWidth: settings.hardMinWidth,
         hardMinHeight: settings.hardMinHeight,
       });
-      if (!scored.accepted) continue;
+      if (!scored.accepted) {
+        if (recordRejections) {
+          d.rejectedCount++;
+          if (scored.rejectReason) pushReason(d.rejectionReasons, scored.rejectReason);
+        }
+        continue;
+      }
       scoredList.push({ ...cand, relevanceScore: scored.score });
     }
     scoredList.sort((a, b) => b.relevanceScore - a.relevanceScore);
@@ -1971,28 +2325,37 @@ export async function acquireAndUploadFeaturedImage(params: {
       if (subrequestLimitHit || remainingExternalFetches() < providerCount + 2 || timeRemainingMs() < 3_500) break;
       const q = limitedQueries[qi];
       if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
-      const searches: Promise<Omit<ImageCandidate, "relevanceScore">[]>[] = [];
+      const searches: Promise<{ provider: ImageProviderName; items: Omit<ImageCandidate, "relevanceScore">[] }>[] = [];
       if (settings.providers.openverse) {
-        searches.push(searchOpenverseCandidates(q, externalFetch));
+        ensureProviderDiag("openverse").queriesUsed.push(q);
+        searches.push(searchOpenverseCandidates(q, externalFetch).then((items) => ({ provider: "openverse" as const, items })));
       }
       if (settings.providers.wikimedia) {
-        searches.push(searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch));
+        ensureProviderDiag("wikimedia").queriesUsed.push(q);
+        searches.push(
+          searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch).then((items) => ({ provider: "wikimedia" as const, items }))
+        );
       }
       if (settings.providers.unsplash && keys.unsplash) {
-        searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch));
+        ensureProviderDiag("unsplash").queriesUsed.push(q);
+        searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch).then((items) => ({ provider: "unsplash" as const, items })));
       }
       if (settings.providers.pexels && keys.pexels) {
-        searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch));
+        ensureProviderDiag("pexels").queriesUsed.push(q);
+        searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch).then((items) => ({ provider: "pexels" as const, items })));
       }
       if (settings.providers.pixabay && keys.pixabay) {
-        searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch));
+        ensureProviderDiag("pixabay").queriesUsed.push(q);
+        searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch).then((items) => ({ provider: "pixabay" as const, items })));
       }
       const batch = await Promise.all(searches);
-      for (const items of batch) {
-        collected.push(...items);
+      for (const entry of batch) {
+        const d = ensureProviderDiag(entry.provider);
+        d.candidatesFound += entry.items.length;
+        collected.push(...entry.items);
       }
       // Stop after Q1 if we already have >= 3 valid scored candidates (saves 2-5 search subrequests)
-      if (scoreAndRankPool(collected, limitedQueries).length >= 3) {
+      if (scoreAndRankPool(collected, limitedQueries, false).length >= 3) {
         break;
       }
     }
@@ -2000,17 +2363,17 @@ export async function acquireAndUploadFeaturedImage(params: {
   };
 
   let rawPool = await runSearchQueries(queries);
-  let scoredCandidates = scoreAndRankPool(rawPool, queries);
+  let scoredCandidates = scoreAndRankPool(rawPool, queries, true);
 
   // If narrow topic queries produced zero usable candidates, run ONE broad dentistry fallback query
   if (scoredCandidates.length === 0 && !subrequestLimitHit && remainingExternalFetches() >= 4) {
-    const broadFallbacks = ["dental clinic", "dentist", "dentistry"]
+    const broadFallbacks = ["dental clinic", "dental radiograph", "dentistry"]
       .filter((fq) => !queries.some((q) => q.toLowerCase() === fq))
       .slice(0, 1);
     if (broadFallbacks.length > 0) {
       const broadPool = await runSearchQueries(broadFallbacks);
       rawPool = [...rawPool, ...broadPool];
-      scoredCandidates = scoreAndRankPool(rawPool, [...queries, ...broadFallbacks]);
+      scoredCandidates = scoreAndRankPool(rawPool, [...queries, ...broadFallbacks], true);
     }
   }
 
@@ -2021,6 +2384,7 @@ export async function acquireAndUploadFeaturedImage(params: {
     const errMsg = subrequestLimitHit
       ? "به دلیل محدودیت تعداد درخواست‌های مجاز در اجرای Worker، جستجوی تصویر متوقف شد."
       : "تصویر معتبر و مرتبط با مجوز آزاد از منابع اینترنتی یافت نشد.";
+    const providerDiagnostics = getProviderDiagnosticsList();
     await recordActivityLog(db, {
       severity: "WARNING",
       category: "image",
@@ -2030,7 +2394,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       jobId: params.jobId,
       errorCode: subrequestLimitHit ? "IMAGE_SUBREQUEST_LIMIT" : "IMAGE_NOT_FOUND",
       durationMs: Date.now() - startMs,
-      details: { queries, rawCount: rawPool.length, externalFetchesUsed },
+      details: { queries, rawCount: rawPool.length, externalFetchesUsed, providerDiagnostics },
     }).catch(() => {});
 
     return {
@@ -2044,6 +2408,8 @@ export async function acquireAndUploadFeaturedImage(params: {
       durationMs: Date.now() - startMs,
       errorCode: subrequestLimitHit ? "IMAGE_SUBREQUEST_LIMIT" : "IMAGE_NOT_FOUND",
       errorMessage: errMsg,
+      preflight: preflightResult,
+      providerDiagnostics,
     };
   }
 
@@ -2054,11 +2420,14 @@ export async function acquireAndUploadFeaturedImage(params: {
   let seenCloudinaryRejection = false;
   let preferredUploadMode: "json" | "multipart" = "json";
   let bestMultipartFallback: { candidate: ImageCandidate; bin: ValidatedImageBinary; cleanTitle: string } | null = null;
+  let visionChecked = false;
+  let visionAccepted: boolean | undefined;
 
   const tryEvaluateCandidates = async (
     candidateList: ImageCandidate[]
   ): Promise<ImageWorkflowResult | null> => {
     for (const candidate of candidateList) {
+      const pDiag = ensureProviderDiag(candidate.provider);
       if (subrequestLimitHit || remainingExternalFetches() < 1) {
         lastErrorCode = "IMAGE_SUBREQUEST_BUDGET_REACHED";
         lastErrorMessage = "سقف ایمن درخواست‌های خارجی برای تهیه تصویر پر شد و مقاله بدون تصویر ادامه می‌یابد.";
@@ -2102,6 +2471,7 @@ export async function acquireAndUploadFeaturedImage(params: {
             ? "IMAGE_SUBREQUEST_BUDGET_REACHED"
             : "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
         lastErrorMessage = dlRes.error;
+        pushReason(pDiag.downloadErrors, dlRes.error, 5);
         if (subrequestLimitHit) break;
         continue;
       }
@@ -2113,7 +2483,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       // Re-check latest D1 image_usage_history right before upload to stop concurrent-worker duplicates
       const freshHistory = await loadImageUsageHistory(db);
       for (const h of freshHistory) {
-        if (h.jobId !== params.jobId && h.hashSha256) {
+        if ((h.jobId !== params.jobId || params.ignoreExistingSameJobImage) && h.hashSha256) {
           const hs = String(h.hashSha256).toLowerCase();
           usedHashesByOtherJobs.add(hs);
           if (hs.length >= 8) usedSha8ByOtherJobs.add(hs.slice(0, 8));
@@ -2128,6 +2498,8 @@ export async function acquireAndUploadFeaturedImage(params: {
       ) {
         lastErrorCode = "IMAGE_DUPLICATE_HASH";
         lastErrorMessage = "تصویر دانلودشده قبلاً در دنتالفای یا مقاله دیگری آپلود شده است و برای جلوگیری از تکرار رد شد.";
+        pDiag.rejectedCount++;
+        pushReason(pDiag.rejectionReasons, "هش باینری تصویر تکراری بود");
         await recordActivityLog(db, {
           severity: "INFO",
           category: "image",
@@ -2143,6 +2515,32 @@ export async function acquireAndUploadFeaturedImage(params: {
           },
         }).catch(() => {});
         continue;
+      }
+
+      if (params.enableVisionCheck !== false && timeRemainingMs() >= 4_500) {
+        const visionRes = await evaluateImageRelevanceWithVision({
+          env: params.env,
+          jobId: params.jobId,
+          topicTitle: params.title,
+          candidateTitle: candidate.title,
+          queryUsed: candidate.queryUsed,
+          binary: bin,
+          adapterFactory: params.adapterFactory,
+        });
+        if (visionRes.checked) {
+          visionChecked = true;
+          visionAccepted = visionRes.accepted;
+          if (!visionRes.accepted) {
+            pDiag.rejectedCount++;
+            pushReason(
+              pDiag.rejectionReasons,
+              `رد در بررسی بینایی: ${visionRes.reason || "تصویر با موضوع مقاله مرتبط نبود"}`
+            );
+            lastErrorCode = "IMAGE_VISION_REJECTED";
+            lastErrorMessage = visionRes.reason || "تصویر در بررسی بصری مرتبط تشخیص داده نشد.";
+            continue;
+          }
+        }
       }
 
       await recordActivityLog(db, {
@@ -2184,7 +2582,7 @@ export async function acquireAndUploadFeaturedImage(params: {
 
       const candidateRetries = totalUploadAttempts >= 3 ? 1 : Math.min(2, Math.max(2, 1 + Math.max(0, settings.maxImageRetries)));
       let lastWasGatewayOrNetwork = false;
-      let triedModesOnCandidate = new Set<"json" | "multipart">();
+      const triedModesOnCandidate = new Set<"json" | "multipart">();
       let candidateAttemptMode: "json" | "multipart" =
         bin.mimeType === "image/webp" ? "json" : preferredUploadMode;
 
@@ -2237,6 +2635,7 @@ export async function acquireAndUploadFeaturedImage(params: {
             ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}`
             : "IMAGE_UPLOAD_FAILED";
           uploadOutcome = { ok: false, code: errCode, message: errMsg };
+          pushReason(pDiag.uploadErrors, errMsg, 5);
           lastWasGatewayOrNetwork =
             err?.status === 502 ||
             err?.status === 503 ||
@@ -2304,6 +2703,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         continue;
       }
 
+      pDiag.succeededCount++;
       const attributionNote = formatAttributionNote(candidate);
       const altText = settings.includeAttributionNote && attributionNote
         ? `${params.title} (${attributionNote})`
@@ -2326,6 +2726,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         usedAt: new Date().toISOString(),
       }).catch(() => {});
 
+      const providerDiagnostics = getProviderDiagnosticsList();
       await recordActivityLog(db, {
         severity: "SUCCESS",
         category: "image",
@@ -2344,6 +2745,7 @@ export async function acquireAndUploadFeaturedImage(params: {
           sha256: bin.sha256,
           attempts: totalUploadAttempts,
           externalFetchesUsed,
+          providerDiagnostics,
         },
       }).catch(() => {});
 
@@ -2373,6 +2775,10 @@ export async function acquireAndUploadFeaturedImage(params: {
         attributionNote: attributionNote || undefined,
         attempts: totalUploadAttempts,
         durationMs: Date.now() - startMs,
+        preflight: preflightResult,
+        providerDiagnostics,
+        visionChecked,
+        visionAccepted,
       };
     }
     return null;
@@ -2389,14 +2795,14 @@ export async function acquireAndUploadFeaturedImage(params: {
     !lastErrorCode.includes("UNAUTHORIZED") &&
     !lastErrorCode.includes("FORBIDDEN")
   ) {
-    const broadFallbacks = ["dental clinic", "dentist", "dentistry"]
+    const broadFallbacks = ["dental clinic", "dental radiograph", "dentistry"]
       .filter((fq) => !queries.some((q) => q.toLowerCase() === fq))
       .slice(0, 1);
     if (broadFallbacks.length > 0) {
       const triedUrls = new Set(topCandidates.map((c) => normalizeUrlForComparison(c.directUrl)));
       const broadPool = await runSearchQueries(broadFallbacks);
       rawPool = [...rawPool, ...broadPool];
-      const extraCandidates = scoreAndRankPool(broadPool, broadFallbacks)
+      const extraCandidates = scoreAndRankPool(broadPool, broadFallbacks, true)
         .filter((c) => !triedUrls.has(normalizeUrlForComparison(c.directUrl)))
         .slice(0, 3);
       if (extraCandidates.length > 0) {
@@ -2420,6 +2826,7 @@ export async function acquireAndUploadFeaturedImage(params: {
     timeRemainingMs() >= 2_000
   ) {
     totalUploadAttempts++;
+    const mpDiag = ensureProviderDiag(mp.candidate.provider);
     try {
       const uploadedMp = await uploadDentalfyMedia(params.env, {
         bytes: mp.bin.bytes,
@@ -2431,6 +2838,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         uploadMode: "multipart",
         asciiTitleFallback: true,
       });
+      mpDiag.succeededCount++;
       const attributionNote = formatAttributionNote(mp.candidate);
       const altText =
         settings.includeAttributionNote && attributionNote ? `${params.title} (${attributionNote})` : params.title;
@@ -2452,6 +2860,7 @@ export async function acquireAndUploadFeaturedImage(params: {
         usedAt: new Date().toISOString(),
       }).catch(() => {});
 
+      const providerDiagnostics = getProviderDiagnosticsList();
       await recordActivityLog(db, {
         severity: "SUCCESS",
         category: "image",
@@ -2467,6 +2876,7 @@ export async function acquireAndUploadFeaturedImage(params: {
           uploadMode: "multipart",
           sha256: mp.bin.sha256,
           attempts: totalUploadAttempts,
+          providerDiagnostics,
         },
       }).catch(() => {});
 
@@ -2496,9 +2906,14 @@ export async function acquireAndUploadFeaturedImage(params: {
         attributionNote: attributionNote || undefined,
         attempts: totalUploadAttempts,
         durationMs: Date.now() - startMs,
+        preflight: preflightResult,
+        providerDiagnostics,
+        visionChecked,
+        visionAccepted,
       };
     } catch (mpErr: any) {
       const mpMsg = redactSensitiveString(String(mpErr?.message || mpErr || ""));
+      pushReason(mpDiag.uploadErrors, mpMsg, 5);
       if (/too many subrequests/i.test(mpMsg)) {
         lastErrorCode = "CF_SUBREQUEST_LIMIT_HIT";
         lastErrorMessage = mpMsg;
@@ -2506,6 +2921,7 @@ export async function acquireAndUploadFeaturedImage(params: {
     }
   }
 
+  const providerDiagnostics = getProviderDiagnosticsList();
   await recordActivityLog(db, {
     severity: settings.failurePolicy === "fail_job" ? "ERROR" : "WARNING",
     category: "image",
@@ -2522,6 +2938,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       attempts: totalUploadAttempts,
       externalFetchesUsed,
       failurePolicy: settings.failurePolicy,
+      providerDiagnostics,
     },
   }).catch(() => {});
 
@@ -2536,5 +2953,488 @@ export async function acquireAndUploadFeaturedImage(params: {
     durationMs: Date.now() - startMs,
     errorCode: lastErrorCode,
     errorMessage: lastErrorMessage,
+    preflight: preflightResult,
+    providerDiagnostics,
+    visionChecked,
+    visionAccepted,
   };
 }
+
+export async function resolveSingleInlineImageSlot(params: {
+  env: WorkerEnv;
+  jobId: string;
+  articleTitle: string;
+  sectionHeading: string;
+  slot: {
+    id: string;
+    query: string;
+    altFa?: string;
+    captionFa?: string;
+  };
+  preferredQueries?: string[];
+  excludeHashes?: Iterable<string>;
+  excludeUrls?: Iterable<string>;
+  skipPreflightCheck?: boolean;
+  maxDurationMs?: number;
+  onHeartbeat?: () => Promise<void>;
+  externalFetchFn?: typeof fetch;
+  adapterFactory?: AdapterFactory;
+  enableVisionCheck?: boolean;
+}): Promise<{
+  resolved: boolean;
+  block?: DentalfyBlock;
+  imageWorkflow: ImageWorkflowResult;
+  sha256?: string;
+  sourceUrl?: string;
+}> {
+  const startMs = Date.now();
+  const workflowDeadlineMs = startMs + Math.max(4_000, params.maxDurationMs ?? 15_000);
+  const timeRemainingMs = () => Math.max(0, workflowDeadlineMs - Date.now());
+  const db = params.env.DB;
+  const rawExternalFetch = params.externalFetchFn || globalThis.fetch;
+  let externalFetchesUsed = 0;
+  let subrequestLimitHit = false;
+
+  const externalFetch: typeof fetch = async (input, init) => {
+    if (subrequestLimitHit || externalFetchesUsed >= MAX_EXTERNAL_IMAGE_FETCHES) {
+      throw new Error("IMAGE_SUBREQUEST_BUDGET_REACHED");
+    }
+    externalFetchesUsed++;
+    try {
+      return await rawExternalFetch(input, init);
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      if (/too many subrequests/i.test(msg)) subrequestLimitHit = true;
+      throw err;
+    }
+  };
+  const remainingExternalFetches = () =>
+    subrequestLimitHit ? 0 : Math.max(0, MAX_EXTERNAL_IMAGE_FETCHES - externalFetchesUsed);
+
+  const { settings, keys } = await loadImageWorkflowSettings(params.env);
+  if (!settings.enabled) {
+    return {
+      resolved: false,
+      imageWorkflow: {
+        status: "disabled",
+        enabled: false,
+        queriesUsed: [],
+        candidatesFound: 0,
+        candidatesEvaluated: 0,
+        dentalfyUrl: "",
+        attempts: 0,
+        durationMs: Date.now() - startMs,
+        providerDiagnostics: [],
+      },
+    };
+  }
+
+  let preflightResult: MediaUploadPreflightResult | undefined;
+  if (!params.skipPreflightCheck) {
+    preflightResult = await checkDentalfyMediaUploadPreflight(params.env);
+    if (!preflightResult.canUpload) {
+      return {
+        resolved: false,
+        imageWorkflow: {
+          status: "failed",
+          enabled: true,
+          queriesUsed: [],
+          candidatesFound: 0,
+          candidatesEvaluated: 0,
+          dentalfyUrl: "",
+          attempts: 0,
+          durationMs: Date.now() - startMs,
+          errorCode: preflightResult.errorCode || "MEDIA_PREFLIGHT_FAILED",
+          errorMessage: preflightResult.message,
+          preflight: preflightResult,
+          providerDiagnostics: [],
+        },
+      };
+    }
+  }
+
+  const slotFallbackQueries = buildImageSearchQueries({
+    title: params.sectionHeading || params.articleTitle,
+    headings: [params.sectionHeading].filter(Boolean),
+    maxQueries: 3,
+  });
+
+  const cleanPreferred = [...(params.preferredQueries || []), params.slot.query]
+    .map((q) => sanitizeClinicalImageQuery(q))
+    .filter((q): q is string => Boolean(q));
+
+  const queries = Array.from(
+    new Set([
+      ...cleanPreferred,
+      ...slotFallbackQueries.filter((q) => !isGenericStockImageQuery(q)),
+      ...slotFallbackQueries,
+    ])
+  ).slice(0, 3);
+
+  const [history, dentalfyMedia, dentalfyBaseUrl] = await Promise.all([
+    loadImageUsageHistory(db),
+    fetchDentalfyMediaLibrary(params.env).catch(() => []),
+    resolveDentalfyBaseUrl(params.env),
+  ]);
+
+  const usedSourceUrls = new Set<string>();
+  const usedCanonicalKeys = new Set<string>();
+  const usedHashes = new Set<string>();
+  const usedSha8 = new Set<string>();
+  const existingNames = new Set<string>();
+
+  const registerUrl = (raw?: string) => {
+    if (!raw) return;
+    usedSourceUrls.add(normalizeUrlForComparison(raw));
+    for (const k of extractCanonicalImageKeys(raw)) usedCanonicalKeys.add(k);
+  };
+
+  for (const h of params.excludeHashes || []) {
+    const low = String(h || "").trim().toLowerCase();
+    if (low) {
+      usedHashes.add(low);
+      if (low.length >= 8) usedSha8.add(low.slice(0, 8));
+    }
+  }
+  for (const u of params.excludeUrls || []) registerUrl(u);
+  for (const h of history) {
+    registerUrl(h.sourceUrl);
+    registerUrl(h.fallbackUrl);
+    for (const ck of h.canonicalKeys || []) usedCanonicalKeys.add(ck);
+    if (h.hashSha256) {
+      const low = String(h.hashSha256).toLowerCase();
+      usedHashes.add(low);
+      if (low.length >= 8) usedSha8.add(low.slice(0, 8));
+    }
+  }
+  for (const m of dentalfyMedia) {
+    registerUrl(m.sourceImageUrl);
+    if (m.url) usedSourceUrls.add(normalizeUrlForComparison(m.url));
+    if (m.fileName) existingNames.add(m.fileName.toLowerCase());
+    if (m.sha256) {
+      const low = String(m.sha256).toLowerCase();
+      usedHashes.add(low);
+      if (low.length >= 8) usedSha8.add(low.slice(0, 8));
+    }
+  }
+
+  const diagMap = new Map<ImageProviderName, ProviderImageDiagnostics>();
+  const ensureDiag = (provider: ImageProviderName): ProviderImageDiagnostics => {
+    let d = diagMap.get(provider);
+    if (!d) {
+      d = {
+        provider,
+        queriesUsed: [],
+        candidatesFound: 0,
+        rejectedCount: 0,
+        rejectionReasons: [],
+        downloadErrors: [],
+        uploadErrors: [],
+        succeededCount: 0,
+      };
+      diagMap.set(provider, d);
+    }
+    return d;
+  };
+  const pushReason = (arr: string[], msg: string) => {
+    const clean = redactSensitiveString(msg).slice(0, 180);
+    if (clean && !arr.includes(clean) && arr.length < 6) arr.push(clean);
+  };
+
+  const effectiveMaxBytes = Math.min(settings.maxDownloadBytes, 2_200_000);
+  const inlineHardMinW = Math.min(settings.hardMinWidth, 640);
+  const inlineHardMinH = Math.min(settings.hardMinHeight, 360);
+
+  let rawPool: Omit<ImageCandidate, "relevanceScore">[] = [];
+  for (const q of queries.slice(0, 2)) {
+    if (subrequestLimitHit || remainingExternalFetches() < 2 || timeRemainingMs() < 3_000) break;
+    if (params.onHeartbeat) await params.onHeartbeat().catch(() => {});
+    const searches: Promise<{ provider: ImageProviderName; items: Omit<ImageCandidate, "relevanceScore">[] }>[] = [];
+    if (settings.providers.openverse) {
+      ensureDiag("openverse").queriesUsed.push(q);
+      searches.push(searchOpenverseCandidates(q, externalFetch).then((items) => ({ provider: "openverse" as const, items })));
+    }
+    if (settings.providers.wikimedia) {
+      ensureDiag("wikimedia").queriesUsed.push(q);
+      searches.push(searchWikimediaCandidates(q, effectiveMaxBytes, externalFetch).then((items) => ({ provider: "wikimedia" as const, items })));
+    }
+    if (settings.providers.unsplash && keys.unsplash) {
+      ensureDiag("unsplash").queriesUsed.push(q);
+      searches.push(searchUnsplashCandidates(q, keys.unsplash, externalFetch).then((items) => ({ provider: "unsplash" as const, items })));
+    }
+    if (settings.providers.pexels && keys.pexels) {
+      ensureDiag("pexels").queriesUsed.push(q);
+      searches.push(searchPexelsCandidates(q, keys.pexels, externalFetch).then((items) => ({ provider: "pexels" as const, items })));
+    }
+    if (settings.providers.pixabay && keys.pixabay) {
+      ensureDiag("pixabay").queriesUsed.push(q);
+      searches.push(searchPixabayCandidates(q, keys.pixabay, externalFetch).then((items) => ({ provider: "pixabay" as const, items })));
+    }
+    const batch = await Promise.all(searches);
+    for (const b of batch) {
+      ensureDiag(b.provider).candidatesFound += b.items.length;
+      rawPool.push(...b.items);
+    }
+    if (rawPool.length >= 4) break;
+  }
+
+  const seenUrls = new Set<string>();
+  const scored: ImageCandidate[] = [];
+  for (const cand of rawPool) {
+    const norm = normalizeUrlForComparison(cand.directUrl);
+    if (!norm || seenUrls.has(norm)) continue;
+    seenUrls.add(norm);
+    const d = ensureDiag(cand.provider);
+    const normFb = cand.fallbackUrl ? normalizeUrlForComparison(cand.fallbackUrl) : "";
+    const keysDirect = extractCanonicalImageKeys(cand.directUrl);
+    if (
+      usedSourceUrls.has(norm) ||
+      (normFb && usedSourceUrls.has(normFb)) ||
+      keysDirect.some((k) => usedCanonicalKeys.has(k))
+    ) {
+      d.rejectedCount++;
+      pushReason(d.rejectionReasons, "تکراری در همین مقاله یا تاریخچه تصاویر");
+      continue;
+    }
+    const sc = scoreImageCandidate(cand, {
+      queries,
+      preferredMinWidth: settings.preferredMinWidth,
+      preferredMinHeight: settings.preferredMinHeight,
+      hardMinWidth: inlineHardMinW,
+      hardMinHeight: inlineHardMinH,
+    });
+    if (!sc.accepted) {
+      d.rejectedCount++;
+      if (sc.rejectReason) pushReason(d.rejectionReasons, sc.rejectReason);
+      continue;
+    }
+    scored.push({ ...cand, relevanceScore: sc.score });
+  }
+  scored.sort((a, b) => b.relevanceScore - a.relevanceScore);
+
+  const top = scored.slice(0, 4);
+  if (top.length === 0) {
+    return {
+      resolved: false,
+      imageWorkflow: {
+        status: "not_found",
+        enabled: true,
+        queriesUsed: queries,
+        candidatesFound: rawPool.length,
+        candidatesEvaluated: 0,
+        dentalfyUrl: "",
+        attempts: 0,
+        durationMs: Date.now() - startMs,
+        errorCode: subrequestLimitHit ? "CF_SUBREQUEST_LIMIT_HIT" : "IMAGE_NOT_FOUND",
+        errorMessage: "تصویر مرتبط و غیرتکراری برای بخش موردنظر یافت نشد.",
+        preflight: preflightResult,
+        providerDiagnostics: Array.from(diagMap.values()),
+      },
+    };
+  }
+
+  let evaluated = 0;
+  let attempts = 0;
+  let lastCode = "IMAGE_WORKFLOW_FAILED";
+  let lastMessage = "تهیه تصویر بخش ناموفق بود.";
+  let visionChecked = false;
+  let visionAccepted: boolean | undefined;
+
+  for (const cand of top) {
+    if (subrequestLimitHit || remainingExternalFetches() < 1 || (evaluated > 0 && timeRemainingMs() < 2_500)) break;
+    evaluated++;
+    const pDiag = ensureDiag(cand.provider);
+    let dl = await downloadAndValidateImageBinary(cand.directUrl, {
+      maxDownloadBytes: effectiveMaxBytes,
+      hardMinWidth: inlineHardMinW,
+      hardMinHeight: inlineHardMinH,
+      titleHint: cand.queryUsed || cand.title,
+      timeoutMs: 8_000,
+      fetchFn: externalFetch,
+    });
+    if (!dl.ok && cand.fallbackUrl && !subrequestLimitHit && remainingExternalFetches() >= 1) {
+      dl = await downloadAndValidateImageBinary(cand.fallbackUrl, {
+        maxDownloadBytes: effectiveMaxBytes,
+        hardMinWidth: inlineHardMinW,
+        hardMinHeight: inlineHardMinH,
+        titleHint: cand.queryUsed || cand.title,
+        timeoutMs: 8_000,
+        fetchFn: externalFetch,
+      });
+    }
+    if (!dl.ok) {
+      lastCode = subrequestLimitHit ? "CF_SUBREQUEST_LIMIT_HIT" : "IMAGE_DOWNLOAD_OR_VALIDATION_FAILED";
+      lastMessage = dl.error;
+      pushReason(pDiag.downloadErrors, dl.error);
+      continue;
+    }
+
+    const bin = dl.data;
+    const lowerSha = bin.sha256.toLowerCase();
+    const sha8 = lowerSha.slice(0, 8);
+    if (usedHashes.has(lowerSha) || usedSha8.has(sha8) || existingNames.has(bin.fileName.toLowerCase())) {
+      pDiag.rejectedCount++;
+      pushReason(pDiag.rejectionReasons, "هش باینری تکراری با تصویر شاخص یا مقالات دیگر");
+      continue;
+    }
+
+    if (params.enableVisionCheck !== false && timeRemainingMs() >= 4_000) {
+      const vision = await evaluateImageRelevanceWithVision({
+        env: params.env,
+        jobId: params.jobId,
+        topicTitle: params.articleTitle,
+        sectionHeading: params.sectionHeading,
+        candidateTitle: cand.title,
+        queryUsed: cand.queryUsed,
+        binary: bin,
+        adapterFactory: params.adapterFactory,
+      });
+      if (vision.checked) {
+        visionChecked = true;
+        visionAccepted = vision.accepted;
+        if (!vision.accepted) {
+          pDiag.rejectedCount++;
+          pushReason(pDiag.rejectionReasons, `رد بینایی: ${vision.reason || "نامرتبط با بخش"}`);
+          lastCode = "IMAGE_VISION_REJECTED";
+          lastMessage = vision.reason || "تصویر با موضوع بخش هم‌خوانی نداشت.";
+          continue;
+        }
+      }
+    }
+
+    attempts++;
+    const cleanTitle =
+      String(params.slot.altFa || params.sectionHeading || params.articleTitle)
+        .replace(/[\[\]|=<>{}\\?#%&"«»‘’“”'~^*()]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 90) || "تصویر علمی دندانپزشکی";
+
+    let uploaded: { mediaId: string; url: string } | null = null;
+    for (const mode of bin.mimeType === "image/webp" ? (["json"] as const) : (["json", "multipart"] as const)) {
+      try {
+        const up = await uploadDentalfyMedia(params.env, {
+          bytes: bin.bytes,
+          mimeType: bin.mimeType,
+          fileName: bin.fileName,
+          title: cleanTitle,
+          sourceImageUrl: cand.directUrl,
+          jobId: params.jobId,
+          uploadMode: mode,
+          asciiTitleFallback: mode === "multipart",
+        });
+        uploaded = { mediaId: up.mediaId, url: up.url };
+        break;
+      } catch (err: any) {
+        const msg = redactSensitiveString(String(err?.message || err || "Upload failed"));
+        pushReason(pDiag.uploadErrors, msg);
+        if (/too many subrequests/i.test(msg)) {
+          subrequestLimitHit = true;
+          lastCode = "CF_SUBREQUEST_LIMIT_HIT";
+          lastMessage = msg;
+          break;
+        }
+        lastCode = err?.code ? `DENTALFY_IMAGE_${String(err.code).toUpperCase()}` : "IMAGE_UPLOAD_FAILED";
+        lastMessage = msg;
+        if (err?.code === "unauthorized" || err?.code === "forbidden") break;
+      }
+    }
+
+    if (!uploaded) {
+      if (subrequestLimitHit || lastCode.includes("UNAUTHORIZED") || lastCode.includes("FORBIDDEN")) break;
+      continue;
+    }
+
+    const urlCheck = validateUploadedDentalfyMediaUrl(uploaded.url, dentalfyBaseUrl, cand.directUrl);
+    if (!urlCheck.ok) {
+      lastCode = "IMAGE_URL_VALIDATION_FAILED";
+      lastMessage = urlCheck.error;
+      continue;
+    }
+
+    pDiag.succeededCount++;
+    await recordImageUsageHistory(db, {
+      hashSha256: bin.sha256,
+      sourceUrl: cand.directUrl,
+      fallbackUrl: cand.fallbackUrl,
+      canonicalKeys: extractCanonicalImageKeys(cand.directUrl),
+      sourceId: cand.id,
+      sourceProvider: cand.provider,
+      dentalfyMediaId: uploaded.mediaId,
+      dentalfyUrl: urlCheck.resolvedUrl,
+      title: bin.fileName,
+      jobId: params.jobId,
+      usedAt: new Date().toISOString(),
+    }).catch(() => {});
+
+    const alt = String(params.slot.altFa || params.sectionHeading || params.articleTitle).trim();
+    const caption = String(params.slot.captionFa || "").trim();
+    const block: DentalfyBlock = {
+      id: params.slot.id,
+      type: "image",
+      value: {
+        url: urlCheck.resolvedUrl,
+        alt,
+        ...(caption ? { caption } : {}),
+      },
+    };
+
+    return {
+      resolved: true,
+      block,
+      sha256: bin.sha256,
+      sourceUrl: cand.directUrl,
+      imageWorkflow: {
+        status: "uploaded",
+        enabled: true,
+        queriesUsed: queries,
+        candidatesFound: rawPool.length,
+        candidatesEvaluated: evaluated,
+        selectedProvider: cand.provider,
+        selectedSourceUrl: cand.directUrl,
+        selectedSourceId: cand.id,
+        dentalfyUrl: urlCheck.resolvedUrl,
+        dentalfyMediaId: uploaded.mediaId,
+        width: bin.width,
+        height: bin.height,
+        mimeType: bin.mimeType,
+        sizeBytes: bin.sizeBytes,
+        sha256: bin.sha256,
+        license: {
+          code: cand.licenseCode,
+          url: cand.licenseUrl,
+          creator: cand.creator,
+          landingUrl: cand.landingUrl,
+        },
+        altText: alt,
+        attempts,
+        durationMs: Date.now() - startMs,
+        preflight: preflightResult,
+        providerDiagnostics: Array.from(diagMap.values()),
+        visionChecked,
+        visionAccepted,
+      },
+    };
+  }
+
+  return {
+    resolved: false,
+    imageWorkflow: {
+      status: "failed",
+      enabled: true,
+      queriesUsed: queries,
+      candidatesFound: rawPool.length,
+      candidatesEvaluated: evaluated,
+      dentalfyUrl: "",
+      attempts,
+      durationMs: Date.now() - startMs,
+      errorCode: lastCode,
+      errorMessage: lastMessage,
+      preflight: preflightResult,
+      providerDiagnostics: Array.from(diagMap.values()),
+      visionChecked,
+      visionAccepted,
+    },
+  };
+}
+

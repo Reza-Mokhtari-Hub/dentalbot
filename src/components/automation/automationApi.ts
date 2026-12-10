@@ -86,6 +86,8 @@ export const TASK_TYPE_LABELS: Record<string, { label: string; desc: string }> =
   reference_validation: { label: "راستی‌آزمایی استنادها (Citations)", desc: "انطباق رفرنس‌ها با DOI و PMID واقعی" },
   quality_evaluation: { label: "ارزیابی کیفیت ۸بعدی (Quality Eval)", desc: "نمره‌دهی ساختاریافته دقت علمی، وضوح و سئو" },
   final_article_validation: { label: "تایید نهایی پیش از انتشار (Final Validation)", desc: "کنترل نهایی تمام بلوک‌ها، متادیتا و سیاست‌های تحریریه" },
+  image_query_generation: { label: "تولید کوئری هوشمند تصویر (Image Queries)", desc: "تبدیل عنوان و تیترهای مقاله به کلیدواژه‌های تخصصی انگلیسی تصویر" },
+  image_relevance_check: { label: "ارزیابی بصری تناسب تصویر (Vision Check)", desc: "بررسی تناسب تصویر بالینی/آموزشی با موضوع بخش با مدل بینایی" },
   // Legacy alias keys
   topic_planning: { label: "برنامه‌ریزی موضوع (Topic Planning)", desc: "معادل legacy انتخاب موضوع" },
   research_synthesis: { label: "تلفیق شواهد علمی (Research Synthesis)", desc: "معادل legacy پژوهش علمی" },
@@ -262,6 +264,42 @@ export async function autoApi<T = any>(
   };
 }
 
+export interface MediaUploadPreflight {
+  canUpload: boolean;
+  authMode: "author_session" | "automation_token";
+  connectionStatus: string;
+  authorEmail?: string;
+  authorName?: string;
+  errorCode?: string;
+  message: string;
+  actionHint?: string;
+}
+
+export interface ProviderImageDiagnostics {
+  provider: string;
+  queriesUsed: string[];
+  candidatesFound: number;
+  rejectedCount: number;
+  rejectionReasons: string[];
+  downloadErrors: string[];
+  uploadErrors: string[];
+  succeededCount: number;
+}
+
+export interface SectionWordCountItem {
+  heading: string;
+  wordCount: number;
+  minRecommendedWords: number;
+  isThin: boolean;
+}
+
+export async function fetchMediaPreflight() {
+  return autoApi<{
+    success: boolean;
+    preflight: MediaUploadPreflight;
+  }>("/media/preflight");
+}
+
 export async function retryJobFeaturedImage(
   jobId: string,
   options?: { forceNew?: boolean }
@@ -273,6 +311,9 @@ export async function retryJobFeaturedImage(
     coverImage?: string;
     coverImageAlt?: string;
     dentalfyMediaId?: string;
+    inlineImagesCount?: number;
+    preflight?: MediaUploadPreflight;
+    imageDiagnostics?: ProviderImageDiagnostics[];
     remotePostUpdated?: boolean;
     uploadedToMedia?: boolean;
     imageWorkflow?: any;

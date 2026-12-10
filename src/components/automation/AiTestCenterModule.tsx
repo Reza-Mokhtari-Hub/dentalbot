@@ -51,13 +51,15 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
   const [level1Results, setLevel1Results] = React.useState<any[]>([]);
   const [level2Results, setLevel2Results] = React.useState<any[]>([]);
   const [level3Suite, setLevel3Suite] = React.useState<any>(null);
+  const [level3TaskCount, setLevel3TaskCount] = React.useState<number>(16);
 
   const loadData = React.useCallback(async () => {
     setLoading(true);
-    const [provRes, modRes, runsRes] = await Promise.all([
+    const [provRes, modRes, runsRes, tasksRes] = await Promise.all([
       autoApi("/providers"),
       autoApi("/models"),
       autoApi(`/ai/test-center/runs${runsLevelFilter ? `?level=${encodeURIComponent(runsLevelFilter)}` : ""}`),
+      autoApi("/ai/tasks"),
     ]);
     if (provRes.ok) {
       const list = provRes.data?.providers || [];
@@ -69,6 +71,10 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
     }
     if (runsRes.ok) {
       setRuns(runsRes.data?.runs || []);
+    }
+    if (tasksRes.ok && Array.isArray(tasksRes.data?.tasks)) {
+      const l3Count = tasksRes.data.tasks.filter((t: any) => t.runInLevel3TestCenter !== false).length;
+      if (l3Count > 0) setLevel3TaskCount(l3Count);
     }
     setLoading(false);
   }, [runsLevelFilter]);
@@ -188,7 +194,7 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
       const total = (res.data.suite.results || []).length;
       const passed = Number(res.data.suite.passedCount || 0);
       showToast(
-        `ارزیابی سازگاری ۱۴ وظیفه تکمیل شد: ${passed}/${total} موفق`,
+        `ارزیابی سازگاری ${total.toLocaleString("fa-IR")} وظیفه تکمیل شد: ${passed}/${total} موفق`,
         passed > 0 ? "success" : "info"
       );
       await loadData();
@@ -208,7 +214,7 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
             مرکز تست ۳سطحی هوش مصنوعی (GLOBAL AI TEST CENTER)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            سطح ۱: اتصال و اعتبار کلید ارائه‌دهندگان · سطح ۲: سلامت زنده مدل‌ها · سطح ۳: ماتریس سازگاری با ۱۴ وظیفه تخصصی تحریریه دنتالفای
+            سطح ۱: اتصال و اعتبار کلید ارائه‌دهندگان · سطح ۲: سلامت زنده مدل‌ها · سطح ۳: ماتریس سازگاری با {level3TaskCount.toLocaleString("fa-IR")} وظیفه تخصصی تحریریه دنتالفای
           </p>
         </div>
 
@@ -281,15 +287,15 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
         </div>
       </section>
 
-      {/* Level 2 & Level 3: Model Health & 14-Task Compatibility Matrix */}
+      {/* Level 2 & Level 3: Model Health & Task Compatibility Matrix */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
         <div>
           <h3 className="text-sm font-black flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            سطح ۲ و ۳: تست سلامت مدل و ماتریس سازگاری ۱۴ وظیفه دنتالفای
+            سطح ۲ و ۳: تست سلامت مدل و ماتریس سازگاری {level3TaskCount.toLocaleString("fa-IR")} وظیفه دنتالفای
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            انتخاب ارائه‌دهنده و مدل برای اجرای تست سبک سلامت (Level 2) یا تست ساختاریافته خروجی JSON/فارسی در تمام ۱۴ وظیفه (Level 3)
+            انتخاب ارائه‌دهنده و مدل برای اجرای تست سبک سلامت (Level 2) یا تست ساختاریافته خروجی JSON/فارسی در تمام {level3TaskCount.toLocaleString("fa-IR")} وظیفه (Level 3)
           </p>
         </div>
 
@@ -354,7 +360,9 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
-              {busy === "l3-suite" ? "در حال تست ۱۴ وظیفه..." : "ماتریس ۱۴ وظیفه (L3)"}
+              {busy === "l3-suite"
+                ? `در حال تست ${level3TaskCount.toLocaleString("fa-IR")} وظیفه...`
+                : `ماتریس ${level3TaskCount.toLocaleString("fa-IR")} وظیفه (L3)`}
             </button>
           </div>
         </div>
@@ -393,7 +401,8 @@ export function AiTestCenterModule({ onRefreshOverview, showToast }: AiTestCente
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-black flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                نتیجه ماتریس ۱۴ وظیفه برای <span dir="ltr" className="font-mono">{level3Suite.modelId}</span>
+                نتیجه ماتریس {(level3Suite.results || []).length.toLocaleString("fa-IR")} وظیفه برای{" "}
+                <span dir="ltr" className="font-mono">{level3Suite.modelId}</span>
               </h4>
               <span className="text-xs font-bold text-slate-600 dark:text-slate-300 tabular-nums">
                 موفق: {Number(level3Suite.passedCount || 0)}/{(level3Suite.results || []).length} · ناموفق:{" "}

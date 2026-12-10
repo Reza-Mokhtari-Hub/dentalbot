@@ -104,9 +104,9 @@ async function createSeeded0001To0003Db(): Promise<{
 }
 
 describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", () => {
-  it("1. All migrations 0001-0010 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
+  it("1. All migrations 0001-0014 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
     const migrations = loadAllMigrations();
-    assert.equal(migrations.length, 10);
+    assert.equal(migrations.length, 14);
 
     const m0007Contract = parseMigrationContract(migrations[6].name, migrations[6].sql);
     assert.equal(
@@ -291,7 +291,7 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
       assert.equal(item.status, "unrecorded_fully_applied");
       assert.equal(item.remediationStatements.length, 0);
     }
-    for (const prefix of ["0007_", "0008_", "0009_", "0010_"]) {
+    for (const prefix of ["0007_", "0008_", "0009_", "0010_", "0011_", "0012_", "0013_", "0014_"]) {
       const item = preflight.items.find((i) => i.name.startsWith(prefix))!;
       assert.equal(item.status, "pending_clean");
     }

@@ -22,6 +22,31 @@ export interface ModelAttemptGateResult {
   nextRetryAt?: string | null;
 }
 
+export function parseUtcMs(ts: string | null | undefined): number | null {
+  if (!ts) return null;
+  const raw = String(ts).trim();
+  if (!raw) return null;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(raw)
+      ? `${raw.replace(" ", "T")}Z`
+      : raw;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function isTimestampAfter(
+  candidate: string | null | undefined,
+  referenceIso: string
+): boolean {
+  if (!candidate) return false;
+  const candMs = parseUtcMs(candidate);
+  const refMs = parseUtcMs(referenceIso);
+  if (candMs !== null && refMs !== null) {
+    return candMs > refMs;
+  }
+  return String(candidate) > referenceIso;
+}
+
 export function isModelSpecificFailureCategory(category: FailureCategory | string): boolean {
   return (
     category === "model_unavailable" ||
@@ -308,21 +333,33 @@ export function evaluateModelAttemptGate(params: {
     };
   }
 
-  // Detect manual/test SQL reset on provider_health overriding older provider-wide cooldown
-  // Never bypass per-model circuit breakers caused by model-specific failures (e.g. 404, invalid_request, modality)
+  // Detect manual/test SQL reset on provider_health overriding older provider-wide cooldown.
+  // Never bypass per-model circuit breakers caused by model-specific failures OR an active model cooldown / quota exhaustion.
+  const hasActiveModelCooldown = isTimestampAfter(params.modelCooldownUntil, params.nowIso);
+  const hasActiveModelQuotaHold =
+    (params.modelQuotaState || "UNKNOWN") === "QUOTA_EXHAUSTED" &&
+    isTimestampAfter(params.modelResetAt || params.modelCooldownUntil, params.nowIso);
+  const provUpdatedMs = parseUtcMs(params.providerHealthUpdatedAt);
+  const modelUpdatedMs = parseUtcMs(params.modelHealthUpdatedAt);
+  const provNewerThanModel =
+    modelUpdatedMs === null || (provUpdatedMs !== null && provUpdatedMs >= modelUpdatedMs);
+
   const providerManuallyReset =
     (params.providerHealthStatus === "healthy" || params.providerHealthStatus === "unknown") &&
     !params.providerCooldownUntil &&
+    !hasActiveModelCooldown &&
+    !hasActiveModelQuotaHold &&
+    params.modelCircuitState !== "open" &&
     Boolean(params.providerHealthUpdatedAt) &&
     !isModelSpecificFailureCategory(params.modelLastErrorCategory || "") &&
-    (!params.modelHealthUpdatedAt || params.providerHealthUpdatedAt! >= params.modelHealthUpdatedAt!);
+    provNewerThanModel;
 
   if (providerManuallyReset) {
     return { allowed: true };
   }
 
   // Provider-wide temporary cooldown (ONLY for genuine provider-wide rate/quota/network events)
-  if (params.providerCooldownUntil && params.providerCooldownUntil > params.nowIso) {
+  if (isTimestampAfter(params.providerCooldownUntil, params.nowIso)) {
     const provStatus = params.providerHealthStatus || "";
     const lastErr = (params.providerLastError || "").toLowerCase();
     const isModelSpecificError =
@@ -375,7 +412,7 @@ export function evaluateModelAttemptGate(params: {
   const quotaState = params.modelQuotaState || "UNKNOWN";
   if (quotaState === "QUOTA_EXHAUSTED") {
     const resetTarget = params.modelResetAt || params.modelCooldownUntil;
-    if (resetTarget && resetTarget > params.nowIso) {
+    if (isTimestampAfter(resetTarget, params.nowIso)) {
       return {
         allowed: false,
         rejectionScope: "model",
@@ -391,7 +428,7 @@ export function evaluateModelAttemptGate(params: {
   }
 
   if (params.modelCircuitState === "open") {
-    if (params.modelCooldownUntil && params.modelCooldownUntil > params.nowIso) {
+    if (isTimestampAfter(params.modelCooldownUntil, params.nowIso)) {
       return {
         allowed: false,
         rejectionScope: "model",
@@ -407,7 +444,7 @@ export function evaluateModelAttemptGate(params: {
     return { allowed: true, asHalfOpenProbe: true };
   }
 
-  if (params.modelCooldownUntil && params.modelCooldownUntil > params.nowIso) {
+  if (isTimestampAfter(params.modelCooldownUntil, params.nowIso)) {
     return {
       allowed: false,
       rejectionScope: "model",
@@ -499,7 +536,7 @@ export async function recordModelSuccess(params: {
            avg_latency_ms = excluded.avg_latency_ms,
            cooldown_until = NULL,
            retry_after_seconds = NULL,
-           reset_at = COALESCE(excluded.reset_at, model_health.reset_at),
+           reset_at = excluded.reset_at,
            last_tested_at = datetime('now'),
            last_success_at = datetime('now'),
            last_error_code = NULL,

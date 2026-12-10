@@ -14,6 +14,14 @@ import {
   sanitizeIncorrectProviderCooldowns,
 } from "./ai/health.ts";
 import { recoverWaitingJobs, runScheduledAiMaintenance } from "./ai/maintenance.ts";
+import {
+  analyzeAutoModelAssignments,
+  applyAutoModelAssignments,
+  deleteTaskModelPreference,
+  listTaskModelPreferences,
+  upsertTaskModelPreference,
+} from "./ai/autoAssign.ts";
+import { listAllModelBenchmarks } from "./ai/benchmarks.ts";
 import { selectModelCandidatesForTask } from "./ai/selection.ts";
 import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
 import {
@@ -33,6 +41,7 @@ import {
   verifyStoredAuthorSession,
 } from "./dentalfy/authorAuth.ts";
 import {
+  checkDentalfyMediaUploadPreflight,
   DentalfyClientError,
   resolveActiveDentalfyAuthMode,
   resolveDentalfyToken,
@@ -748,10 +757,11 @@ export async function handleWorkerRequest(
 
       const balance = await computeCategoryBalance(db, 30);
       const hasMh = await hasTable(db, "model_health");
-      const [authorConnRow, activeAuthMode, unresolvedErrRow, latestWeeklyRow, aiHealthStats, failovers24hRow, latestAuditRow] =
+      const [authorConnRow, activeAuthMode, mediaPreflight, unresolvedErrRow, latestWeeklyRow, aiHealthStats, failovers24hRow, latestAuditRow] =
         await Promise.all([
           getAuthorConnectionRow(env).catch(() => null),
           resolveActiveDentalfyAuthMode(env).catch(() => "author_session" as const),
+          checkDentalfyMediaUploadPreflight(env).catch(() => null),
           db.prepare("SELECT COUNT(*) as cnt FROM error_logs WHERE is_resolved = 0").first<{ cnt: number }>().catch(() => null),
           db
             .prepare("SELECT id, period_label as periodLabel, generated_at_utc as generatedAtUtc, trigger_type as triggerType FROM weekly_reports ORDER BY generated_at_utc DESC LIMIT 1")
@@ -809,6 +819,7 @@ export async function handleWorkerRequest(
           notifications: unreadNotifs.results,
           dentalfyTokenConfigured: Boolean(settings?.dentalfy_token_configured || env.DENTALFY_AUTOMATION_TOKEN),
           activeAuthMode,
+          mediaPreflight,
           authorConnection: authorConnRow ? toPublicAuthorConnection(authorConnRow) : null,
           unresolvedErrorsCount: Number(unresolvedErrRow?.cnt || 0),
           latestWeeklyReport: latestWeeklyRow || null,
@@ -1692,6 +1703,8 @@ export async function handleWorkerRequest(
         success: true,
         settings: {
           ...settings,
+          minWordCountStandard: Number(settings?.min_word_count_standard ?? 1200),
+          minWordCountDeep: Number(settings?.min_word_count_deep ?? 2200),
           upcomingRuns,
           autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
           encryptionKeyConfigured: Boolean(env.ENCRYPTION_MASTER_KEY && env.ENCRYPTION_MASTER_KEY.trim().length >= 16),
@@ -1867,6 +1880,16 @@ export async function handleWorkerRequest(
         notifications_config_json: body.notificationsConfig ? JSON.stringify(body.notificationsConfig) : current.notifications_config_json,
       };
 
+      const hasMinWordCountCols = await hasColumn(db, "automation_settings", "min_word_count_standard");
+      const nextMinWordsStandard = Math.max(
+        250,
+        Math.min(5000, Number(body.minWordCountStandard ?? current.min_word_count_standard ?? 1200) || 1200)
+      );
+      const nextMinWordsDeep = Math.max(
+        nextMinWordsStandard,
+        Math.min(8000, Number(body.minWordCountDeep ?? current.min_word_count_deep ?? 2200) || 2200)
+      );
+
       const nextRunAt = merged.is_enabled
         ? computeNextScheduledRunIso(merged as unknown as ScheduleSettingsRow)
         : null;
@@ -1930,6 +1953,13 @@ export async function handleWorkerRequest(
           merged.notifications_config_json
         )
         .run();
+
+      if (hasMinWordCountCols) {
+        await db
+          .prepare("UPDATE automation_settings SET min_word_count_standard = ?, min_word_count_deep = ? WHERE id = 'default'")
+          .bind(nextMinWordsStandard, nextMinWordsDeep)
+          .run();
+      }
 
       await auditEvent(env, actorName, "settings_updated", `Schedule: ${merged.schedule_mode} (${tz})`);
       await recordActivityLog(db, {
@@ -2013,10 +2043,14 @@ export async function handleWorkerRequest(
           (!j.lease_owner || !j.lease_expires_at || Date.parse(String(j.lease_expires_at)) <= now.getTime());
 
         let coverImage = "";
+        let inlineImagesCount = typeof j.inline_images_count === "number" ? Number(j.inline_images_count) : 0;
         try {
           if (j.article_payload_json) {
             const p = JSON.parse(String(j.article_payload_json));
             if (typeof p?.coverImage === "string") coverImage = p.coverImage.trim();
+            if (j.inline_images_count === undefined && Array.isArray(p?.content)) {
+              inlineImagesCount = p.content.filter((b: any) => b?.type === "image").length;
+            }
           }
         } catch {
           // ignore
@@ -2033,6 +2067,38 @@ export async function handleWorkerRequest(
             // ignore
           }
         }
+        let imageDiagnostics: any[] | null = null;
+        try {
+          if (j.image_diagnostics_json) {
+            const parsed = JSON.parse(String(j.image_diagnostics_json));
+            if (Array.isArray(parsed)) imageDiagnostics = parsed;
+          }
+        } catch {
+          // ignore
+        }
+        if (!imageDiagnostics && Array.isArray(imageWorkflow?.providerDiagnostics)) {
+          imageDiagnostics = imageWorkflow.providerDiagnostics;
+        }
+        let mediaPreflight: Record<string, any> | null = null;
+        try {
+          if (j.media_preflight_json) {
+            mediaPreflight = JSON.parse(String(j.media_preflight_json));
+          }
+        } catch {
+          // ignore
+        }
+        if (!mediaPreflight && imageWorkflow?.preflight && typeof imageWorkflow.preflight === "object") {
+          mediaPreflight = imageWorkflow.preflight;
+        }
+        let sectionWordCounts: any[] | null = null;
+        try {
+          if (j.section_word_counts_json) {
+            const parsed = JSON.parse(String(j.section_word_counts_json));
+            if (Array.isArray(parsed)) sectionWordCounts = parsed;
+          }
+        } catch {
+          // ignore
+        }
         const imageStatus = coverImage
           ? "uploaded"
           : String(imageWorkflow?.status || (j.enable_images ? "missing" : "disabled"));
@@ -2041,9 +2107,14 @@ export async function handleWorkerRequest(
         return {
           ...j,
           coverImage,
+          hasCoverImage: Boolean(coverImage),
           imageStatus,
           imageError,
           imageWorkflow,
+          imageDiagnostics,
+          mediaPreflight,
+          sectionWordCounts,
+          inlineImagesCount,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
@@ -2153,9 +2224,13 @@ export async function handleWorkerRequest(
         }
       }
       let payloadCoverImage = "";
+      let detailInlineImagesCount = typeof job.inline_images_count === "number" ? Number(job.inline_images_count) : 0;
       if (job.article_payload_json) {
         try {
           const parsedPayload = JSON.parse(String(job.article_payload_json));
+          if (job.inline_images_count === undefined && Array.isArray(parsedPayload?.content)) {
+            detailInlineImagesCount = parsedPayload.content.filter((b: any) => b?.type === "image").length;
+          }
           if (typeof parsedPayload?.coverImage === "string" && parsedPayload.coverImage.trim()) {
             payloadCoverImage = parsedPayload.coverImage.trim();
             if (!imageWorkflow) {
@@ -2171,6 +2246,38 @@ export async function handleWorkerRequest(
           // ignore
         }
       }
+      let detailImageDiagnostics: any[] | null = null;
+      try {
+        if (job.image_diagnostics_json) {
+          const parsed = JSON.parse(String(job.image_diagnostics_json));
+          if (Array.isArray(parsed)) detailImageDiagnostics = parsed;
+        }
+      } catch {
+        // ignore
+      }
+      if (!detailImageDiagnostics && Array.isArray(imageWorkflow?.providerDiagnostics)) {
+        detailImageDiagnostics = imageWorkflow.providerDiagnostics;
+      }
+      let detailMediaPreflight: Record<string, any> | null = null;
+      try {
+        if (job.media_preflight_json) {
+          detailMediaPreflight = JSON.parse(String(job.media_preflight_json));
+        }
+      } catch {
+        // ignore
+      }
+      if (!detailMediaPreflight && imageWorkflow?.preflight && typeof imageWorkflow.preflight === "object") {
+        detailMediaPreflight = imageWorkflow.preflight;
+      }
+      let detailSectionWordCounts: any[] | null = null;
+      try {
+        if (job.section_word_counts_json) {
+          const parsed = JSON.parse(String(job.section_word_counts_json));
+          if (Array.isArray(parsed)) detailSectionWordCounts = parsed;
+        }
+      } catch {
+        // ignore
+      }
       const detailImageStatus = payloadCoverImage
         ? "uploaded"
         : String(imageWorkflow?.status || (job.enable_images ? "missing" : "disabled"));
@@ -2180,8 +2287,14 @@ export async function handleWorkerRequest(
         job: {
           ...job,
           coverImage: payloadCoverImage,
+          hasCoverImage: Boolean(payloadCoverImage),
           imageStatus: detailImageStatus,
+          imageError: !payloadCoverImage && imageWorkflow?.errorMessage ? String(imageWorkflow.errorMessage) : null,
           imageWorkflow,
+          imageDiagnostics: detailImageDiagnostics,
+          mediaPreflight: detailMediaPreflight,
+          sectionWordCounts: detailSectionWordCounts,
+          inlineImagesCount: detailInlineImagesCount,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
@@ -2433,13 +2546,23 @@ export async function handleWorkerRequest(
     // 10. ARTICLES, QUALITY REPORTS, DUPLICATES, USAGE & LOGS
     // -----------------------------------------------------------------------
     if (path === "/api/v1/articles" && method === "GET") {
-      const hasEvidenceCols = await hasColumn(db, "article_jobs", "submission_verification_status");
+      const [hasEvidenceCols, hasPhase3Cols] = await Promise.all([
+        hasColumn(db, "article_jobs", "submission_verification_status"),
+        hasColumn(db, "article_jobs", "image_diagnostics_json"),
+      ]);
       const evidenceSelect = hasEvidenceCols
         ? `, j.submission_verification_status as submissionVerificationStatus,
            j.submission_endpoint as submissionEndpoint,
            j.submission_http_status as submissionHttpStatus,
            j.remote_post_status as remotePostStatus,
            j.submission_verified_at as submissionVerifiedAt`
+        : "";
+      const phase3Select = hasPhase3Cols
+        ? `, j.word_count as wordCount,
+           j.image_diagnostics_json as imageDiagnosticsJson,
+           j.media_preflight_json as mediaPreflightJson,
+           j.section_word_counts_json as sectionWordCountsJson,
+           j.inline_images_count as inlineImagesCount`
         : "";
       const [rows, submissionStepsRows] = await Promise.all([
         db
@@ -2450,7 +2573,7 @@ export async function handleWorkerRequest(
                     j.references_json as referencesJson, j.dentalfy_post_id as dentalfyPostId,
                     j.dentalfy_post_url as dentalfyPostUrl, j.article_payload_json as articlePayloadJson,
                     j.enable_images as enableImages,
-                    j.created_at as createdAt, j.completed_at as completedAt${evidenceSelect}
+                    j.created_at as createdAt, j.completed_at as completedAt${evidenceSelect}${phase3Select}
              FROM article_jobs j
              WHERE j.status IN ('completed', 'submitted')
                AND j.dentalfy_post_id IS NOT NULL
@@ -2477,15 +2600,49 @@ export async function handleWorkerRequest(
 
       const articles = (rows.results || []).map((art) => {
         let coverImage = "";
+        let inlineImagesCount = typeof art.inlineImagesCount === "number" ? Number(art.inlineImagesCount) : 0;
         try {
           if (art.articlePayloadJson) {
             const p = JSON.parse(String(art.articlePayloadJson));
             if (typeof p?.coverImage === "string") coverImage = p.coverImage.trim();
+            if (art.inlineImagesCount === undefined && Array.isArray(p?.content)) {
+              inlineImagesCount = p.content.filter((b: any) => b?.type === "image").length;
+            }
           }
         } catch {
           // ignore
         }
         const iw = stepMap.get(String(art.id)) || null;
+        let imageDiagnostics: any[] | null = null;
+        try {
+          if (art.imageDiagnosticsJson) {
+            const parsed = JSON.parse(String(art.imageDiagnosticsJson));
+            if (Array.isArray(parsed)) imageDiagnostics = parsed;
+          }
+        } catch {
+          // ignore
+        }
+        if (!imageDiagnostics && Array.isArray(iw?.providerDiagnostics)) {
+          imageDiagnostics = iw.providerDiagnostics;
+        }
+        let mediaPreflight: Record<string, any> | null = null;
+        try {
+          if (art.mediaPreflightJson) mediaPreflight = JSON.parse(String(art.mediaPreflightJson));
+        } catch {
+          // ignore
+        }
+        if (!mediaPreflight && iw?.preflight && typeof iw.preflight === "object") {
+          mediaPreflight = iw.preflight;
+        }
+        let sectionWordCounts: any[] | null = null;
+        try {
+          if (art.sectionWordCountsJson) {
+            const parsed = JSON.parse(String(art.sectionWordCountsJson));
+            if (Array.isArray(parsed)) sectionWordCounts = parsed;
+          }
+        } catch {
+          // ignore
+        }
         const imageStatus = coverImage
           ? "uploaded"
           : String(iw?.status || (art.enableImages ? "missing" : "disabled"));
@@ -2493,9 +2650,14 @@ export async function handleWorkerRequest(
         return {
           ...art,
           coverImage,
+          hasCoverImage: Boolean(coverImage),
           imageStatus,
           imageError,
           imageWorkflow: iw,
+          imageDiagnostics,
+          mediaPreflight,
+          sectionWordCounts,
+          inlineImagesCount,
         };
       });
 
@@ -2665,16 +2827,25 @@ export async function handleWorkerRequest(
       return respond({ success: true, verification });
     }
 
+    if (path === "/api/v1/media/preflight" && method === "GET") {
+      const preflight = await checkDentalfyMediaUploadPreflight(env);
+      return respond({ success: true, preflight });
+    }
+
     // -----------------------------------------------------------------------
     // 12. DENTAlFY AUTHOR ACCOUNT CONNECTION («اتصال حساب نویسنده»)
     // -----------------------------------------------------------------------
     if (path === "/api/v1/author-connection" && method === "GET") {
-      const row = await getAuthorConnectionRow(env);
-      const activeAuthMode = await resolveActiveDentalfyAuthMode(env);
+      const [row, activeAuthMode, mediaPreflight] = await Promise.all([
+        getAuthorConnectionRow(env),
+        resolveActiveDentalfyAuthMode(env),
+        checkDentalfyMediaUploadPreflight(env),
+      ]);
       return respond({
         success: true,
         connection: toPublicAuthorConnection(row),
         activeAuthMode,
+        mediaPreflight,
       });
     }
 
@@ -3199,15 +3370,27 @@ export async function handleWorkerRequest(
     }
 
     if (path === "/api/v1/ai/tasks" && method === "GET") {
-      const hasCfg = await hasTable(db, "ai_task_configs");
+      const [hasCfg, prefs] = await Promise.all([
+        hasTable(db, "ai_task_configs"),
+        listTaskModelPreferences(db),
+      ]);
       const cfgRows = hasCfg ? await db.prepare("SELECT * FROM ai_task_configs").all<Record<string, any>>() : { results: [] };
       const cfgMap = new Map(cfgRows.results.map((r) => [r.task_key, r]));
+      const prefsByTask = new Map<string, typeof prefs>();
+      for (const p of prefs) {
+        const canonical = isKnownTaskKey(p.task_key) ? normalizeTaskKey(p.task_key) : p.task_key;
+        const arr = prefsByTask.get(canonical) || [];
+        arr.push(p);
+        prefsByTask.set(canonical, arr);
+      }
 
       const tasks = CANONICAL_TASK_TYPES.map((key) => {
         const spec = getTaskSpecification(key);
         const cfg = cfgMap.get(key);
+        const taskPrefs = prefsByTask.get(key) || [];
         return {
           ...spec,
+          taskKey: key,
           preferredProviderId: cfg?.preferred_provider_id || null,
           preferredModelId: cfg?.preferred_model_id || null,
           minQualityThreshold: Number(cfg?.min_quality_threshold ?? spec.minQualityThreshold),
@@ -3215,9 +3398,202 @@ export async function handleWorkerRequest(
           maxRetries: Number(cfg?.max_retries ?? 2),
           allowAutoSelection: cfg ? Boolean(cfg.allow_auto_selection) : true,
           isEnabled: cfg ? Boolean(cfg.is_enabled) : true,
+          preferences: taskPrefs,
         };
       });
       return respond({ success: true, tasks, registryCount: Object.keys(TASK_REGISTRY).length });
+    }
+
+    if (path === "/api/v1/ai/auto-assign/analyze" && method === "POST") {
+      const workersAiAvailable = Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN));
+      const report = await analyzeAutoModelAssignments(db, {
+        taskKeys: Array.isArray(body.taskKeys) ? body.taskKeys.map(String) : undefined,
+        maxPerTask: body.maxPerTask !== undefined ? Number(body.maxPerTask) : undefined,
+        overrideManual: Boolean(body.overrideManual),
+        workersAiAvailable,
+        env,
+        runBenchmarks: Boolean(body.runBenchmarks),
+        forceBenchmarks: Boolean(body.forceBenchmarks),
+        maxBenchmarksPerRun: body.maxBenchmarksPerRun !== undefined ? Number(body.maxBenchmarksPerRun) : undefined,
+        adapterFactory: options?.adapterFactory,
+      });
+      return respond({ success: true, report });
+    }
+
+    if (path === "/api/v1/ai/auto-assign/benchmarks" && method === "GET") {
+      const benchmarks = await listAllModelBenchmarks(db);
+      return respond({ success: true, benchmarks });
+    }
+
+    if (path === "/api/v1/ai/auto-assign/benchmarks" && method === "POST") {
+      const workersAiAvailable = Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN));
+      const report = await analyzeAutoModelAssignments(db, {
+        taskKeys: Array.isArray(body.taskKeys)
+          ? body.taskKeys.map(String)
+          : ["article_drafting", "article_expansion", "article_rewriting"],
+        maxPerTask: body.maxPerTask !== undefined ? Number(body.maxPerTask) : 3,
+        overrideManual: Boolean(body.overrideManual),
+        workersAiAvailable,
+        env,
+        runBenchmarks: true,
+        forceBenchmarks: Boolean(body.forceFresh || body.forceBenchmarks),
+        maxBenchmarksPerRun: body.maxModels !== undefined ? Number(body.maxModels) : 8,
+        adapterFactory: options?.adapterFactory,
+      });
+      const benchmarks = await listAllModelBenchmarks(db);
+      return respond({ success: true, report, benchmarks });
+    }
+
+    if (path === "/api/v1/ai/auto-assign/apply" && method === "POST") {
+      const workersAiAvailable = Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN));
+      const result = await applyAutoModelAssignments(db, {
+        taskKeys: Array.isArray(body.taskKeys) ? body.taskKeys.map(String) : undefined,
+        maxPerTask: body.maxPerTask !== undefined ? Number(body.maxPerTask) : undefined,
+        overrideManual: Boolean(body.overrideManual),
+        syncRoutes: body.syncRoutes !== false,
+        workersAiAvailable,
+        env,
+        runBenchmarks: Boolean(body.runBenchmarks),
+        forceBenchmarks: Boolean(body.forceBenchmarks),
+        maxBenchmarksPerRun: body.maxBenchmarksPerRun !== undefined ? Number(body.maxBenchmarksPerRun) : undefined,
+        adapterFactory: options?.adapterFactory,
+      });
+      await auditEvent(
+        env,
+        actorName,
+        "ai_auto_assign_applied",
+        `${result.updatedTasks} tasks`,
+        `${result.totalPreferencesWritten} preferences`
+      );
+      return respond({ success: true, result });
+    }
+
+    if (path === "/api/v1/ai/auto-assign" && method === "DELETE") {
+      const taskKeyParam = url.searchParams.get("taskKey") || (body.taskKey ? String(body.taskKey) : undefined);
+      if (taskKeyParam && !isKnownTaskKey(taskKeyParam)) {
+        return respond({ success: false, error: `Unknown task key: ${taskKeyParam}` }, 400);
+      }
+      const autoOnlyParam = url.searchParams.get("autoOnly");
+      const autoOnly =
+        autoOnlyParam !== null
+          ? autoOnlyParam !== "false" && autoOnlyParam !== "0"
+          : body.autoOnly !== false;
+      const resetParam = url.searchParams.get("resetTaskConfig");
+      const resetTaskConfig =
+        resetParam !== null
+          ? resetParam === "true" || resetParam === "1"
+          : body.resetTaskConfig === true
+            ? true
+            : body.resetTaskConfig === false
+              ? false
+              : undefined;
+
+      const deleted = await deleteTaskModelPreference(db, {
+        taskKey: taskKeyParam,
+        autoOnly,
+        resetTaskConfig,
+      });
+      await auditEvent(
+        env,
+        actorName,
+        "ai_auto_assign_cleared",
+        taskKeyParam || "all_tasks",
+        `deleted=${deleted.deletedCount}, autoOnly=${autoOnly}`
+      );
+      return respond({ success: true, ...deleted });
+    }
+
+    const aiTaskPrefsMatch = /^\/api\/v1\/ai\/tasks\/([^/]+)\/preferences$/.exec(path);
+    if (aiTaskPrefsMatch) {
+      const taskKeyInput = decodeURIComponent(aiTaskPrefsMatch[1]);
+      if (!isKnownTaskKey(taskKeyInput)) {
+        return respond({ success: false, error: `Unknown task key: ${taskKeyInput}` }, 400);
+      }
+      const canonical = normalizeTaskKey(taskKeyInput);
+
+      if (method === "GET") {
+        const preferences = await listTaskModelPreferences(db, canonical);
+        return respond({ success: true, taskKey: canonical, preferences });
+      }
+
+      if (method === "PUT") {
+        const providerId = String(body.providerId || "").trim();
+        const modelId = String(body.modelId || "").trim();
+        if (!providerId || !modelId) {
+          return respond({ success: false, error: "providerId and modelId are required" }, 400);
+        }
+        const providerRow = await db
+          .prepare("SELECT id FROM providers WHERE id = ? LIMIT 1")
+          .bind(providerId)
+          .first<{ id: string }>();
+        if (!providerRow) {
+          return respond({ success: false, error: `Provider not found: ${providerId}` }, 404);
+        }
+        const preferenceMode =
+          body.preferenceMode === "pinned" ||
+          body.preferenceMode === "preferred" ||
+          body.preferenceMode === "fallback" ||
+          body.preferenceMode === "excluded"
+            ? body.preferenceMode
+            : "preferred";
+
+        const preference = await upsertTaskModelPreference(db, {
+          taskKey: canonical,
+          providerId,
+          modelId,
+          preferenceMode,
+          priorityRank: body.priorityRank !== undefined ? Number(body.priorityRank) : undefined,
+          suitabilityScore: body.suitabilityScore !== undefined ? Number(body.suitabilityScore) : undefined,
+          rationaleFa: body.rationaleFa !== undefined ? String(body.rationaleFa) : undefined,
+          assignedBy: "manual",
+          isEnabled: body.isEnabled !== false,
+        });
+        await auditEvent(
+          env,
+          actorName,
+          "task_model_preference_updated",
+          canonical,
+          `${providerId}/${modelId}:${preferenceMode}`
+        );
+        const preferences = await listTaskModelPreferences(db, canonical);
+        return respond({ success: true, taskKey: canonical, preference, preferences });
+      }
+
+      if (method === "DELETE") {
+        const id = url.searchParams.get("id") || (body.id ? String(body.id) : undefined);
+        const providerId = url.searchParams.get("providerId") || (body.providerId ? String(body.providerId) : undefined);
+        const modelId = url.searchParams.get("modelId") || (body.modelId ? String(body.modelId) : undefined);
+        const autoOnlyParam = url.searchParams.get("autoOnly");
+        const autoOnly =
+          autoOnlyParam !== null
+            ? autoOnlyParam === "true" || autoOnlyParam === "1"
+            : Boolean(body.autoOnly);
+        const resetParam = url.searchParams.get("resetTaskConfig");
+        const resetTaskConfig =
+          resetParam !== null
+            ? resetParam !== "false" && resetParam !== "0"
+            : body.resetTaskConfig === undefined
+              ? true
+              : Boolean(body.resetTaskConfig);
+
+        const deleted = await deleteTaskModelPreference(db, {
+          id,
+          taskKey: canonical,
+          providerId,
+          modelId,
+          autoOnly,
+          resetTaskConfig,
+        });
+        await auditEvent(
+          env,
+          actorName,
+          "task_model_preference_deleted",
+          canonical,
+          providerId && modelId ? `${providerId}/${modelId}` : `deleted=${deleted.deletedCount}`
+        );
+        const preferences = await listTaskModelPreferences(db, canonical);
+        return respond({ success: true, taskKey: canonical, ...deleted, preferences });
+      }
     }
 
     const aiTaskUpdateMatch = /^\/api\/v1\/ai\/tasks\/([^/]+)$/.exec(path);
@@ -3284,6 +3660,9 @@ export async function handleWorkerRequest(
           healthStatus: c.modelHealthStatus,
           compatibilityStatus: c.compatibilityStatus,
           quotaState: c.quotaState,
+          preferenceMode: c.preferenceMode || null,
+          preferenceRank: c.preferenceRank || null,
+          preferenceAssignedBy: c.preferenceAssignedBy || null,
           source: c.source,
         })),
         rejectedCandidates: plan.rejectedCandidates,

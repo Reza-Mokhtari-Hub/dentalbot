@@ -1,6 +1,6 @@
 import type { CanonicalTaskType, D1DatabaseLike, ProviderHealthStatus, ProviderProtocol } from "../types.ts";
 import { getAiOrchestrationConfig, hasTable, hasColumn, type AiScoringWeights } from "./config.ts";
-import { evaluateModelAttemptGate, sanitizeIncorrectProviderCooldowns } from "./health.ts";
+import { evaluateModelAttemptGate, isTimestampAfter, parseUtcMs, sanitizeIncorrectProviderCooldowns } from "./health.ts";
 import { getTaskLookupKeys, getTaskSpecification } from "./tasks.ts";
 
 export interface ScoredModelCandidate {
@@ -20,6 +20,7 @@ export interface ScoredModelCandidate {
   timeoutMs: number;
   isFreeTier: number | null;
   contextWindow: number | null;
+  supportsVision?: boolean;
   healthStatus: ProviderHealthStatus;
   modelHealthStatus: string;
   compatibilityStatus: string;
@@ -36,6 +37,9 @@ export interface ScoredModelCandidate {
     cost: number;
     preferenceBonus: number;
   };
+  preferenceMode?: "pinned" | "preferred" | "fallback" | null;
+  preferenceRank?: number | null;
+  preferenceAssignedBy?: "auto" | "manual" | null;
   source: "route_chain" | "auto_discovered";
 }
 
@@ -51,6 +55,8 @@ export interface RejectedCandidateInfo {
   cooldownExpiry?: string | null;
   sourceEvent?: string | null;
   isPermanent?: boolean;
+  preferenceMode?: "pinned" | "preferred" | "fallback" | "excluded" | null;
+  preferenceRank?: number | null;
 }
 
 export interface ModelSelectionPlan {
@@ -112,7 +118,7 @@ export async function selectModelCandidatesForTask(
   // Safely auto-heal any provider mistakenly placed in cooldown by a model-specific failure
   await sanitizeIncorrectProviderCooldowns(db);
 
-  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasTextOutputCol] = await Promise.all([
+  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol] = await Promise.all([
     db.prepare("SELECT free_only_mode, allow_paid_fallback FROM automation_settings WHERE id = 'default'").first<{
       free_only_mode: number;
       allow_paid_fallback: number;
@@ -121,6 +127,7 @@ export async function selectModelCandidatesForTask(
     hasTable(db, "model_health"),
     hasTable(db, "model_task_compatibility"),
     hasTable(db, "ai_task_configs"),
+    hasTable(db, "task_model_preferences"),
     hasColumn(db, "provider_models", "supports_text_output"),
   ]);
 
@@ -200,6 +207,7 @@ export async function selectModelCandidatesForTask(
          COALESCE(pm.display_name, r.model_id) as displayName,
          pm.context_window as contextWindow,
          pm.supports_json as supportsJson,
+         pm.supports_vision as supportsVision,
          pm.supports_embeddings as supportsEmbeddings,
          ${hasTextOutputCol ? "pm.supports_text_output as supportsTextOutput," : "1 as supportsTextOutput,"}
          pm.is_free_tier as isFreeTier,
@@ -242,6 +250,7 @@ export async function selectModelCandidatesForTask(
                pm.display_name as displayName,
                pm.context_window as contextWindow,
                pm.supports_json as supportsJson,
+               pm.supports_vision as supportsVision,
                pm.supports_embeddings as supportsEmbeddings,
                ${hasTextOutputCol ? "pm.supports_text_output as supportsTextOutput," : "1 as supportsTextOutput,"}
                pm.is_free_tier as isFreeTier,
@@ -312,6 +321,50 @@ export async function selectModelCandidatesForTask(
     // ignore if unavailable
   }
 
+  const prefMap = new Map<
+    string,
+    { preference_mode: string; priority_rank: number; assigned_by: string; rationale_fa: string }
+  >();
+  if (hasPrefsTable) {
+    const pRows = await db
+      .prepare(
+        `SELECT task_key, provider_id, model_id, preference_mode, priority_rank, assigned_by, rationale_fa
+         FROM task_model_preferences
+         WHERE task_key IN (${placeholders}) AND is_enabled = 1`
+      )
+      .bind(...lookupKeys)
+      .all<Record<string, any>>();
+    const modeWeight: Record<string, number> = {
+      excluded: 4,
+      pinned: 3,
+      preferred: 2,
+      fallback: 1,
+    };
+    for (const p of pRows.results) {
+      const k = `${p.provider_id}::${p.model_id}`;
+      const existing = prefMap.get(k);
+      if (!existing) {
+        prefMap.set(k, {
+          preference_mode: String(p.preference_mode || "preferred"),
+          priority_rank: Number(p.priority_rank || 1),
+          assigned_by: String(p.assigned_by || "auto"),
+          rationale_fa: String(p.rationale_fa || ""),
+        });
+      } else {
+        const nextW = modeWeight[String(p.preference_mode)] || 0;
+        const prevW = modeWeight[existing.preference_mode] || 0;
+        if (nextW > prevW || (nextW === prevW && p.task_key === spec.canonicalKey)) {
+          prefMap.set(k, {
+            preference_mode: String(p.preference_mode || "preferred"),
+            priority_rank: Number(p.priority_rank || 1),
+            assigned_by: String(p.assigned_by || "auto"),
+            rationale_fa: String(p.rationale_fa || ""),
+          });
+        }
+      }
+    }
+  }
+
   const candidates: ScoredModelCandidate[] = [];
   const rejectedCandidates: RejectedCandidateInfo[] = [];
   const retryTimes: string[] = [];
@@ -321,10 +374,41 @@ export async function selectModelCandidatesForTask(
     const mh = healthMap.get(key);
     const compat = compatMap.get(key);
     const usage = usageMap.get(key);
+    const pref = prefMap.get(key);
     const lowerModel = String(r.modelId).toLowerCase();
+    const prefModeTag =
+      pref &&
+      (pref.preference_mode === "pinned" ||
+        pref.preference_mode === "preferred" ||
+        pref.preference_mode === "fallback" ||
+        pref.preference_mode === "excluded")
+        ? (pref.preference_mode as "pinned" | "preferred" | "fallback" | "excluded")
+        : null;
+    const prefRankTag = pref ? Number(pref.priority_rank || 1) : null;
+    const pushRejected = (info: Omit<RejectedCandidateInfo, "preferenceMode" | "preferenceRank">) => {
+      rejectedCandidates.push({
+        ...info,
+        preferenceMode: prefModeTag,
+        preferenceRank: prefRankTag,
+      });
+    };
+
+    if (pref?.preference_mode === "excluded") {
+      pushRejected({
+        providerId: String(r.providerId),
+        providerName: String(r.providerName),
+        modelId: String(r.modelId),
+        reasonCode: "EXCLUDED_BY_PREFERENCE",
+        reasonDetail: pref.rationale_fa || "این مدل برای این وظیفه مستثنی (Excluded) شده است",
+        nextRetryAt: null,
+        rejectionScope: "task",
+        isPermanent: true,
+      });
+      continue;
+    }
 
     if (options?.excludeKeys?.has(key)) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -342,7 +426,7 @@ export async function selectModelCandidatesForTask(
       const hasWorkersAiConfig =
         Boolean(options?.workersAiAvailable) || Boolean(r.encryptedApiKey && r.keyIv);
       if (!hasWorkersAiConfig || r.providerHealthStatus === "configuration_missing") {
-        rejectedCandidates.push({
+        pushRejected({
           providerId: String(r.providerId),
           providerName: String(r.providerName),
           modelId: String(r.modelId),
@@ -356,7 +440,7 @@ export async function selectModelCandidatesForTask(
         continue;
       }
     } else if (!r.encryptedApiKey || !r.keyIv) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -386,7 +470,7 @@ export async function selectModelCandidatesForTask(
       lowerModel === "aqa" ||
       lowerModel.startsWith("aqa-");
     if (r.supportsTextOutput === 0 || isKnownAudioOrTts) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -402,7 +486,7 @@ export async function selectModelCandidatesForTask(
 
     // Embedding-only models cannot perform text/editorial tasks
     if (r.supportsEmbeddings === 1 && !lowerModel.includes("gemini")) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -419,7 +503,7 @@ export async function selectModelCandidatesForTask(
     // (Note: Gemma on Gemini API does not support responseMimeType="application/json")
     const isGemmaGemini = r.protocol === "gemini" && lowerModel.includes("gemma");
     if (spec.requiresJson && (r.supportsJson === 0 || isGemmaGemini)) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -433,12 +517,40 @@ export async function selectModelCandidatesForTask(
       continue;
     }
 
+    const inferredVision =
+      r.supportsVision === 1 ||
+      (r.supportsVision !== 0 &&
+        (lowerModel.includes("vision") ||
+          lowerModel.includes("-vl") ||
+          lowerModel.includes("gpt-4o") ||
+          r.protocol === "anthropic_messages" ||
+          (r.protocol === "gemini" &&
+            (lowerModel.includes("gemini-2") ||
+              lowerModel.includes("gemini-3") ||
+              lowerModel.includes("gemini-4") ||
+              lowerModel.includes("gemini-1.5")))));
+
+    if (spec.requiresVision && !inferredVision) {
+      pushRejected({
+        providerId: String(r.providerId),
+        providerName: String(r.providerName),
+        modelId: String(r.modelId),
+        reasonCode: "NO_VISION_SUPPORT",
+        reasonDetail: `مدل برای وظیفه بینایی ${spec.canonicalKey} فاقد پشتیبانی ورودی تصویر است`,
+        nextRetryAt: null,
+        rejectionScope: "model",
+        originalErrorCategory: "incompatible_output_modality",
+        isPermanent: true,
+      });
+      continue;
+    }
+
     // Strict Free-Only check
     if (freeOnlyMode && !allowPaidFallback) {
       const modelIsFree = r.isFreeTier === 1;
       const providerIsFree = r.billingTier === "free_tier" && r.isFreeTier !== 0;
       if (!modelIsFree && !providerIsFree) {
-        rejectedCandidates.push({
+        pushRejected({
           providerId: String(r.providerId),
           providerName: String(r.providerName),
           modelId: String(r.modelId),
@@ -455,7 +567,7 @@ export async function selectModelCandidatesForTask(
     // Context window check when explicitly known and smaller than minimum required
     const contextWindow = typeof r.contextWindow === "number" ? r.contextWindow : null;
     if (contextWindow !== null && contextWindow > 0 && contextWindow < spec.minContextWindow) {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -471,7 +583,7 @@ export async function selectModelCandidatesForTask(
     // Task-level compatibility gate (failed/unsupported for this specific task)
     const compatStatus = String(compat?.compatibility_status || "NOT_TESTED");
     if (compatStatus === "UNSUPPORTED" || compatStatus === "FAILED") {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -487,7 +599,7 @@ export async function selectModelCandidatesForTask(
 
     // Duplicate preference check (skip secondary duplicates in auto-discovered pool if marked MODEL_DUPLICATE)
     if (entry.source === "auto_discovered" && mh?.audit_classification === "MODEL_DUPLICATE") {
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -524,7 +636,7 @@ export async function selectModelCandidatesForTask(
 
     if (!gate.allowed) {
       if (gate.nextRetryAt) retryTimes.push(gate.nextRetryAt);
-      rejectedCandidates.push({
+      pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
         modelId: String(r.modelId),
@@ -581,6 +693,16 @@ export async function selectModelCandidatesForTask(
       costScore * w.cost;
 
     let preferenceBonus = 0;
+    if (pref) {
+      const rank = Math.max(1, Number(pref.priority_rank || 1));
+      if (pref.preference_mode === "pinned") {
+        preferenceBonus += Math.max(36, 48 - (rank - 1) * 3);
+      } else if (pref.preference_mode === "preferred") {
+        preferenceBonus += Math.max(16, 26 - (rank - 1) * 4);
+      } else if (pref.preference_mode === "fallback") {
+        preferenceBonus += Math.max(4, 10 - (rank - 1) * 2);
+      }
+    }
     if (
       taskConfig &&
       taskConfig.preferred_provider_id === r.providerId &&
@@ -621,6 +743,7 @@ export async function selectModelCandidatesForTask(
       timeoutMs: Number(r.timeoutMs || spec.defaultTimeoutMs),
       isFreeTier: r.isFreeTier ?? null,
       contextWindow,
+      supportsVision: inferredVision,
       healthStatus: r.providerHealthStatus as ProviderHealthStatus,
       modelHealthStatus: String(mh?.health_status || r.providerHealthStatus || "unknown"),
       compatibilityStatus: compatStatus,
@@ -637,11 +760,50 @@ export async function selectModelCandidatesForTask(
         cost: Math.round(costScore),
         preferenceBonus: Number(preferenceBonus.toFixed(1)),
       },
+      preferenceMode:
+        pref && (pref.preference_mode === "pinned" || pref.preference_mode === "preferred" || pref.preference_mode === "fallback")
+          ? pref.preference_mode
+          : null,
+      preferenceRank: pref ? Number(pref.priority_rank || 1) : null,
+      preferenceAssignedBy: pref ? (pref.assigned_by === "manual" ? "manual" : "auto") : null,
       source: entry.source,
     });
   }
 
+  const prefModeTier = (mode: ScoredModelCandidate["preferenceMode"]): number => {
+    if (mode === "pinned") return 0;
+    if (mode === "preferred") return 1;
+    if (mode === "fallback") return 2;
+    return 3;
+  };
+
   candidates.sort((a, b) => {
+    // Hard Tier A vs Tier B priority: any usable task_model_preferences entry
+    // (pinned / preferred / fallback) ALWAYS precedes unpreferred auto-scored candidates.
+    const aHasPref = a.preferenceMode !== null && a.preferenceMode !== undefined;
+    const bHasPref = b.preferenceMode !== null && b.preferenceMode !== undefined;
+    if (aHasPref !== bHasPref) {
+      return aHasPref ? -1 : 1;
+    }
+
+    if (aHasPref && bHasPref) {
+      const aPinned = a.preferenceMode === "pinned" ? 0 : 1;
+      const bPinned = b.preferenceMode === "pinned" ? 0 : 1;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+
+      const aRank = Number.isFinite(Number(a.preferenceRank)) ? Number(a.preferenceRank) : 999;
+      const bRank = Number.isFinite(Number(b.preferenceRank)) ? Number(b.preferenceRank) : 999;
+      if (aRank !== bRank) return aRank - bRank;
+
+      const aModeTier = prefModeTier(a.preferenceMode);
+      const bModeTier = prefModeTier(b.preferenceMode);
+      if (aModeTier !== bModeTier) return aModeTier - bModeTier;
+    }
+
+    if (spec.requiresVision && Boolean(a.supportsVision) !== Boolean(b.supportsVision)) {
+      return a.supportsVision ? -1 : 1;
+    }
+
     if (fallbackPolicy === "strict_chain_only") {
       if (a.priorityOrder !== b.priorityOrder) return a.priorityOrder - b.priorityOrder;
     }
@@ -650,7 +812,9 @@ export async function selectModelCandidatesForTask(
     return a.modelId.localeCompare(b.modelId);
   });
 
-  const sortedRetries = retryTimes.filter((t) => t > nowIso).sort();
+  const sortedRetries = retryTimes
+    .filter((t) => isTimestampAfter(t, nowIso))
+    .sort((a, b) => (parseUtcMs(a) ?? 0) - (parseUtcMs(b) ?? 0));
   return {
     canonicalTask: spec.canonicalKey,
     freeOnlyMode,

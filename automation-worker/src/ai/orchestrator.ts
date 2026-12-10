@@ -13,7 +13,7 @@ import type {
   WorkerEnv,
 } from "../types.ts";
 import { hasTable } from "./config.ts";
-import { recordModelFailure, recordModelSuccess } from "./health.ts";
+import { isTimestampAfter, parseUtcMs, recordModelFailure, recordModelSuccess } from "./health.ts";
 import {
   selectModelCandidatesForTask,
   type RejectedCandidateInfo,
@@ -32,6 +32,16 @@ export type AdapterFactory = (config: {
   workersAiBinding?: WorkerEnv["AI"];
 }) => AIProviderAdapter;
 
+export interface SkippedPreferredModelInfo {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  preferenceMode: "pinned" | "preferred" | "fallback";
+  preferenceRank: number | null;
+  reasonCode: string;
+  reasonDetail: string;
+}
+
 export interface OrchestrationProgressEvent {
   phase:
     | "selecting_model"
@@ -44,6 +54,13 @@ export interface OrchestrationProgressEvent {
   modelId?: string;
   attemptNumber?: number;
   fallbackNumber?: number;
+  preferenceMode?: "pinned" | "preferred" | "fallback" | null;
+  preferenceRank?: number | null;
+  isHalfOpenProbe?: boolean;
+  selectionScore?: number;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
+  skippedPreferredModels?: SkippedPreferredModelInfo[];
   errorCode?: string;
   errorMessage?: string;
   durationMs?: number;
@@ -60,6 +77,11 @@ export interface OrchestratedExecutionResult<T = string> {
   failoversCount: number;
   attemptsCount: number;
   selectionScore: number;
+  preferenceMode: "pinned" | "preferred" | "fallback" | null;
+  preferenceRank: number | null;
+  fallbackUsed: boolean;
+  fallbackReason: string | null;
+  skippedPreferredModels: SkippedPreferredModelInfo[];
   selectedCandidates: Array<{ providerId: string; modelId: string; score: number }>;
   rejectedCandidates: RejectedCandidateInfo[];
 }
@@ -138,7 +160,10 @@ export function validateStructuredTaskOutput(
 
   if (canonicalTask === "article_drafting" || canonicalTask === "article_expansion" || canonicalTask === "article_rewriting") {
     const blocks = Array.isArray(obj.blocks) ? obj.blocks : [];
-    const blockCheck = normalizeAndValidateDentalfyContent(blocks, { allowEmpty: false });
+    const blockCheck = normalizeAndValidateDentalfyContent(blocks, {
+      allowEmpty: false,
+      allowImageSlots: true,
+    });
     if (!blockCheck.ok) {
       const firstErr = blockCheck.errors[0];
       return {
@@ -149,7 +174,13 @@ export function validateStructuredTaskOutput(
     obj.blocks = blockCheck.blocks;
 
     const combinedText = `${String(obj.title || "")} ${String(obj.summary || "")} ${blockCheck.blocks
-      .map((b: any) => (typeof b?.value === "string" ? b.value : JSON.stringify(b?.value || "")))
+      .map((b: any) => {
+        if (typeof b?.value === "string") return b.value;
+        if (b?.type === "image_slot" && b?.value && typeof b.value === "object") {
+          return `${String(b.value.altFa || "")} ${String(b.value.captionFa || "")}`;
+        }
+        return JSON.stringify(b?.value || "");
+      })
       .join(" ")}`;
     if (combinedText.trim().length < 25) {
       return { ok: false, reason: "Article blocks text is too short / empty" };
@@ -282,6 +313,7 @@ export async function orchestrateAiTask<T = string>(params: {
   skipOutputValidation?: boolean;
   adapterFactory?: AdapterFactory;
   sleepMs?: (ms: number) => Promise<void>;
+  now?: Date;
   maxTotalDurationMs?: number;
   maxCandidatesToTry?: number;
   heartbeatIntervalMs?: number;
@@ -314,7 +346,61 @@ export async function orchestrateAiTask<T = string>(params: {
   );
   const plan = await selectModelCandidatesForTask(db, canonicalTask, {
     workersAiAvailable,
+    now: params.now,
   });
+
+  const skippedPreferredModels: SkippedPreferredModelInfo[] = plan.rejectedCandidates
+    .filter(
+      (r) =>
+        r.preferenceMode === "pinned" ||
+        r.preferenceMode === "preferred" ||
+        r.preferenceMode === "fallback"
+    )
+    .map((r) => ({
+      providerId: r.providerId,
+      providerName: r.providerName,
+      modelId: r.modelId,
+      preferenceMode: r.preferenceMode as "pinned" | "preferred" | "fallback",
+      preferenceRank: r.preferenceRank ?? null,
+      reasonCode: r.reasonCode,
+      reasonDetail: r.reasonDetail,
+    }));
+
+  if (skippedPreferredModels.length > 0) {
+    const firstValid = plan.candidates[0] || null;
+    const skipSummary = skippedPreferredModels
+      .map(
+        (s) =>
+          `${s.providerId}/${s.modelId} (rank #${s.preferenceRank ?? "-"}, ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
+      )
+      .join(" | ");
+    await db
+      .prepare(
+        `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+         VALUES (?, ?, 'warn', 'model_selection', ?, ?, 'preferred_model_skipped', ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        jobId || null,
+        firstValid?.providerId || skippedPreferredModels[0].providerId,
+        firstValid?.modelId || skippedPreferredModels[0].modelId,
+        redactSensitiveString(
+          firstValid
+            ? `Preferred model(s) skipped for ${canonicalTask}; using ${firstValid.providerId}/${firstValid.modelId} (rank #${firstValid.preferenceRank ?? "auto"}, mode=${firstValid.preferenceMode || "auto"}). Skipped: ${skipSummary}`
+            : `Preferred model(s) skipped for ${canonicalTask} and no candidates remain: ${skipSummary}`
+        ).slice(0, 1000),
+        JSON.stringify({
+          task_key: canonicalTask,
+          skipped_preferred_models: skippedPreferredModels,
+          selected_provider_id: firstValid?.providerId || null,
+          selected_model_id: firstValid?.modelId || null,
+          selected_preference_rank: firstValid?.preferenceRank ?? null,
+          selected_preference_mode: firstValid?.preferenceMode ?? null,
+        })
+      )
+      .run()
+      .catch(() => {});
+  }
 
   if (plan.candidates.length === 0) {
     const reasonSummary = plan.rejectedCandidates
@@ -454,6 +540,23 @@ export async function orchestrateAiTask<T = string>(params: {
       rejectedCandidates: plan.rejectedCandidates,
     });
 
+    const outrankingSkipped = skippedPreferredModels.filter((s) => {
+      if (!candidate.preferenceMode) return true;
+      if (s.preferenceMode === "pinned" && candidate.preferenceMode !== "pinned") return true;
+      const sRank = s.preferenceRank ?? 999;
+      const cRank = candidate.preferenceRank ?? 999;
+      return sRank < cRank || (s.preferenceMode === "preferred" && candidate.preferenceMode === "fallback");
+    });
+    const skipReasons = outrankingSkipped.map(
+      (s) => `${s.providerId}/${s.modelId} (rank #${s.preferenceRank ?? "-"}, ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
+    );
+    const runtimeFailReasons = failedModels.map(
+      (f) => `${f.providerId}/${f.modelId}: ${f.category} (${f.message.slice(0, 80)})`
+    );
+    const allFallbackReasons = [...skipReasons, ...runtimeFailReasons];
+    const fallbackUsedForCandidate = allFallbackReasons.length > 0 || failoversCount > 0;
+    const fallbackReasonForCandidate = allFallbackReasons.length > 0 ? allFallbackReasons.join(" | ") : null;
+
     const maxAttempts = Math.max(1, Math.min(3, candidate.maxRetries || 1));
     let validationCorrectionTried = false;
     let disableJsonMode = false;
@@ -479,6 +582,13 @@ export async function orchestrateAiTask<T = string>(params: {
         modelId: candidate.modelId,
         attemptNumber: totalAttempts,
         fallbackNumber: failoversCount,
+        preferenceMode: candidate.preferenceMode ?? null,
+        preferenceRank: candidate.preferenceRank ?? null,
+        isHalfOpenProbe: candidate.asHalfOpenProbe,
+        selectionScore: candidate.selectionScore,
+        fallbackUsed: fallbackUsedForCandidate,
+        fallbackReason: fallbackReasonForCandidate,
+        skippedPreferredModels: outrankingSkipped,
       });
 
       let hbTimer: ReturnType<typeof setInterval> | undefined;
@@ -490,6 +600,8 @@ export async function orchestrateAiTask<T = string>(params: {
             providerName: candidate.providerName,
             modelId: candidate.modelId,
             attemptNumber: totalAttempts,
+            preferenceMode: candidate.preferenceMode ?? null,
+            preferenceRank: candidate.preferenceRank ?? null,
             durationMs: Date.now() - attemptStart,
           });
         }, heartbeatIntervalMs);
@@ -650,6 +762,45 @@ export async function orchestrateAiTask<T = string>(params: {
 
         if (hbTimer) clearInterval(hbTimer);
 
+        const execMessage =
+          `Task ${canonicalTask} completed via ${candidate.providerId}/${candidate.modelId} ` +
+          `[rank=${candidate.preferenceRank ?? "auto"}, mode=${candidate.preferenceMode ?? "auto"}` +
+          `${candidate.asHalfOpenProbe ? ", halfOpenProbe=true" : ""}]` +
+          (fallbackUsedForCandidate && fallbackReasonForCandidate
+            ? ` — fallback used: ${fallbackReasonForCandidate}`
+            : "");
+
+        await db
+          .prepare(
+            `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+             VALUES (?, ?, ?, 'model_execution', ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId || null,
+            fallbackUsedForCandidate ? "warn" : "info",
+            candidate.providerId,
+            candidate.modelId,
+            fallbackUsedForCandidate ? "fallback_model_completed" : "model_completed",
+            redactSensitiveString(execMessage).slice(0, 1000),
+            JSON.stringify({
+              task_key: canonicalTask,
+              provider_id: candidate.providerId,
+              model_id: candidate.modelId,
+              preference_mode: candidate.preferenceMode ?? null,
+              preference_rank: candidate.preferenceRank ?? null,
+              is_half_open_probe: candidate.asHalfOpenProbe,
+              selection_score: candidate.selectionScore,
+              attempts_count: totalAttempts,
+              failovers_count: failoversCount,
+              fallback_used: fallbackUsedForCandidate,
+              fallback_reason: fallbackReasonForCandidate,
+              skipped_preferred_models: outrankingSkipped,
+            })
+          )
+          .run()
+          .catch(() => {});
+
         await emitProgress({
           phase: "ai_request_completed",
           providerId: candidate.providerId,
@@ -657,6 +808,13 @@ export async function orchestrateAiTask<T = string>(params: {
           modelId: candidate.modelId,
           attemptNumber: totalAttempts,
           fallbackNumber: failoversCount,
+          preferenceMode: candidate.preferenceMode ?? null,
+          preferenceRank: candidate.preferenceRank ?? null,
+          isHalfOpenProbe: candidate.asHalfOpenProbe,
+          selectionScore: candidate.selectionScore,
+          fallbackUsed: fallbackUsedForCandidate,
+          fallbackReason: fallbackReasonForCandidate,
+          skippedPreferredModels: outrankingSkipped,
           durationMs: raw.latencyMs,
         });
 
@@ -670,6 +828,11 @@ export async function orchestrateAiTask<T = string>(params: {
           failoversCount,
           attemptsCount: totalAttempts,
           selectionScore: candidate.selectionScore,
+          preferenceMode: candidate.preferenceMode ?? null,
+          preferenceRank: candidate.preferenceRank ?? null,
+          fallbackUsed: fallbackUsedForCandidate,
+          fallbackReason: fallbackReasonForCandidate,
+          skippedPreferredModels,
           selectedCandidates: selectedSummary,
           rejectedCandidates: plan.rejectedCandidates,
         };
@@ -689,6 +852,9 @@ export async function orchestrateAiTask<T = string>(params: {
           modelId: candidate.modelId,
           attemptNumber: totalAttempts,
           fallbackNumber: failoversCount,
+          preferenceMode: candidate.preferenceMode ?? null,
+          preferenceRank: candidate.preferenceRank ?? null,
+          isHalfOpenProbe: candidate.asHalfOpenProbe,
           errorCode: classified.category,
           errorMessage: classified.message,
           durationMs,
@@ -866,9 +1032,11 @@ export async function orchestrateAiTask<T = string>(params: {
     if (budgetExceeded) break;
   }
 
-  const nowIso = new Date().toISOString();
-  const futureRetries = cooldownTimes.filter((t) => t > nowIso).sort();
-  const earliestRetry = futureRetries[0] || new Date(Date.now() + 120_000).toISOString();
+  const nowIso = (params.now || new Date()).toISOString();
+  const futureRetries = cooldownTimes
+    .filter((t) => isTimestampAfter(t, nowIso))
+    .sort((a, b) => (parseUtcMs(a) ?? 0) - (parseUtcMs(b) ?? 0));
+  const earliestRetry = futureRetries[0] || new Date((params.now ? params.now.getTime() : Date.now()) + 120_000).toISOString();
 
   await persistJobOrchestrationState({
     db,

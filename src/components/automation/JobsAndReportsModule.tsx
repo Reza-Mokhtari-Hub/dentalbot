@@ -471,17 +471,24 @@ export function JobsAndReportsModule({
         if (selectedJobDetail?.job?.id === jobId) {
           await openJobInspector(jobId);
         }
-        if (previewArticle?.id === jobId && res.ok && res.data?.coverImage) {
+        if (previewArticle?.id === jobId) {
           setPreviewArticle((prev: any) =>
             prev
               ? {
                   ...prev,
-                  coverImage: res.data!.coverImage,
-                  imageStatus: "uploaded",
-                  imageError: null,
-                  payload: prev.payload
-                    ? { ...prev.payload, coverImage: res.data!.coverImage, coverImageAlt: res.data!.coverImageAlt }
-                    : prev.payload,
+                  coverImage: res.ok && res.data?.coverImage ? res.data.coverImage : prev.coverImage,
+                  inlineImagesCount:
+                    typeof res.data?.inlineImagesCount === "number"
+                      ? res.data.inlineImagesCount
+                      : prev.inlineImagesCount,
+                  imageStatus: res.ok && res.data?.coverImage ? "uploaded" : prev.imageStatus,
+                  imageError: res.ok ? null : res.data?.error || res.error || prev.imageError,
+                  mediaPreflight: res.data?.preflight || prev.mediaPreflight,
+                  imageDiagnostics: res.data?.imageDiagnostics || prev.imageDiagnostics,
+                  payload:
+                    res.ok && res.data?.coverImage && prev.payload
+                      ? { ...prev.payload, coverImage: res.data.coverImage, coverImageAlt: res.data.coverImageAlt }
+                      : prev.payload,
                 }
               : prev
           );
@@ -784,6 +791,12 @@ export function JobsAndReportsModule({
               }
               const coverImg = String(art.coverImage || parsedPayload?.coverImage || "").trim();
               const hasCoverImage = Boolean(coverImg);
+              const inlineCount = Number(
+                art.inlineImagesCount ??
+                  (Array.isArray(parsedPayload?.content)
+                    ? parsedPayload.content.filter((b: any) => b?.type === "image").length
+                    : 0)
+              );
               const isRetryingImg = busy === `retry-img-${art.id}`;
               return (
                 <div key={art.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
@@ -791,21 +804,31 @@ export function JobsAndReportsModule({
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="font-black text-slate-900 dark:text-white">{art.title}</p>
                       <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 ${
                           hasCoverImage
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                            : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                            : "bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
                         }`}
                       >
-                        {hasCoverImage ? "دارای تصویر شاخص" : "بدون تصویر شاخص"}
+                        {!hasCoverImage && <AlertTriangle className="w-3 h-3" />}
+                        {hasCoverImage ? "دارای تصویر شاخص" : "هشدار: بدون تصویر شاخص"}
                       </span>
+                      {inlineCount > 0 && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 tabular-nums">
+                          {inlineCount.toLocaleString("fa-IR")} تصویر داخلی
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-slate-500 tabular-nums">
                       دسته: {art.categoryName} · وضعیت ارسالی: {art.submissionStatus} · کیفیت:{" "}
-                      {art.qualityScore ?? "—"} · شناسه دنتالفای: {art.dentalfyPostId || "—"}
+                      {art.qualityScore ?? "—"}
+                      {art.wordCount ? ` · ${Number(art.wordCount).toLocaleString("fa-IR")} کلمه` : ""} · شناسه دنتالفای:{" "}
+                      {art.dentalfyPostId || "—"}
                     </p>
-                    {!hasCoverImage && art.imageError && (
-                      <p className="text-[11px] text-amber-700 dark:text-amber-300">{art.imageError}</p>
+                    {!hasCoverImage && (art.imageError || (art.mediaPreflight && !art.mediaPreflight.canUpload)) && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        {art.imageError || art.mediaPreflight?.message}
+                      </p>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -817,7 +840,7 @@ export function JobsAndReportsModule({
                         className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
                         <ImageIcon className="w-3.5 h-3.5" />
-                        {isRetryingImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                        {isRetryingImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر"}
                       </button>
                     )}
                     <button
@@ -877,11 +900,14 @@ export function JobsAndReportsModule({
                 return (
                   <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs flex flex-wrap items-center justify-between gap-3">
                     <div className="space-y-0.5">
-                      <p className="font-black text-amber-900 dark:text-amber-200">
+                      <p className="font-black text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
                         این مقاله هنوز تصویر شاخص ندارد
                       </p>
-                      {previewArticle.imageError && (
-                        <p className="text-[11px] text-amber-800 dark:text-amber-300">{previewArticle.imageError}</p>
+                      {(previewArticle.imageError || previewArticle.mediaPreflight?.message) && (
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                          {previewArticle.imageError || previewArticle.mediaPreflight?.message}
+                        </p>
                       )}
                     </div>
                     <button
@@ -891,11 +917,30 @@ export function JobsAndReportsModule({
                       className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
                     >
                       <ImageIcon className="w-3.5 h-3.5" />
-                      {isRetryingModalImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                      {isRetryingModalImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر"}
                     </button>
                   </div>
                 );
               })()}
+              {Array.isArray(previewArticle.sectionWordCounts) && previewArticle.sectionWordCounts.length > 0 && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2 text-[11px]">
+                  <p className="font-black text-slate-800 dark:text-slate-100">تعداد کلمات به تفکیک بخش‌های مقاله:</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {previewArticle.sectionWordCounts.map((sec: any, sIdx: number) => (
+                      <span
+                        key={sIdx}
+                        className={`px-2 py-0.5 rounded-lg border tabular-nums ${
+                          sec.isThin
+                            ? "bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300"
+                            : "bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-300"
+                        }`}
+                      >
+                        {sec.heading}: <strong>{Number(sec.wordCount || 0).toLocaleString("fa-IR")}</strong> کلمه
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="space-y-3 border-t border-slate-100 dark:border-slate-800 pt-4 text-xs">
                 {(previewArticle.payload?.content || []).map((b: any, idx: number) => (
                   <div key={idx} className="leading-relaxed">
@@ -903,12 +948,41 @@ export function JobsAndReportsModule({
                       <h4 className="text-sm font-black text-indigo-700 dark:text-indigo-300 mt-2">
                         {typeof b.value === "string" ? b.value : b.value?.text}
                       </h4>
+                    ) : b.type === "image" ? (
+                      <figure className="my-2 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 p-2 space-y-1.5">
+                        {(() => {
+                          const imgUrl = typeof b.value === "string" ? b.value : b.value?.url || "";
+                          const imgAlt = typeof b.value === "object" ? b.value?.alt || previewArticle.title : previewArticle.title;
+                          const imgCaption = typeof b.value === "object" ? b.value?.caption || "" : "";
+                          return (
+                            <>
+                              {imgUrl && (
+                                <img
+                                  src={imgUrl}
+                                  alt={imgAlt}
+                                  className="w-full max-h-72 object-cover rounded-lg"
+                                  loading="lazy"
+                                />
+                              )}
+                              {(imgCaption || imgAlt) && (
+                                <figcaption className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
+                                  {imgCaption || imgAlt}
+                                </figcaption>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </figure>
                     ) : b.type === "list" ? (
                       <ul className="list-disc list-inside space-y-1">
                         {(b.value?.items || []).map((it: string, k: number) => (
                           <li key={k}>{it}</li>
                         ))}
                       </ul>
+                    ) : b.type === "callout" || b.type === "quote" ? (
+                      <blockquote className="p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border-r-4 border-indigo-500 text-slate-700 dark:text-slate-200">
+                        {typeof b.value === "string" ? b.value : b.value?.text || JSON.stringify(b.value)}
+                      </blockquote>
                     ) : (
                       <p className="text-slate-700 dark:text-slate-300">
                         {typeof b.value === "string" ? b.value : b.value?.text || JSON.stringify(b.value)}
@@ -1495,10 +1569,16 @@ export function JobsAndReportsModule({
                           </span>
                         )}
                         {needsImageRetry && (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800 inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
                             {j.imageStatus === "failed" || j.imageStatus === "not_found"
-                              ? "خطای تصویر شاخص"
-                              : "بدون تصویر شاخص"}
+                              ? "هشدار: خطای تصویر شاخص"
+                              : "هشدار: مقاله بدون تصویر"}
+                          </span>
+                        )}
+                        {Number(j.inlineImagesCount || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 tabular-nums">
+                            {Number(j.inlineImagesCount).toLocaleString("fa-IR")} تصویر داخلی
                           </span>
                         )}
                         {j.status === "paused" && j.pause_reason === "manual" && (
@@ -1522,6 +1602,7 @@ export function JobsAndReportsModule({
                         دسته: {j.category_name || "خودکار"} · مرحله فعلی: {j.current_stage || "—"}
                         {activeExecLabel && !j.isStalled ? ` · اجرا: ${activeExecLabel}` : ""} · کیفیت:{" "}
                         {j.quality_score !== null && j.quality_score !== undefined ? `${j.quality_score}/100` : "—"}
+                        {j.word_count ? ` · ${Number(j.word_count).toLocaleString("fa-IR")} کلمه` : ""}
                         {j.dentalfy_post_id ? ` · شناسه دنتالفای: ${j.dentalfy_post_id}` : ""}
                         {j.remote_post_status ? ` (${j.remote_post_status})` : ""} ·{" "}
                         {j.created_at ? new Date(j.created_at).toLocaleString("fa-IR") : ""}
@@ -1536,9 +1617,9 @@ export function JobsAndReportsModule({
                           اجرای این مرحله بدون ضربان قلب فعال متوقف شده است (Lease منقضی). ({j.stalledReason})
                         </p>
                       )}
-                      {needsImageRetry && j.imageError && !j.error_summary && (
+                      {needsImageRetry && (j.imageError || (j.mediaPreflight && !j.mediaPreflight.canUpload)) && !j.error_summary && (
                         <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                          تصویر شاخص: {j.imageError}
+                          تصویر شاخص: {j.imageError || j.mediaPreflight?.message}
                         </p>
                       )}
                       {j.error_summary && (
@@ -1576,7 +1657,7 @@ export function JobsAndReportsModule({
                           className="px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <ImageIcon className="w-3.5 h-3.5" />
-                          {isRetryingRowImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر شاخص"}
+                          {isRetryingRowImg ? "در حال اصلاح تصویر..." : "تلاش مجدد تصویر"}
                         </button>
                       )}
                       {canVerifySubmission && (
@@ -1813,6 +1894,8 @@ export function JobsAndReportsModule({
 
               {(selectedJobDetail.job?.imageWorkflow ||
                 selectedJobDetail.job?.dentalfy_post_id ||
+                selectedJobDetail.job?.imageDiagnostics?.length > 0 ||
+                selectedJobDetail.job?.mediaPreflight ||
                 !selectedJobDetail.job?.coverImage) &&
                 (() => {
                   const iw = selectedJobDetail.job?.imageWorkflow;
@@ -1820,13 +1903,25 @@ export function JobsAndReportsModule({
                   const hasAttachedImage = Boolean(attachedCover);
                   const isRetryingDetailImg = busy === `retry-img-${selectedJobDetail.job.id}`;
                   const iwStatus = iw?.status || (hasAttachedImage ? "uploaded" : "missing");
+                  const detailPreflight = selectedJobDetail.job?.mediaPreflight || iw?.preflight || null;
+                  const providerDiagnostics: any[] = Array.isArray(selectedJobDetail.job?.imageDiagnostics)
+                    ? selectedJobDetail.job.imageDiagnostics
+                    : Array.isArray(iw?.providerDiagnostics)
+                    ? iw.providerDiagnostics
+                    : [];
+                  const inlineCount = Number(selectedJobDetail.job?.inlineImagesCount || 0);
                   return (
-                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                          <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                          وضعیت تصویر شاخص مقاله
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                            <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                            وضعیت تصویر شاخص و تصاویر داخل متن
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 text-[10px] font-bold tabular-nums">
+                            تصاویر داخلی: {inlineCount.toLocaleString("fa-IR")}
+                          </span>
+                        </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -1834,7 +1929,7 @@ export function JobsAndReportsModule({
                                 ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
                                 : iwStatus === "disabled" && !selectedJobDetail.job?.dentalfy_post_id
                                 ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                                : "bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                                : "bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-300"
                             }`}
                           >
                             {hasAttachedImage
@@ -1848,7 +1943,7 @@ export function JobsAndReportsModule({
                               : iwStatus === "not_found"
                               ? "تصویر مناسب یافت نشد"
                               : iwStatus === "missing"
-                              ? "بدون تصویر شاخص"
+                              ? "هشدار: بدون تصویر شاخص"
                               : "خطا در تهیه/آپلود تصویر"}
                           </span>
                           <button
@@ -1870,10 +1965,30 @@ export function JobsAndReportsModule({
                               ? "در حال پردازش..."
                               : hasAttachedImage
                               ? "جایگزینی تصویر شاخص"
-                              : "تلاش مجدد تصویر شاخص"}
+                              : "تلاش مجدد تصویر"}
                           </button>
                         </div>
                       </div>
+
+                      {detailPreflight && !detailPreflight.canUpload && (
+                        <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-rose-800 dark:text-rose-200">
+                          <div>
+                            <p className="font-bold">پیش‌نیاز آپلود رسانه فعال نیست:</p>
+                            <p>{detailPreflight.message}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedJobDetail(null);
+                              onNavigateTab("author_connection");
+                            }}
+                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold shrink-0 cursor-pointer"
+                          >
+                            تنظیم حساب نویسنده
+                          </button>
+                        </div>
+                      )}
+
                       {iw && (
                         <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
                           {iw.selectedProvider && <span>منبع: {iw.selectedProvider}</span>}
@@ -1892,6 +2007,11 @@ export function JobsAndReportsModule({
                               media_id: {iw.dentalfyMediaId}
                             </span>
                           )}
+                          {typeof iw.visionChecked === "boolean" && (
+                            <span>
+                              بررسی بینایی AI: {iw.visionChecked ? (iw.visionAccepted ? "تاییدشد" : "ردشد") : "انجام‌نشد"}
+                            </span>
+                          )}
                         </div>
                       )}
                       {(attachedCover || iw?.dentalfyUrl) && (
@@ -1902,9 +2022,93 @@ export function JobsAndReportsModule({
                       {iw?.errorMessage && !hasAttachedImage && (
                         <p className="text-[11px] text-amber-800 dark:text-amber-300">{iw.errorMessage}</p>
                       )}
+
+                      {providerDiagnostics.length > 0 && (
+                        <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
+                          <p className="text-[11px] font-black text-slate-700 dark:text-slate-200">
+                            گزارش عیب‌یابی منابع تصویر ({providerDiagnostics.length.toLocaleString("fa-IR")} منبع):
+                          </p>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {providerDiagnostics.map((pd: any, pIdx: number) => (
+                              <div
+                                key={`${pd.provider}-${pIdx}`}
+                                className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-1 text-[11px]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span dir="ltr" className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                                    {pd.provider}
+                                  </span>
+                                  <span className="tabular-nums text-[10px] text-slate-500">
+                                    کاندیدا: {Number(pd.candidatesFound || 0)} · رد: {Number(pd.rejectedCount || 0)} · موفق:{" "}
+                                    {Number(pd.succeededCount || 0)}
+                                  </span>
+                                </div>
+                                {Array.isArray(pd.queriesUsed) && pd.queriesUsed.length > 0 && (
+                                  <p dir="ltr" className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400 break-all">
+                                    queries: {pd.queriesUsed.join(", ")}
+                                  </p>
+                                )}
+                                {Array.isArray(pd.rejectionReasons) && pd.rejectionReasons.length > 0 && (
+                                  <p className="text-[10px] text-amber-700 dark:text-amber-300">
+                                    علت رد: {pd.rejectionReasons.slice(0, 3).join(" | ")}
+                                  </p>
+                                )}
+                                {Array.isArray(pd.downloadErrors) && pd.downloadErrors.length > 0 && (
+                                  <p className="text-[10px] text-rose-600 dark:text-rose-400">
+                                    خطای دانلود: {pd.downloadErrors.slice(0, 2).join(" | ")}
+                                  </p>
+                                )}
+                                {Array.isArray(pd.uploadErrors) && pd.uploadErrors.length > 0 && (
+                                  <p className="text-[10px] text-rose-600 dark:text-rose-400">
+                                    خطای آپلود: {pd.uploadErrors.slice(0, 2).join(" | ")}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
+
+              {(() => {
+                const secCounts: any[] = Array.isArray(selectedJobDetail.job?.sectionWordCounts)
+                  ? selectedJobDetail.job.sectionWordCounts
+                  : [];
+                if (secCounts.length === 0) return null;
+                return (
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-slate-800 dark:text-slate-100">
+                        تعداد کلمات هر بخش مقاله (H2)
+                      </span>
+                      {selectedJobDetail.job?.word_count && (
+                        <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                          مجموع کل: {Number(selectedJobDetail.job.word_count).toLocaleString("fa-IR")} کلمه
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                      {secCounts.map((sec: any, idx: number) => (
+                        <div
+                          key={idx}
+                          className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                            sec.isThin
+                              ? "bg-amber-50/70 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200"
+                              : "bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-300"
+                          }`}
+                        >
+                          <span className="truncate font-bold">{sec.heading}</span>
+                          <span className="tabular-nums shrink-0">
+                            {Number(sec.wordCount || 0).toLocaleString("fa-IR")} / {Number(sec.minRecommendedWords || 0).toLocaleString("fa-IR")} کلمه
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {selectedJobDetail.qualityReport && (
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">

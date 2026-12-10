@@ -1,16 +1,49 @@
 import { sanitizeUntrustedResearchText } from "../security/crypto.ts";
 import type { VerifiedReference } from "../types.ts";
 
+export const ABSTRACT_SNIPPET_MAX_CHARS = 2500;
+export const FULL_TEXT_EXCERPT_MAX_CHARS = 2500;
+export const MAX_RESEARCH_REFERENCES = 12;
+
+export interface SectionEvidencePacket {
+  sectionIndex: number;
+  heading: string;
+  referenceIndices: number[];
+  references: Array<VerifiedReference & { refIndex: number }>;
+  formattedEvidence: string;
+}
+
 export interface ResearchQueryResult {
   query: string;
+  subQueries?: string[];
   references: VerifiedReference[];
+  sectionEvidencePackets?: SectionEvidencePacket[];
   sourcesQueried: string[];
   sourcesUnavailable: string[];
   hasConflictingEvidence: boolean;
   conflictSummary: string;
 }
 
-function scoreStudyEvidenceRank(studyType: string, title: string, yearStr: string): number {
+function decodeXmlEntities(input: string): string {
+  return String(input || "")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)));
+}
+
+function stripXmlTags(input: string): string {
+  return decodeXmlEntities(input)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function scoreStudyEvidenceRank(studyType: string, title: string, yearStr: string, hasFullAbstract = false): number {
   const lower = `${studyType} ${title}`.toLowerCase();
   let score = 40;
   if (lower.includes("guideline") || lower.includes("consensus") || lower.includes("practice guideline")) score = 95;
@@ -23,14 +56,16 @@ function scoreStudyEvidenceRank(studyType: string, title: string, yearStr: strin
   if (Number.isFinite(year) && year >= 2020) score += 5;
   else if (Number.isFinite(year) && year < 2010) score -= 10;
 
+  if (hasFullAbstract) score += 3;
+
   return Math.max(10, Math.min(100, score));
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 12000): Promise<any> {
+async function fetchJsonWithTimeout(url: string, timeoutMs = 12000, fetchFn: typeof fetch = fetch): Promise<any> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await fetchFn(url, {
       method: "GET",
       headers: {
         Accept: "application/json",
@@ -45,55 +80,219 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 12000): Promise<any
   }
 }
 
-export async function searchPubMed(query: string, limit = 5): Promise<VerifiedReference[]> {
+async function fetchTextWithTimeout(url: string, timeoutMs = 12000, fetchFn: typeof fetch = fetch): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  try {
+    const res = await fetchFn(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/xml, text/xml, text/plain;q=0.9",
+        "User-Agent": "DentalfyEditorialResearchBot/1.0 (https://dentalfy.ir)",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface ParsedPubMedArticleXml {
+  pmid: string;
+  title?: string;
+  authors?: string;
+  journal?: string;
+  year?: string;
+  doi?: string;
+  pmcid?: string;
+  studyType?: string;
+  abstractSnippet?: string;
+}
+
+/**
+ * Zero-dependency XML parser for NCBI PubMed efetch.fcgi (`retmode=xml`) responses.
+ * Extracts full structured abstracts, DOI, PMCID, authors, journal, year, and publication types.
+ */
+export function parsePubMedEfetchXml(xmlText: string): Record<string, ParsedPubMedArticleXml> {
+  const parsed: Record<string, ParsedPubMedArticleXml> = {};
+  if (!xmlText || !/<PubmedArticle\b/i.test(xmlText)) return parsed;
+
+  const articleBlocks = xmlText.match(/<PubmedArticle\b[\s\S]*?<\/PubmedArticle>/gi) || [];
+  for (const block of articleBlocks) {
+    const pmidMatch = /<MedlineCitation[^>]*>[\s\S]*?<PMID[^>]*>(\d+)<\/PMID>/i.exec(block);
+    const pmid = pmidMatch ? pmidMatch[1].trim() : "";
+    if (!pmid) continue;
+
+    const titleMatch = /<ArticleTitle[^>]*>([\s\S]*?)<\/ArticleTitle>/i.exec(block);
+    const title = titleMatch ? sanitizeUntrustedResearchText(stripXmlTags(titleMatch[1]), 320) : undefined;
+
+    const journalMatch = /<Journal>[\s\S]*?<Title[^>]*>([\s\S]*?)<\/Title>/i.exec(block);
+    const journal = journalMatch ? sanitizeUntrustedResearchText(stripXmlTags(journalMatch[1]), 160) : undefined;
+
+    const yearMatch =
+      /<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/i.exec(block) ||
+      /<PubDate>[\s\S]*?<MedlineDate[^>]*>[^<]*?\b((?:19|20)\d{2})\b/i.exec(block);
+    const year = yearMatch ? yearMatch[1] : undefined;
+
+    const doiMatch = /<ArticleId\s+IdType=["']doi["'][^>]*>([\s\S]*?)<\/ArticleId>/i.exec(block);
+    const doi = doiMatch ? stripXmlTags(doiMatch[1]) : undefined;
+
+    const pmcMatch = /<ArticleId\s+IdType=["']pmc["'][^>]*>([\s\S]*?)<\/ArticleId>/i.exec(block);
+    const pmcid = pmcMatch ? stripXmlTags(pmcMatch[1]) : undefined;
+
+    const pubTypeMatches = Array.from(block.matchAll(/<PublicationType[^>]*>([\s\S]*?)<\/PublicationType>/gi));
+    const pubTypes = pubTypeMatches.map((m) => stripXmlTags(m[1])).filter(Boolean);
+    const studyType =
+      pubTypes.find((t) => /guideline|meta-analysis|systematic review|randomized controlled trial|clinical trial/i.test(t)) ||
+      pubTypes[0];
+
+    const authorMatches = Array.from(block.matchAll(/<Author\b[\s\S]*?<\/Author>/gi));
+    const authorNames = authorMatches
+      .slice(0, 3)
+      .map((m) => {
+        const last = /<LastName>([\s\S]*?)<\/LastName>/i.exec(m[0])?.[1] || "";
+        const init = /<Initials>([\s\S]*?)<\/Initials>/i.exec(m[0])?.[1] || "";
+        const coll = /<CollectiveName>([\s\S]*?)<\/CollectiveName>/i.exec(m[0])?.[1] || "";
+        return coll ? stripXmlTags(coll) : `${stripXmlTags(last)} ${stripXmlTags(init)}`.trim();
+      })
+      .filter(Boolean);
+    const authors =
+      authorNames.length > 0
+        ? sanitizeUntrustedResearchText(`${authorNames.join(", ")}${authorMatches.length > 3 ? " et al." : ""}`, 180)
+        : undefined;
+
+    const abstractParts: string[] = [];
+    const absSectionMatches = Array.from(block.matchAll(/<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/gi));
+    for (const m of absSectionMatches) {
+      const attrs = m[1] || "";
+      const labelMatch = /\bLabel=["']([^"']+)["']/i.exec(attrs);
+      const label = labelMatch ? decodeXmlEntities(labelMatch[1]).trim() : "";
+      const body = stripXmlTags(m[2] || "");
+      if (!body) continue;
+      abstractParts.push(label ? `${label}: ${body}` : body);
+    }
+    const abstractRaw = abstractParts.join(" ");
+    const abstractSnippet = abstractRaw
+      ? sanitizeUntrustedResearchText(abstractRaw, ABSTRACT_SNIPPET_MAX_CHARS)
+      : undefined;
+
+    parsed[pmid] = {
+      pmid,
+      title,
+      authors,
+      journal,
+      year,
+      doi,
+      pmcid,
+      studyType,
+      abstractSnippet,
+    };
+  }
+  return parsed;
+}
+
+export async function fetchEuropePmcFullTextExcerpt(
+  pmcid: string,
+  options?: { fetchFn?: typeof fetch; maxChars?: number }
+): Promise<string | undefined> {
+  const cleanPmcid = String(pmcid || "").trim().toUpperCase();
+  if (!/^PMC\d+$/.test(cleanPmcid)) return undefined;
+  try {
+    const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/${encodeURIComponent(cleanPmcid)}/fullTextXML`;
+    const xml = await fetchTextWithTimeout(url, 10000, options?.fetchFn || fetch);
+    if (!xml || !/<(?:article|body|sec|p)\b/i.test(xml)) return undefined;
+
+    const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(xml);
+    const targetXml = (bodyMatch ? bodyMatch[1] : xml)
+      .replace(/<ref-list\b[\s\S]*?<\/ref-list>/gi, " ")
+      .replace(/<table-wrap\b[\s\S]*?<\/table-wrap>/gi, " ")
+      .replace(/<fig\b[\s\S]*?<\/fig>/gi, " ");
+    const stripped = stripXmlTags(targetXml);
+    if (!stripped || stripped.length < 60) return undefined;
+    return sanitizeUntrustedResearchText(stripped, options?.maxChars ?? FULL_TEXT_EXCERPT_MAX_CHARS);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function searchPubMed(
+  query: string,
+  limit = 6,
+  options?: { fetchFn?: typeof fetch }
+): Promise<VerifiedReference[]> {
+  const fetchFn = options?.fetchFn || fetch;
   const term = encodeURIComponent(`${query} AND (dentistry[MeSH Terms] OR dental[Title/Abstract])`);
   const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${term}&retmax=${limit}&sort=relevance&retmode=json`;
-  const searchData = await fetchJsonWithTimeout(searchUrl);
+  const searchData = await fetchJsonWithTimeout(searchUrl, 12000, fetchFn);
   const ids: string[] = searchData?.esearchresult?.idlist || [];
   if (ids.length === 0) return [];
 
   const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${ids.join(",")}&retmode=json`;
-  const summaryData = await fetchJsonWithTimeout(summaryUrl);
+  const efetchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${ids.join(",")}&retmode=xml`;
+
+  const [summaryData, efetchXml] = await Promise.all([
+    fetchJsonWithTimeout(summaryUrl, 12000, fetchFn),
+    fetchTextWithTimeout(efetchUrl, 12000, fetchFn).catch(() => ""),
+  ]);
   const resultObj = summaryData?.result || {};
+  const parsedXmlByPmid = parsePubMedEfetchXml(efetchXml);
 
   const refs: VerifiedReference[] = [];
   for (const pmid of ids) {
     const item = resultObj[pmid];
-    if (!item || !item.title) continue;
-    const authorsList: string[] = Array.isArray(item.authors)
+    const xmlMeta = parsedXmlByPmid[pmid];
+    if ((!item || !item.title) && !xmlMeta?.title) continue;
+
+    const authorsList: string[] = Array.isArray(item?.authors)
       ? item.authors.slice(0, 3).map((a: any) => a?.name || "").filter(Boolean)
       : [];
-    const authors = authorsList.length > 0 ? `${authorsList.join(", ")}${item.authors?.length > 3 ? " et al." : ""}` : "PubMed Indexed Authors";
-    const pubDate = String(item.pubdate || "");
+    const authors =
+      xmlMeta?.authors ||
+      (authorsList.length > 0
+        ? `${authorsList.join(", ")}${item.authors?.length > 3 ? " et al." : ""}`
+        : "PubMed Indexed Authors");
+    const pubDate = String(item?.pubdate || "");
     const yearMatch = /\b(19|20)\d{2}\b/.exec(pubDate);
-    const year = yearMatch ? yearMatch[0] : "";
-    const articleIds: Array<{ idtype?: string; value?: string }> = Array.isArray(item.articleids) ? item.articleids : [];
-    const doi = articleIds.find((a) => a.idtype === "doi")?.value || undefined;
-    const pubTypes: string[] = Array.isArray(item.pubtype) ? item.pubtype : [];
-    const studyType = pubTypes[0] || "Peer-Reviewed Study";
-    const cleanTitle = sanitizeUntrustedResearchText(String(item.title), 300);
+    const year = xmlMeta?.year || (yearMatch ? yearMatch[0] : "");
+    const articleIds: Array<{ idtype?: string; value?: string }> = Array.isArray(item?.articleids) ? item.articleids : [];
+    const doi = xmlMeta?.doi || articleIds.find((a) => a.idtype === "doi")?.value || undefined;
+    const pmcid = xmlMeta?.pmcid || articleIds.find((a) => a.idtype === "pmc")?.value || undefined;
+    const pubTypes: string[] = Array.isArray(item?.pubtype) ? item.pubtype : [];
+    const studyType = xmlMeta?.studyType || pubTypes[0] || "Peer-Reviewed Study";
+    const cleanTitle = xmlMeta?.title || sanitizeUntrustedResearchText(String(item.title), 300);
+    const abstractSnippet = xmlMeta?.abstractSnippet;
 
     refs.push({
       title: cleanTitle,
       authors: sanitizeUntrustedResearchText(authors, 180),
-      journal: sanitizeUntrustedResearchText(String(item.fulljournalname || item.source || "PubMed"), 160),
+      journal: sanitizeUntrustedResearchText(xmlMeta?.journal || String(item?.fulljournalname || item?.source || "PubMed"), 160),
       year,
       doi,
       pmid,
+      pmcid,
+      isOpenAccess: Boolean(pmcid),
       url: `https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(pmid)}/`,
       sourceProvider: "pubmed",
       studyType,
-      evidenceRank: scoreStudyEvidenceRank(studyType, cleanTitle, year),
+      evidenceRank: scoreStudyEvidenceRank(studyType, cleanTitle, year, Boolean(abstractSnippet)),
       verified: true,
+      ...(abstractSnippet ? { abstractSnippet } : {}),
     });
   }
   return refs;
 }
 
-export async function searchEuropePmc(query: string, limit = 5): Promise<VerifiedReference[]> {
+export async function searchEuropePmc(
+  query: string,
+  limit = 6,
+  options?: { fetchFn?: typeof fetch }
+): Promise<VerifiedReference[]> {
+  const fetchFn = options?.fetchFn || fetch;
   const q = encodeURIComponent(`${query} AND (dental OR dentistry)`);
   const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${q}&format=json&resultType=core&pageSize=${limit}`;
-  const data = await fetchJsonWithTimeout(url);
+  const data = await fetchJsonWithTimeout(url, 12000, fetchFn);
   const list: Array<Record<string, any>> = data?.resultList?.result || [];
   const refs: VerifiedReference[] = [];
 
@@ -101,11 +300,16 @@ export async function searchEuropePmc(query: string, limit = 5): Promise<Verifie
     if (!item.title) continue;
     const year = String(item.pubYear || "");
     const pmid = item.pmid ? String(item.pmid) : undefined;
+    const pmcid = item.pmcid ? String(item.pmcid) : undefined;
+    const isOpenAccess = item.isOpenAccess === "Y" || item.isOpenAccess === true;
     const doi = item.doi ? String(item.doi) : undefined;
     const studyType = Array.isArray(item.pubTypeList?.pubType)
       ? String(item.pubTypeList.pubType[0] || "Journal Article")
       : "Journal Article";
     const cleanTitle = sanitizeUntrustedResearchText(String(item.title), 300);
+    const abstractSnippet = item.abstractText
+      ? sanitizeUntrustedResearchText(String(item.abstractText), ABSTRACT_SNIPPET_MAX_CHARS)
+      : undefined;
 
     refs.push({
       title: cleanTitle,
@@ -114,6 +318,8 @@ export async function searchEuropePmc(query: string, limit = 5): Promise<Verifie
       year,
       doi,
       pmid,
+      pmcid,
+      isOpenAccess,
       url: doi
         ? `https://doi.org/${encodeURIComponent(doi)}`
         : pmid
@@ -121,18 +327,23 @@ export async function searchEuropePmc(query: string, limit = 5): Promise<Verifie
           : `https://europepmc.org/article/MED/${encodeURIComponent(String(item.id || ""))}`,
       sourceProvider: "europe_pmc",
       studyType,
-      evidenceRank: scoreStudyEvidenceRank(studyType, cleanTitle, year),
+      evidenceRank: scoreStudyEvidenceRank(studyType, cleanTitle, year, Boolean(abstractSnippet)),
       verified: true,
-      abstractSnippet: item.abstractText ? sanitizeUntrustedResearchText(String(item.abstractText), 700) : undefined,
+      abstractSnippet,
     });
   }
   return refs;
 }
 
-export async function searchCrossref(query: string, limit = 4): Promise<VerifiedReference[]> {
+export async function searchCrossref(
+  query: string,
+  limit = 5,
+  options?: { fetchFn?: typeof fetch }
+): Promise<VerifiedReference[]> {
+  const fetchFn = options?.fetchFn || fetch;
   const q = encodeURIComponent(`${query} dental dentistry`);
-  const url = `https://api.crossref.org/works?query=${q}&rows=${limit}&select=DOI,title,author,container-title,published,type`;
-  const data = await fetchJsonWithTimeout(url);
+  const url = `https://api.crossref.org/works?query=${q}&rows=${limit}&select=DOI,title,author,container-title,published,type,abstract`;
+  const data = await fetchJsonWithTimeout(url, 12000, fetchFn);
   const items: Array<Record<string, any>> = data?.message?.items || [];
   const refs: VerifiedReference[] = [];
 
@@ -146,6 +357,9 @@ export async function searchCrossref(query: string, limit = 4): Promise<Verified
     const year = Array.isArray(yearParts) && yearParts[0] ? String(yearParts[0]) : "";
     const journal = Array.isArray(item["container-title"]) ? String(item["container-title"][0] || "") : "";
     const cleanTitle = sanitizeUntrustedResearchText(title, 300);
+    const abstractSnippet = item.abstract
+      ? sanitizeUntrustedResearchText(stripXmlTags(String(item.abstract)), ABSTRACT_SNIPPET_MAX_CHARS)
+      : undefined;
 
     refs.push({
       title: cleanTitle,
@@ -156,17 +370,23 @@ export async function searchCrossref(query: string, limit = 4): Promise<Verified
       url: `https://doi.org/${encodeURIComponent(String(item.DOI))}`,
       sourceProvider: "crossref",
       studyType: String(item.type || "journal-article"),
-      evidenceRank: scoreStudyEvidenceRank(String(item.type || ""), cleanTitle, year),
+      evidenceRank: scoreStudyEvidenceRank(String(item.type || ""), cleanTitle, year, Boolean(abstractSnippet)),
       verified: true,
+      ...(abstractSnippet ? { abstractSnippet } : {}),
     });
   }
   return refs;
 }
 
-export async function searchOpenAlex(query: string, limit = 4): Promise<VerifiedReference[]> {
+export async function searchOpenAlex(
+  query: string,
+  limit = 5,
+  options?: { fetchFn?: typeof fetch }
+): Promise<VerifiedReference[]> {
+  const fetchFn = options?.fetchFn || fetch;
   const q = encodeURIComponent(`${query} dentistry`);
   const url = `https://api.openalex.org/works?search=${q}&per-page=${limit}&sort=cited_by_count:desc`;
-  const data = await fetchJsonWithTimeout(url);
+  const data = await fetchJsonWithTimeout(url, 12000, fetchFn);
   const items: Array<Record<string, any>> = data?.results || [];
   const refs: VerifiedReference[] = [];
 
@@ -241,9 +461,112 @@ export async function verifyCitationIdentifier(params: {
   return { verified: false, error: "Neither DOI nor PMID supplied" };
 }
 
+export function buildResearchSubQueries(baseQuery: string, extraSubQueries?: string[]): string[] {
+  const cleanBase = String(baseQuery || "").trim();
+  const candidates: string[] = [];
+  if (cleanBase) candidates.push(cleanBase);
+  if (Array.isArray(extraSubQueries)) {
+    for (const q of extraSubQueries) {
+      const trimmed = String(q || "").trim();
+      if (trimmed) candidates.push(trimmed);
+    }
+  } else if (cleanBase) {
+    candidates.push(
+      `${cleanBase} clinical protocol technique outcomes`,
+      `${cleanBase} complications failure systematic review`
+    );
+  }
+  const seen = new Set<string>();
+  const uniq: string[] = [];
+  for (const c of candidates) {
+    const key = c.toLowerCase().replace(/\s+/g, " ");
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniq.push(c);
+    }
+  }
+  return uniq.slice(0, 3);
+}
+
 /**
- * Queries real public scientific literature APIs in parallel and merges/deduplicates
- * verified references ranked by clinical evidence quality.
+ * Builds focused per-section evidence packets mapping outline sections to verified references
+ * (including full abstracts and Europe PMC open-access full-text excerpts).
+ */
+export function buildSectionEvidencePackets(
+  sections: Array<{
+    heading: string;
+    subheadings?: string[];
+    keyPoints?: string[];
+    subQuestions?: string[];
+    requiredSpecifics?: string[];
+    referenceIndices?: number[];
+  }>,
+  references: VerifiedReference[]
+): SectionEvidencePacket[] {
+  if (!Array.isArray(sections) || sections.length === 0 || !Array.isArray(references) || references.length === 0) {
+    return [];
+  }
+
+  return sections.map((sec, sectionIndex) => {
+    const explicitIndices = Array.isArray(sec.referenceIndices)
+      ? sec.referenceIndices
+          .map((idx) => Number(idx))
+          .filter((idx) => Number.isInteger(idx) && idx >= 1 && idx <= references.length)
+      : [];
+
+    let chosenIndices = Array.from(new Set(explicitIndices));
+    if (chosenIndices.length === 0) {
+      // Keyword overlap ranking fallback across title + abstractSnippet
+      const sectionCorpus = [
+        sec.heading,
+        ...(sec.subheadings || []),
+        ...(sec.keyPoints || []),
+        ...(sec.subQuestions || []),
+        ...(sec.requiredSpecifics || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      const tokens = sectionCorpus.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+      const scored = references
+        .map((r, idx) => {
+          const refText = `${r.title} ${r.abstractSnippet || ""} ${r.studyType}`.toLowerCase();
+          const overlap = tokens.reduce((acc, tk) => (refText.includes(tk) ? acc + 1 : acc), 0);
+          return { refIndex: idx + 1, score: overlap * 10 + r.evidenceRank / 20 };
+        })
+        .sort((a, b) => b.score - a.score);
+      chosenIndices = scored.slice(0, Math.min(4, references.length)).map((s) => s.refIndex);
+    }
+
+    const packetRefs = chosenIndices.map((refIndex) => ({
+      ...references[refIndex - 1],
+      refIndex,
+    }));
+
+    const formattedEvidence = packetRefs
+      .map((r) => {
+        const parts = [
+          `[${r.refIndex}] ${r.title} (${r.authors}, ${r.journal}, ${r.year}) DOI:${r.doi || "N/A"} PMID:${r.pmid || "N/A"} Type:${r.studyType}`,
+        ];
+        if (r.abstractSnippet) parts.push(`Abstract: ${r.abstractSnippet}`);
+        if (r.fullTextExcerpt) parts.push(`OpenAccess FullText Excerpt: ${r.fullTextExcerpt}`);
+        return parts.join("\n");
+      })
+      .join("\n\n");
+
+    return {
+      sectionIndex,
+      heading: sec.heading,
+      referenceIndices: chosenIndices,
+      references: packetRefs,
+      formattedEvidence,
+    };
+  });
+}
+
+/**
+ * Queries real public scientific literature APIs across subtopics in parallel,
+ * fetches PubMed XML abstracts & Europe PMC OA full-text excerpts (within CF subrequest limits),
+ * and merges/deduplicates up to 12 verified references ranked by clinical evidence quality.
  */
 export async function gatherVerifiedDentalResearch(
   englishResearchQuery: string,
@@ -254,60 +577,116 @@ export async function gatherVerifiedDentalResearch(
       crossref?: typeof searchCrossref;
       openalex?: typeof searchOpenAlex;
     };
+    subQueries?: string[];
+    maxReferences?: number;
+    fetchFn?: typeof fetch;
+    enableOaFullText?: boolean;
   }
 ): Promise<ResearchQueryResult> {
-  const pm = options?.providers?.pubmed || searchPubMed;
-  const epmc = options?.providers?.europePmc || searchEuropePmc;
-  const cr = options?.providers?.crossref || searchCrossref;
-  const oa = options?.providers?.openalex || searchOpenAlex;
+  const fetchFn = options?.fetchFn || fetch;
+  const pm = options?.providers?.pubmed || ((q: string, l?: number) => searchPubMed(q, l, { fetchFn }));
+  const epmc = options?.providers?.europePmc || ((q: string, l?: number) => searchEuropePmc(q, l, { fetchFn }));
+  const cr = options?.providers?.crossref || ((q: string, l?: number) => searchCrossref(q, l, { fetchFn }));
+  const oa = options?.providers?.openalex || ((q: string, l?: number) => searchOpenAlex(q, l, { fetchFn }));
+
+  const hasCustomOverrides = Boolean(options?.providers);
+  const queriesToRun =
+    options?.subQueries !== undefined
+      ? buildResearchSubQueries(englishResearchQuery, options.subQueries)
+      : hasCustomOverrides
+      ? [englishResearchQuery]
+      : buildResearchSubQueries(englishResearchQuery);
 
   const sourcesQueried = ["PubMed", "Europe PMC", "Crossref", "OpenAlex"];
-  const sourcesUnavailable: string[] = [];
-
-  const results = await Promise.allSettled([
-    pm(englishResearchQuery, 4),
-    epmc(englishResearchQuery, 4),
-    cr(englishResearchQuery, 3),
-    oa(englishResearchQuery, 3),
-  ]);
-
+  const unavailableSet = new Set<string>();
   const combined: VerifiedReference[] = [];
-  results.forEach((res, idx) => {
-    if (res.status === "fulfilled") {
-      combined.push(...res.value);
-    } else {
-      sourcesUnavailable.push(sourcesQueried[idx]);
-    }
-  });
 
-  // Deduplicate by DOI, PMID, or normalized title
+  for (let qIdx = 0; qIdx < queriesToRun.length; qIdx++) {
+    const q = queriesToRun[qIdx];
+    const perQueryLimit = qIdx === 0 ? 6 : 4;
+    const tasks: Array<{ name: string; run: Promise<VerifiedReference[]> }> = [
+      { name: "PubMed", run: pm(q, perQueryLimit) },
+      { name: "Europe PMC", run: epmc(q, perQueryLimit) },
+    ];
+    // Keep Crossref & OpenAlex focused on primary + second subquery to respect Cloudflare 50-subrequest budget
+    if (qIdx === 0 || qIdx === 1) {
+      tasks.push({ name: "Crossref", run: cr(q, qIdx === 0 ? 5 : 3) });
+      tasks.push({ name: "OpenAlex", run: oa(q, qIdx === 0 ? 5 : 3) });
+    }
+    const settled = await Promise.allSettled(tasks.map((t) => t.run));
+    settled.forEach((res, idx) => {
+      if (res.status === "fulfilled") {
+        combined.push(...res.value);
+      } else {
+        unavailableSet.add(tasks[idx].name);
+      }
+    });
+  }
+
+  // Deduplicate by DOI, PMID, or normalized title, preferring richer abstracts/OA metadata
   const deduped = new Map<string, VerifiedReference>();
   for (const ref of combined) {
     const key = ref.doi?.toLowerCase() || ref.pmid || ref.title.toLowerCase().slice(0, 80);
     const existing = deduped.get(key);
-    if (!existing || ref.evidenceRank > existing.evidenceRank || (!existing.abstractSnippet && ref.abstractSnippet)) {
-      deduped.set(key, {
-        ...ref,
-        abstractSnippet: ref.abstractSnippet || existing?.abstractSnippet,
-      });
+    if (!existing) {
+      deduped.set(key, ref);
+      continue;
+    }
+    const preferNew =
+      (ref.abstractSnippet?.length || 0) > (existing.abstractSnippet?.length || 0) ||
+      ref.evidenceRank > existing.evidenceRank;
+    deduped.set(key, {
+      ...(preferNew ? ref : existing),
+      pmid: ref.pmid || existing.pmid,
+      pmcid: ref.pmcid || existing.pmcid,
+      doi: ref.doi || existing.doi,
+      isOpenAccess: Boolean(ref.isOpenAccess || existing.isOpenAccess),
+      abstractSnippet:
+        (ref.abstractSnippet?.length || 0) >= (existing.abstractSnippet?.length || 0)
+          ? ref.abstractSnippet || existing.abstractSnippet
+          : existing.abstractSnippet,
+      fullTextExcerpt: ref.fullTextExcerpt || existing.fullTextExcerpt,
+      evidenceRank: Math.max(ref.evidenceRank, existing.evidenceRank),
+    });
+  }
+
+  const maxRefs = Math.max(4, Math.min(16, options?.maxReferences ?? MAX_RESEARCH_REFERENCES));
+  const ranked = Array.from(deduped.values())
+    .sort((a, b) => {
+      const absBonusA = a.abstractSnippet ? 4 : 0;
+      const absBonusB = b.abstractSnippet ? 4 : 0;
+      return b.evidenceRank + absBonusB - (a.evidenceRank + absBonusA);
+    })
+    .slice(0, maxRefs);
+
+  // Fetch Europe PMC OA fullTextXML for top 2-3 OA articles (when not overridden by simple mocks)
+  const shouldFetchOa = options?.enableOaFullText ?? !hasCustomOverrides;
+  if (shouldFetchOa) {
+    const oaCandidates = ranked.filter((r) => r.pmcid && r.isOpenAccess && !r.fullTextExcerpt).slice(0, 3);
+    if (oaCandidates.length > 0) {
+      await Promise.allSettled(
+        oaCandidates.map(async (ref) => {
+          const excerpt = await fetchEuropePmcFullTextExcerpt(ref.pmcid!, { fetchFn });
+          if (excerpt) {
+            ref.fullTextExcerpt = excerpt;
+          }
+        })
+      );
     }
   }
 
-  const ranked = Array.from(deduped.values())
-    .sort((a, b) => b.evidenceRank - a.evidenceRank)
-    .slice(0, 8);
-
   const hasConflictIndicators = ranked.some((r) =>
     /controvers|conflict|uncertain|insufficient evidence|limited evidence|no significant difference/i.test(
-      `${r.title} ${r.abstractSnippet || ""}`
+      `${r.title} ${r.abstractSnippet || ""} ${r.fullTextExcerpt || ""}`
     )
   );
 
   return {
     query: englishResearchQuery,
+    subQueries: queriesToRun,
     references: ranked,
     sourcesQueried,
-    sourcesUnavailable,
+    sourcesUnavailable: Array.from(unavailableSet),
     hasConflictingEvidence: hasConflictIndicators,
     conflictSummary: hasConflictIndicators
       ? "One or more retrieved sources note mixed, uncertain, or limited clinical evidence; article must present balanced limitations."

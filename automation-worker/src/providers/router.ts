@@ -45,6 +45,19 @@ export interface RoutedExecutionResult<T = string> {
   modelId: string;
   raw: GenerateTextResponse;
   failoversCount: number;
+  preferenceMode?: "pinned" | "preferred" | "fallback" | null;
+  preferenceRank?: number | null;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
+  skippedPreferredModels?: Array<{
+    providerId: string;
+    providerName: string;
+    modelId: string;
+    preferenceMode: "pinned" | "preferred" | "fallback";
+    preferenceRank: number | null;
+    reasonCode: string;
+    reasonDetail: string;
+  }>;
 }
 
 export async function getEligibleRoutesForTask(
@@ -97,6 +110,7 @@ export async function executeWithFailover<T = string>(params: {
   skipOutputValidation?: boolean;
   adapterFactory?: AdapterFactory;
   sleepMs?: (ms: number) => Promise<void>;
+  now?: Date;
   maxTotalDurationMs?: number;
   maxCandidatesToTry?: number;
   heartbeatIntervalMs?: number;
@@ -111,6 +125,11 @@ export async function executeWithFailover<T = string>(params: {
     modelId: res.modelId,
     raw: res.raw,
     failoversCount: res.failoversCount,
+    preferenceMode: res.preferenceMode,
+    preferenceRank: res.preferenceRank,
+    fallbackUsed: res.fallbackUsed,
+    fallbackReason: res.fallbackReason,
+    skippedPreferredModels: res.skippedPreferredModels,
   };
 }
 

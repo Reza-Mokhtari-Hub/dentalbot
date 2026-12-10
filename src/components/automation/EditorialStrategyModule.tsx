@@ -218,6 +218,8 @@ export function EditorialStrategyModule({
   const [defaultSubStatus, setDefaultSubStatus] = React.useState<"pending" | "draft" | "published">("pending");
   const [autoPublishEnabled, setAutoPublishEnabled] = React.useState(false);
   const [qualityThreshold, setQualityThreshold] = React.useState(85);
+  const [minWordCountStandard, setMinWordCountStandard] = React.useState(1200);
+  const [minWordCountDeep, setMinWordCountDeep] = React.useState(2200);
   const [maxRevisionAttempts, setMaxRevisionAttempts] = React.useState(2);
   const [dedupeRejectThreshold, setDedupeRejectThreshold] = React.useState(0.82);
   const [promptReviewDays, setPromptReviewDays] = React.useState(14);
@@ -383,6 +385,8 @@ export function EditorialStrategyModule({
           : "pending"
       );
       setQualityThreshold(Number(settings.quality_threshold || 85));
+      setMinWordCountStandard(Number(settings.minWordCountStandard ?? settings.min_word_count_standard ?? 1200));
+      setMinWordCountDeep(Number(settings.minWordCountDeep ?? settings.min_word_count_deep ?? 2200));
       setMaxRevisionAttempts(Number(settings.max_revision_attempts || 2));
       setDedupeRejectThreshold(Number(settings.dedupe_reject_threshold || 0.82));
       setPromptReviewDays(Number(settings.prompt_review_interval_days || 14));
@@ -456,6 +460,8 @@ export function EditorialStrategyModule({
               autoPublishEnabled: effectiveAutoPublish,
               defaultSubmissionStatus: safeStatus,
               qualityThreshold,
+              minWordCountStandard,
+              minWordCountDeep,
               maxRevisionAttempts,
               dedupeRejectThreshold,
               promptReviewIntervalDays: promptReviewDays,
@@ -685,6 +691,36 @@ export function EditorialStrategyModule({
                 max={90}
                 value={promptReviewDays}
                 onChange={(e) => setPromptReviewDays(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="gs-minwords-std" className="text-xs font-bold block">
+                حداقل کلمات مجاز گیت کیفیت (استاندارد)
+              </label>
+              <input
+                id="gs-minwords-std"
+                type="number"
+                min={300}
+                max={5000}
+                value={minWordCountStandard}
+                onChange={(e) => setMinWordCountStandard(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="gs-minwords-deep" className="text-xs font-bold block">
+                حداقل کلمات مجاز گیت کیفیت (تفصیلی/جامع)
+              </label>
+              <input
+                id="gs-minwords-deep"
+                type="number"
+                min={600}
+                max={8000}
+                value={minWordCountDeep}
+                onChange={(e) => setMinWordCountDeep(Number(e.target.value))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>

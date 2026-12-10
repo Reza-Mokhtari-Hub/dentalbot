@@ -2,13 +2,23 @@ import React from "react";
 import {
   CheckCircle2,
   Eye,
+  Plus,
   RefreshCw,
   Save,
   Sliders,
+  Sparkles,
+  Trash2,
   Workflow,
   Zap,
 } from "lucide-react";
 import { TASK_TYPE_LABELS, autoApi } from "./automationApi";
+
+const PREFERENCE_MODE_LABELS: Record<string, string> = {
+  pinned: "تثبیت اولویت اول (Pinned)",
+  preferred: "ترجیحی (Preferred)",
+  fallback: "پشتیبان (Fallback)",
+  excluded: "مستثنی / مسدود (Excluded)",
+};
 
 export interface TaskRoutingModuleProps {
   onRefreshOverview: () => Promise<void>;
@@ -40,7 +50,27 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
   });
 
   const [candidatePlan, setCandidatePlan] = React.useState<any>(null);
+  const [autoReport, setAutoReport] = React.useState<any>(null);
+  const [overrideManual, setOverrideManual] = React.useState(false);
+  const [runBenchmarksOnAnalyze, setRunBenchmarksOnAnalyze] = React.useState(false);
+  const [taskPreferences, setTaskPreferences] = React.useState<any[]>([]);
+  const [prefDraft, setPrefDraft] = React.useState<{
+    modelKey: string;
+    preferenceMode: "pinned" | "preferred" | "fallback" | "excluded";
+    priorityRank: number;
+  }>({
+    modelKey: "",
+    preferenceMode: "preferred",
+    priorityRank: 1,
+  });
   const [busy, setBusy] = React.useState("");
+
+  const loadTaskPreferences = React.useCallback(async (taskKey: string) => {
+    const res = await autoApi(`/ai/tasks/${encodeURIComponent(taskKey)}/preferences`);
+    if (res.ok) {
+      setTaskPreferences(res.data?.preferences || []);
+    }
+  }, []);
 
   const loadData = React.useCallback(async () => {
     const [cfgRes, tasksRes, provRes, modRes] = await Promise.all([
@@ -89,8 +119,12 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
         isEnabled: Boolean(match.isEnabled),
       });
       setCandidatePlan(null);
+      if (Array.isArray(match.preferences)) {
+        setTaskPreferences(match.preferences);
+      }
     }
-  }, [tasks, selectedTaskKey]);
+    void loadTaskPreferences(selectedTaskKey);
+  }, [tasks, selectedTaskKey, loadTaskPreferences]);
 
   const weightSum =
     Number(weights.health) +
@@ -180,10 +214,122 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
     }
   };
 
+  const handleAnalyzeAutoAssign = async (measureBenchmarks = runBenchmarksOnAnalyze) => {
+    setBusy(measureBenchmarks ? "auto-benchmark" : "auto-analyze");
+    const res = await autoApi("/ai/auto-assign/analyze", {
+      method: "POST",
+      body: {
+        maxPerTask: 3,
+        overrideManual,
+        runBenchmarks: measureBenchmarks,
+      },
+    });
+    setBusy("");
+    if (res.ok && res.data?.report) {
+      setAutoReport(res.data.report);
+      const newlyMeasured = Number(res.data.report.benchmarksSummary?.newlyMeasuredCount || 0);
+      showToast(
+        measureBenchmarks
+          ? `تحلیل و بنچمارک تکمیل شد: ${newlyMeasured.toLocaleString("fa-IR")} مدل جدید سنجش و در کش D1 ذخیره شدند.`
+          : `تحلیل هوشمند تکمیل شد: ${Number(res.data.report.tasksWithRecommendations || 0).toLocaleString("fa-IR")} وظیفه دارای پیشنهاد مدل هستند.`,
+        "info"
+      );
+    } else {
+      showToast(res.error || "خطا در تحلیل تخصیص خودکار مدل‌ها", "error");
+    }
+  };
+
+  const handleApplyAutoAssign = async (taskKeys?: string[]) => {
+    setBusy(taskKeys ? `auto-apply-${taskKeys[0]}` : "auto-apply-all");
+    const res = await autoApi("/ai/auto-assign/apply", {
+      method: "POST",
+      body: { taskKeys, maxPerTask: 3, overrideManual, syncRoutes: true },
+    });
+    setBusy("");
+    if (res.ok && res.data?.result) {
+      setAutoReport(res.data.result.analysis);
+      showToast(
+        `تخصیص خودکار برای ${Number(res.data.result.updatedTasks || 0).toLocaleString("fa-IR")} وظیفه (${Number(res.data.result.totalPreferencesWritten || 0).toLocaleString("fa-IR")} اولویت) با موفقیت ذخیره شد.`,
+        "success"
+      );
+      await Promise.all([loadData(), loadTaskPreferences(selectedTaskKey), onRefreshOverview()]);
+    } else {
+      showToast(res.error || "خطا در اعمال تخصیص خودکار مدل‌ها", "error");
+    }
+  };
+
+  const handleClearAutoAssign = async () => {
+    setBusy("auto-clear");
+    const res = await autoApi("/ai/auto-assign?autoOnly=true", { method: "DELETE" });
+    setBusy("");
+    if (res.ok) {
+      showToast(
+        `${Number(res.data?.deletedCount || 0).toLocaleString("fa-IR")} تخصیص خودکار حذف شد (موارد دستی و مستثنی حفظ شدند).`,
+        "info"
+      );
+      await Promise.all([loadData(), loadTaskPreferences(selectedTaskKey)]);
+      if (autoReport) {
+        void handleAnalyzeAutoAssign();
+      }
+    } else {
+      showToast(res.error || "خطا در حذف تخصیص‌های خودکار", "error");
+    }
+  };
+
+  const handleSavePreference = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!prefDraft.modelKey || !prefDraft.modelKey.includes("::")) {
+      showToast("لطفاً ابتدا یک مدل را انتخاب کنید.", "error");
+      return;
+    }
+    const splitIdx = prefDraft.modelKey.indexOf("::");
+    const providerId = prefDraft.modelKey.slice(0, splitIdx);
+    const modelId = prefDraft.modelKey.slice(splitIdx + 2);
+    setBusy("save-pref");
+    const res = await autoApi(`/ai/tasks/${encodeURIComponent(selectedTaskKey)}/preferences`, {
+      method: "PUT",
+      body: {
+        providerId,
+        modelId,
+        preferenceMode: prefDraft.preferenceMode,
+        priorityRank: Number(prefDraft.priorityRank || 1),
+      },
+    });
+    setBusy("");
+    if (res.ok) {
+      setTaskPreferences(res.data?.preferences || []);
+      setPrefDraft((p) => ({ ...p, modelKey: "" }));
+      showToast("ترجیح مدل برای این وظیفه ثبت شد.", "success");
+      await loadData();
+    } else {
+      showToast(res.error || "خطا در ثبت ترجیح مدل", "error");
+    }
+  };
+
+  const handleDeletePreference = async (providerId?: string, modelId?: string) => {
+    setBusy(providerId && modelId ? `del-pref-${modelId}` : "del-pref-all");
+    const query =
+      providerId && modelId
+        ? `?providerId=${encodeURIComponent(providerId)}&modelId=${encodeURIComponent(modelId)}&resetTaskConfig=true`
+        : "?resetTaskConfig=true";
+    const res = await autoApi(`/ai/tasks/${encodeURIComponent(selectedTaskKey)}/preferences${query}`, {
+      method: "DELETE",
+    });
+    setBusy("");
+    if (res.ok) {
+      setTaskPreferences(res.data?.preferences || []);
+      showToast("ترجیح مدل حذف شد.", "info");
+      await loadData();
+    } else {
+      showToast(res.error || "خطا در حذف ترجیح مدل", "error");
+    }
+  };
+
   const selectedTaskMeta = tasks.find((t) => t.taskKey === selectedTaskKey);
   const filteredModelsForPref = models.filter(
     (m) => !m.isArchived && (!taskDraft?.preferredProviderId || m.provider_id === taskDraft.preferredProviderId)
   );
+  const activeSelectableModels = models.filter((m) => !m.isArchived);
 
   return (
     <div className="space-y-6">
@@ -299,9 +445,212 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
         </div>
       </form>
 
-      {/* 19 Canonical Tasks + Live Selection Preview */}
+      {/* AI Smart Model Auto-Assignment */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-base font-black flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+              تخصیص هوشمند خودکار مدل‌ها به وظایف
+            </h2>
+            <p className="text-xs text-slate-500">
+              تحلیل و چیدمان خودکار مدل‌های اولویت اول و پشتیبان برای تمام{" "}
+              {(tasks.length > 0 ? tasks.length : 21).toLocaleString("fa-IR")} وظیفه بر اساس سلامت زنده، تست سازگاری سطح ۳، ظرفیت کانتکست، پشتیبانی JSON، سهمیه رایگان و تنوع ارائه‌دهنده.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 px-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={overrideManual}
+                onChange={(e) => setOverrideManual(e.target.checked)}
+                className="accent-indigo-600"
+              />
+              بازنویسی موارد دستی قبلی
+            </label>
+            <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 px-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={runBenchmarksOnAnalyze}
+                onChange={(e) => setRunBenchmarksOnAnalyze(e.target.checked)}
+                className="accent-indigo-600"
+              />
+              سنجش فارسی و خروجی بلند حین تحلیل (کش D1)
+            </label>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => handleAnalyzeAutoAssign(false)}
+              className="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Eye className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              {busy === "auto-analyze" ? "در حال تحلیل..." : "تحلیل و پیشنهاد خودکار مدل‌ها"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => handleAnalyzeAutoAssign(true)}
+              className="px-3.5 py-2 border border-emerald-200 dark:border-emerald-900/50 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {busy === "auto-benchmark" ? "در حال بنچمارک..." : "سنجش کیفیت فارسی و خروجی ۶۰۰+ کلمه"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => handleApplyAutoAssign()}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              {busy === "auto-apply-all" ? "در حال اعمال..." : "اعمال خودکار روی همه وظایف"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={handleClearAutoAssign}
+              className="px-3.5 py-2 border border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {busy === "auto-clear" ? "در حال حذف..." : "حذف تخصیص‌های خودکار"}
+            </button>
+          </div>
+        </div>
+
+        {autoReport ? (
+          <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+              <span>کل وظایف: {Number(autoReport.totalTasks || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>دارای پیشنهاد: {Number(autoReport.tasksWithRecommendations || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>نیازمند بروزرسانی: {Number(autoReport.tasksNeedingChange || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>مدل‌های واجد شرایط: {Number(autoReport.eligiblePoolCount || 0).toLocaleString("fa-IR")} از {Number(autoReport.totalPoolCount || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>بنچمارک کش‌شده: {Number(autoReport.benchmarksSummary?.cachedModelsCount || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>تاییدشده فارسی/۶۰۰+ کلمه: {Number(autoReport.benchmarksSummary?.passedBothCount || 0).toLocaleString("fa-IR")}</span>
+              <span aria-hidden="true">·</span>
+              <span>حالت هزینه: {autoReport.freeOnlyMode && !autoReport.allowPaidFallback ? "فقط رایگان" : "مجاز با پشتیبان پولی"}</span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
+                    <th className="py-2.5 px-3 font-bold">وظیفه و رده توانمندی</th>
+                    <th className="py-2.5 px-3 font-bold">مدل فعلی</th>
+                    <th className="py-2.5 px-3 font-bold">پیشنهاد اصلی و پشتیبان‌ها</th>
+                    <th className="py-2.5 px-3 font-bold">بنچمارک فارسی / خروجی بلند</th>
+                    <th className="py-2.5 px-3 font-bold text-left tabular-nums">امتیاز تناسب</th>
+                    <th className="py-2.5 px-3 font-bold">دلیل انتخاب</th>
+                    <th className="py-2.5 px-3 font-bold text-left">اقدام</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(autoReport.tasks || []).map((t: any) => {
+                    const top = t.recommended?.[0];
+                    const backups = (t.recommended || []).slice(1);
+                    const hasBm = top && top.benchmarkStatus && top.benchmarkStatus !== "NOT_RUN";
+                    const persianPct =
+                      hasBm && top.persianQualityRatio !== null && top.persianQualityRatio !== undefined
+                        ? Math.round(Number(top.persianQualityRatio) * 100)
+                        : null;
+                    return (
+                      <tr key={t.taskKey} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 align-top">
+                        <td className="py-2.5 px-3 min-w-[180px]">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTaskKey(t.taskKey)}
+                            className="font-bold text-slate-900 dark:text-slate-100 hover:text-indigo-600 cursor-pointer text-right block"
+                          >
+                            {t.labelFa}
+                          </button>
+                          <span className="text-[11px] text-slate-500">{t.taskTierLabelFa}</span>
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[140px]">
+                          {t.currentPreferredModelId ? (
+                            <span dir="ltr" className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                              {t.currentPreferredModelId}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">انتخاب خودکار</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[220px] space-y-1">
+                          {top ? (
+                            <div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[11px] font-bold text-slate-900 dark:text-slate-100" dir="ltr">
+                                  #1 {top.modelId}
+                                </span>
+                                <span className="text-[11px] text-slate-500">· {top.providerName}</span>
+                              </div>
+                              {backups.length > 0 && (
+                                <p className="text-[11px] text-slate-500 mt-0.5" dir="ltr">
+                                  {backups.map((b: any) => `#${b.rank} ${b.modelId} (${b.providerName})`).join(" · ")}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                              مدل واجد شرایطی یافت نشد
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[180px] text-[11px] tabular-nums">
+                          {hasBm ? (
+                            <div className="space-y-0.5">
+                              <div className={top.persianPassed ? "text-emerald-700 dark:text-emerald-400 font-semibold" : "text-amber-700 dark:text-amber-400 font-semibold"}>
+                                فارسی:{" "}
+                                {persianPct !== null ? `${persianPct.toLocaleString("fa-IR")}٪` : "—"}
+                                {top.persianSampleWords ? ` (${Number(top.persianSampleWords).toLocaleString("fa-IR")} کلمه)` : ""}
+                              </div>
+                              <div className={top.longOutputOk ? "text-emerald-700 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}>
+                                {top.longOutputJsonValid
+                                  ? `خروجی بلند: ${Number(top.longOutputMaxWords || top.longOutputWords || 0).toLocaleString("fa-IR")} کلمه JSON`
+                                  : "خروجی بلند JSON نامعتبر"}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">سنجش‌نشده</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-left tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          {top ? Number(top.suitabilityScore).toFixed(1) : "—"}
+                        </td>
+                        <td className="py-2.5 px-3 min-w-[220px] text-[11px] text-slate-600 dark:text-slate-300">
+                          {top?.rationaleFa || t.summaryFa}
+                        </td>
+                        <td className="py-2.5 px-3 text-left whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={busy !== "" || !top}
+                            onClick={() => handleApplyAutoAssign([t.taskKey])}
+                            className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                          >
+                            {busy === `auto-apply-${t.taskKey}` ? "اعمال..." : t.wouldChange ? "اعمال" : "بروزرسانی"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
+            <span>
+              برای مشاهده پیشنهاد دقیق مدل‌های هر وظیفه پیش از ذخیره، روی «تحلیل و پیشنهاد خودکار مدل‌ها» کلیک کنید.
+            </span>
+          </div>
+        )}
+      </section>
+
+      {/* Canonical Tasks + Live Selection Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 space-y-1 max-h-[640px] overflow-y-auto">
+        <div className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 space-y-1 max-h-[680px] overflow-y-auto">
           <p className="px-2 py-1.5 text-[11px] font-extrabold text-slate-400">
             وظایف رسمی ارکستراسیون ({tasks.length.toLocaleString("fa-IR")})
           </p>
@@ -318,8 +667,15 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                     : "hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                 }`}
               >
-                <span className="truncate">{TASK_TYPE_LABELS[t.taskKey]?.label || t.taskKey}</span>
-                <span className={`text-[10px] shrink-0 ${active ? "text-indigo-200" : "text-slate-400"}`}>
+                <div className="min-w-0 text-right">
+                  <span className="truncate block">{TASK_TYPE_LABELS[t.taskKey]?.label || t.taskKey}</span>
+                  {t.preferredModelId && (
+                    <span dir="ltr" className={`font-mono text-[10px] truncate block ${active ? "text-indigo-100" : "text-slate-400"}`}>
+                      {t.preferredModelId}
+                    </span>
+                  )}
+                </div>
+                <span className={`text-[10px] shrink-0 whitespace-nowrap ${active ? "text-indigo-200" : "text-slate-400"}`}>
                   {t.allowAutoSelection ? "خودکار" : "زنجیره"}
                 </span>
               </button>
@@ -466,6 +822,127 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
             </form>
           )}
 
+          {/* Per-Task Ranked Model Preferences (Pinned / Preferred / Fallback / Excluded) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-black">
+                  ترجیحات رتبه‌بندی و استثنائات مدل برای این وظیفه ({taskPreferences.length.toLocaleString("fa-IR")})
+                </h4>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  می‌توانید مدل را در اولویت اول تثبیت (Pinned)، به‌عنوان پشتیبان (Fallback) تعریف یا از این وظیفه مستثنی (Excluded) کنید.
+                </p>
+              </div>
+              {taskPreferences.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busy !== ""}
+                  onClick={() => handleDeletePreference()}
+                  className="px-3 py-1.5 border border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  پاکسازی ترجیحات این وظیفه
+                </button>
+              )}
+            </div>
+
+            <form onSubmit={handleSavePreference} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs pt-1">
+              <select
+                aria-label="انتخاب مدل"
+                dir="ltr"
+                value={prefDraft.modelKey}
+                onChange={(e) => setPrefDraft((p) => ({ ...p, modelKey: e.target.value }))}
+                className="sm:col-span-5 px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
+              >
+                <option value="">انتخاب مدل برای ثبت ترجیح...</option>
+                {activeSelectableModels.map((m) => (
+                  <option key={`${m.provider_id}::${m.model_id}`} value={`${m.provider_id}::${m.model_id}`}>
+                    {m.providerName} — {m.model_id}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="نوع ترجیح"
+                value={prefDraft.preferenceMode}
+                onChange={(e) =>
+                  setPrefDraft((p) => ({
+                    ...p,
+                    preferenceMode: e.target.value as any,
+                    priorityRank: e.target.value === "fallback" ? Math.max(2, p.priorityRank) : 1,
+                  }))
+                }
+                className="sm:col-span-4 px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+              >
+                <option value="pinned">تثبیت اولویت اول (Pinned)</option>
+                <option value="preferred">ترجیحی (Preferred)</option>
+                <option value="fallback">پشتیبان (Fallback)</option>
+                <option value="excluded">مستثنی / مسدود (Excluded)</option>
+              </select>
+
+              <input
+                type="number"
+                aria-label="رتبه اولویت"
+                min={1}
+                max={10}
+                value={prefDraft.priorityRank}
+                onChange={(e) => setPrefDraft((p) => ({ ...p, priorityRank: Number(e.target.value) }))}
+                className="sm:col-span-1 px-2.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-center tabular-nums"
+              />
+
+              <button
+                type="submit"
+                disabled={busy !== ""}
+                className="sm:col-span-2 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {busy === "save-pref" ? "ثبت..." : "ثبت"}
+              </button>
+            </form>
+
+            {taskPreferences.length === 0 ? (
+              <p className="text-xs text-slate-500 pt-1">
+                هنوز ترجیح اختصاصی یا استثنایی برای این وظیفه ثبت نشده است؛ موتور انتخاب مدل از امتیازدهی خودکار استفاده می‌کند.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+                {taskPreferences.map((pref: any) => (
+                  <div
+                    key={`${pref.provider_id}::${pref.model_id}`}
+                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-slate-700 dark:text-slate-200 tabular-nums">
+                          #{Number(pref.priority_rank || 1).toLocaleString("fa-IR")}
+                        </span>
+                        <span dir="ltr" className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {pref.model_id}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          {pref.provider_name || pref.provider_id} · {PREFERENCE_MODE_LABELS[pref.preference_mode] || pref.preference_mode} ·{" "}
+                          {pref.assigned_by === "manual" ? "دستی" : "خودکار"}
+                        </span>
+                      </div>
+                      {pref.rationale_fa && (
+                        <p className="text-[11px] text-slate-500">{pref.rationale_fa}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy !== ""}
+                      onClick={() => handleDeletePreference(pref.provider_id, pref.model_id)}
+                      className="px-2.5 py-1 text-[11px] font-bold text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg flex items-center gap-1 cursor-pointer self-start sm:self-center whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      حذف
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
           {/* Candidate Ranking & Rejection Preview */}
           {candidatePlan && (
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
@@ -506,6 +983,7 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                         </p>
                         <p className="text-[11px] text-slate-500">
                           {c.providerName} · سلامت: {c.healthStatus} · سازگاری: {c.compatibilityStatus} · سهمیه: {c.quotaState}
+                          {c.preferenceMode ? ` · ترجیح: ${PREFERENCE_MODE_LABELS[c.preferenceMode] || c.preferenceMode}` : ""}
                         </p>
                       </div>
                       <div className="text-left shrink-0 tabular-nums">

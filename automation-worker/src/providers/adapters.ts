@@ -786,8 +786,27 @@ export class GeminiAdapter implements AIProviderAdapter {
       generationConfig.maxOutputTokens = req.maxOutputTokens;
     }
 
+    const userParts: Array<Record<string, unknown>> = [{ text: req.userPrompt }];
+    if (Array.isArray(req.images)) {
+      for (const img of req.images) {
+        if (!img) continue;
+        if (img.base64) {
+          userParts.push({
+            inlineData: {
+              mimeType: img.mimeType || "image/jpeg",
+              data: img.base64,
+            },
+          });
+        } else if (img.url) {
+          userParts.push({
+            text: `[Image URL for visual inspection: ${img.url}]`,
+          });
+        }
+      }
+    }
+
     const body: Record<string, unknown> = {
-      contents: [{ role: "user", parts: [{ text: req.userPrompt }] }],
+      contents: [{ role: "user", parts: userParts }],
       generationConfig,
     };
     if (req.systemPrompt) {
@@ -1126,11 +1145,29 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     const start = Date.now();
     const base = this.config.baseUrl.replace(/\/+$/, "");
 
+    const userContent: unknown =
+      Array.isArray(req.images) && req.images.length > 0
+        ? [
+            { type: "text", text: req.userPrompt },
+            ...req.images
+              .filter((img) => Boolean(img?.url || img?.base64))
+              .map((img) => ({
+                type: "image_url",
+                image_url: {
+                  url: img.base64
+                    ? `data:${img.mimeType || "image/jpeg"};base64,${img.base64}`
+                    : String(img.url),
+                  ...(img.detail ? { detail: img.detail } : {}),
+                },
+              })),
+          ]
+        : req.userPrompt;
+
     const body: Record<string, unknown> = {
       model: modelId,
       messages: [
         ...(req.systemPrompt ? [{ role: "system", content: req.systemPrompt }] : []),
-        { role: "user", content: req.userPrompt },
+        { role: "user", content: userContent },
       ],
     };
     const lowerModelId = modelId.toLowerCase();
@@ -1413,6 +1450,33 @@ export class AnthropicAdapter implements AIProviderAdapter {
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
     const start = Date.now();
     const base = this.config.baseUrl.replace(/\/+$/, "");
+    const userContent: unknown =
+      Array.isArray(req.images) && req.images.length > 0
+        ? [
+            { type: "text", text: req.userPrompt },
+            ...req.images
+              .filter((img) => Boolean(img?.base64 || img?.url))
+              .map((img) =>
+                img.base64
+                  ? {
+                      type: "image",
+                      source: {
+                        type: "base64",
+                        media_type: img.mimeType || "image/jpeg",
+                        data: img.base64,
+                      },
+                    }
+                  : {
+                      type: "image",
+                      source: {
+                        type: "url",
+                        url: String(img.url),
+                      },
+                    }
+              ),
+          ]
+        : req.userPrompt;
+
     const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
       `${base}/messages`,
       {
@@ -1426,7 +1490,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
           model: modelId,
           max_tokens: req.maxOutputTokens || 4096,
           system: req.systemPrompt || undefined,
-          messages: [{ role: "user", content: req.userPrompt }],
+          messages: [{ role: "user", content: userContent }],
         }),
       },
       req.timeoutMs || 45000

@@ -287,7 +287,7 @@ export async function runGlobalModelAudit(
       } else {
         classification = "HEALTHY_BUT_UNTESTED_FOR_SOME_TASKS";
         recommendedAction = "keep";
-        issues.push("سلامت پایه تایید شده ولی همه ۱۴ وظیفه تخصصی هنوز تست نشده‌اند");
+        issues.push(`سلامت پایه تایید شده ولی همه ${level3TaskCount} وظیفه تخصصی هنوز تست نشده‌اند`);
       }
     } else {
       classification = "UNKNOWN";

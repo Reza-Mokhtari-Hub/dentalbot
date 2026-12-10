@@ -2,6 +2,7 @@ import React from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   LogOut,
@@ -12,7 +13,7 @@ import {
   Wifi,
   XCircle,
 } from "lucide-react";
-import { autoApi, type AutomationSubTab } from "./automationApi";
+import { autoApi, fetchMediaPreflight, type AutomationSubTab, type MediaUploadPreflight } from "./automationApi";
 
 export interface AuthorConnectionModuleProps {
   onRefreshOverview: () => Promise<void>;
@@ -52,11 +53,19 @@ export function AuthorConnectionModule({
   const [busy, setBusy] = React.useState("");
   const [connection, setConnection] = React.useState<any>(null);
   const [activeAuthMode, setActiveAuthMode] = React.useState<"author_session" | "automation_token">("author_session");
+  const [mediaPreflight, setMediaPreflight] = React.useState<MediaUploadPreflight | null>(null);
 
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [dentalfyBaseUrl, setDentalfyBaseUrl] = React.useState("https://dentalfy.ir");
   const [authMode, setAuthMode] = React.useState<"author_session" | "automation_token">("author_session");
+
+  const refreshPreflight = React.useCallback(async () => {
+    const pfRes = await fetchMediaPreflight();
+    if (pfRes.ok && pfRes.data?.preflight) {
+      setMediaPreflight(pfRes.data.preflight);
+    }
+  }, []);
 
   const loadConnection = React.useCallback(async () => {
     setLoading(true);
@@ -69,6 +78,9 @@ export function AuthorConnectionModule({
       setEmail(c.email || "");
       setDentalfyBaseUrl(c.dentalfyBaseUrl || "https://dentalfy.ir");
       setAuthMode(c.authMode || "author_session");
+      if (res.data.mediaPreflight) {
+        setMediaPreflight(res.data.mediaPreflight);
+      }
     }
   }, []);
 
@@ -94,7 +106,7 @@ export function AuthorConnectionModule({
       setConnection(res.data?.connection || null);
       setActiveAuthMode(res.data?.activeAuthMode || authMode);
       showToast("اطلاعات حساب نویسنده با رمزنگاری AES-256-GCM ذخیره شد.", "success");
-      await onRefreshOverview();
+      await Promise.all([refreshPreflight(), onRefreshOverview()]);
     } else {
       showToast(res.error || "خطا در ذخیره اطلاعات حساب نویسنده", "error");
     }
@@ -122,8 +134,9 @@ export function AuthorConnectionModule({
         `اتصال موفقیت‌آمیز بود (${res.data?.connection?.authorName || email} · نقش: ${res.data?.connection?.authorRole || "author"})`,
         "success"
       );
-      await onRefreshOverview();
+      await Promise.all([refreshPreflight(), onRefreshOverview()]);
     } else {
+      await refreshPreflight();
       showToast(res.error || "تست ورود به حساب نویسنده ناموفق بود", "error");
     }
   };
@@ -135,8 +148,9 @@ export function AuthorConnectionModule({
     if (res.data?.connection) setConnection(res.data.connection);
     if (res.ok) {
       showToast("نشست نویسنده با موفقیت تمدید و متصل شد.", "success");
-      await onRefreshOverview();
+      await Promise.all([refreshPreflight(), onRefreshOverview()]);
     } else {
+      await refreshPreflight();
       showToast(res.error || "اتصال مجدد ناموفق بود", "error");
     }
   };
@@ -149,7 +163,7 @@ export function AuthorConnectionModule({
       setPassword("");
       setConnection(res.data?.connection || null);
       showToast("اتصال حساب نویسنده قطع و نشست و رمز ذخیره‌شده پاک شدند.", "info");
-      await onRefreshOverview();
+      await Promise.all([refreshPreflight(), onRefreshOverview()]);
     } else {
       showToast(res.error || "خطا در قطع اتصال", "error");
     }
@@ -180,6 +194,18 @@ export function AuthorConnectionModule({
           <span className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold ${badge.cls}`}>
             {badge.label}
           </span>
+          {mediaPreflight && (
+            <span
+              className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold flex items-center gap-1.5 ${
+                mediaPreflight.canUpload
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
+                  : "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800"
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              {mediaPreflight.canUpload ? "آپلود تصویر فعال" : "آپلود تصویر غیرفعال"}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void loadConnection()}
@@ -190,6 +216,37 @@ export function AuthorConnectionModule({
           </button>
         </div>
       </section>
+
+      {/* Media Upload Preflight Diagnostics */}
+      {mediaPreflight && (
+        <section
+          className={`rounded-2xl border p-4 flex items-start gap-3 text-xs ${
+            mediaPreflight.canUpload
+              ? "bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200"
+              : "bg-amber-50/90 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+          }`}
+        >
+          <ImageIcon className="w-5 h-5 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-extrabold">
+                {mediaPreflight.canUpload
+                  ? "آمادگی آپلود تصویر شاخص و تصاویر داخل متن تایید شد"
+                  : "هشدار پیش‌نیاز آپلود تصویر (Media Preflight)"}
+              </p>
+              {mediaPreflight.errorCode && (
+                <span dir="ltr" className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50">
+                  {mediaPreflight.errorCode}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] leading-relaxed">{mediaPreflight.message}</p>
+            {!mediaPreflight.canUpload && mediaPreflight.actionHint && (
+              <p className="text-[11px] font-bold">اقدام پیشنهادی: {mediaPreflight.actionHint}</p>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Diagnostics Strip */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">

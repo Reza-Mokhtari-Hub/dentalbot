@@ -46,8 +46,14 @@ export interface QualityEvaluationInput {
   aiCriticalFailures?: string[];
   aiModerateIssues?: string[];
   aiMinorImprovements?: string[];
+  aiGenericityIssues?: string[];
+  aiGenericityScore?: unknown;
   wasRevisedAfterReview?: boolean;
   aiReportedFreshPostRevision?: boolean;
+  minWordCount?: number;
+  targetWordCount?: number;
+  contentDepth?: string;
+  strictAntiGenericCheck?: boolean;
 }
 
 export interface DimensionPenalty {
@@ -94,10 +100,37 @@ export interface NormalizationDiagnostics {
   __normalized0To100: true;
 }
 
+export interface SectionDepthReport {
+  heading: string;
+  wordCount: number;
+  hasConcreteElement: boolean;
+  issues: string[];
+}
+
+export interface SectionWordCountItem {
+  heading: string;
+  wordCount: number;
+  minRecommendedWords: number;
+  isThin: boolean;
+}
+
+export interface GenericityDiagnostics {
+  genericityScore: number;
+  h2SectionCount: number;
+  thinSections: SectionDepthReport[];
+  sectionWordCounts: SectionWordCountItem[];
+  concreteItemsCount: number;
+  bannedFillerHits: string[];
+  repeatedParagraphsCount: number;
+  failingSectionHeadings: string[];
+}
+
 export interface QualityAuditResult {
   overallScore: number;
   passed: boolean;
   thresholdUsed: number;
+  minWordCountUsed: number;
+  targetWordCountUsed: number | null;
   dimensions: QualityWeights;
   dimensionBreakdown: DimensionBreakdownItem[];
   categorizedIssues: CategorizedQualityIssue[];
@@ -110,6 +143,8 @@ export interface QualityAuditResult {
   unverifiedReferencesCount: number;
   persianRatio: number;
   wordCount: number;
+  sectionWordCounts: SectionWordCountItem[];
+  genericityDiagnostics: GenericityDiagnostics;
   reviewerSummary: string;
   revisionNotes: string[];
 }
@@ -188,6 +223,10 @@ export function extractTextFromBlocks(blocks: DentalfyBlock[]): string {
   const parts: string[] = [];
   for (const b of blocks) {
     if (!b || b.value == null) continue;
+    // Never count transient image_slot metadata or media blocks toward article prose word count
+    if (b.type === "image_slot" || b.type === "image" || b.type === "video" || b.type === "pdf" || b.type === "divider") {
+      continue;
+    }
     if (typeof b.value === "string") {
       parts.push(b.value);
     } else if (typeof b.value === "object") {
@@ -203,6 +242,190 @@ export function extractTextFromBlocks(blocks: DentalfyBlock[]): string {
     }
   }
   return parts.join(" ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+const BANNED_GENERIC_OPENERS: RegExp[] = [
+  /در\s+دنیای\s+امروز/g,
+  /در\s+این\s+مقاله\s+قصد\s+داریم/g,
+  /در\s+این\s+مطلب\s+می‌?خواهیم\s+به\s+بررسی/g,
+  /همان‌?طور\s+که\s+می‌?دانید/g,
+  /در\s+عصر\s+حاضر/g,
+  /از\s+دیرباز\s+تاکنون/g,
+  /بدون\s+شک\s+یکی\s+از\s+مهم‌?ترین/g,
+  /\bin\s+today['’]?s\s+world\b/gi,
+  /\bin\s+this\s+article\s+we\s+will\s+discuss\b/gi,
+];
+
+function extractSingleBlockText(b: DentalfyBlock): string {
+  if (!b || b.value == null) return "";
+  if (b.type === "image_slot" || b.type === "image" || b.type === "video" || b.type === "pdf" || b.type === "divider") {
+    return "";
+  }
+  if (typeof b.value === "string") return b.value.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const v = b.value as Record<string, any>;
+  if (b.type === "list" && Array.isArray(v.items)) {
+    return v.items.map((i: any) => (typeof i === "string" ? i : JSON.stringify(i))).join(" ").trim();
+  }
+  if (b.type === "html" && v.code) return String(v.code).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return String(v.text || v.title || v.question || v.caption || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Evaluates section depth, concrete clinical details, banned generic clichés,
+ * and inter-section paragraph duplication so generic padded drafts are flagged by heading.
+ */
+export function analyzeSectionSpecificityAndGenericity(
+  blocks: DentalfyBlock[],
+  options?: { minWordsPerH2?: number }
+): GenericityDiagnostics {
+  const minWordsPerH2 = options?.minWordsPerH2 ?? 110;
+  const fullText = extractTextFromBlocks(blocks);
+
+  const bannedFillerHits: string[] = [];
+  for (const rx of BANNED_GENERIC_OPENERS) {
+    const matches = fullText.match(rx);
+    if (matches) {
+      for (const m of matches) {
+        if (!bannedFillerHits.includes(m.trim())) {
+          bannedFillerHits.push(m.trim());
+        }
+      }
+    }
+  }
+
+  let concreteItemsCount = 0;
+  const paragraphTokensList: Array<{ heading: string; tokens: Set<string>; raw: string }> = [];
+  const h2Sections: Array<{ heading: string; wordCount: number; hasConcreteElement: boolean; issues: string[] }> = [];
+  let currentSec: { heading: string; words: number; hasConcreteElement: boolean } | null = null;
+
+  const isExemptNonBodyHeading = (h: string) =>
+    /^(منابع|فهرست\s+منابع|مراجع|references|سوالات\s+متداول|سوالات\s+متداول\s+بالینی|پرسش‌های\s+متداول|پرسش\s+و\s+پاسخ|faq)$/i.test(
+      h.trim()
+    );
+
+  const flushSection = () => {
+    if (!currentSec) return;
+    if (isExemptNonBodyHeading(currentSec.heading)) {
+      currentSec = null;
+      return;
+    }
+    const issues: string[] = [];
+    if (currentSec.words < minWordsPerH2) {
+      issues.push(`حجم بخش «${currentSec.heading}» (${currentSec.words} کلمه) کمتر از حداقل ${minWordsPerH2} کلمه است.`);
+    }
+    h2Sections.push({
+      heading: currentSec.heading,
+      wordCount: currentSec.words,
+      hasConcreteElement: currentSec.hasConcreteElement,
+      issues,
+    });
+    currentSec = null;
+  };
+
+  for (const b of blocks) {
+    if (!b) continue;
+    if (b.type === "heading") {
+      const v = (typeof b.value === "object" && b.value !== null ? (b.value as any) : {}) as Record<string, any>;
+      const level = String(v.level || "h2").toLowerCase();
+      const headingText = String(v.text || (typeof b.value === "string" ? b.value : "")).trim();
+      if (level === "h2" || level === "2" || !currentSec) {
+        flushSection();
+        currentSec = { heading: headingText || "بخش بدون عنوان", words: 0, hasConcreteElement: false };
+      } else if (currentSec) {
+        currentSec.words += headingText.split(/\s+/).filter(Boolean).length;
+      }
+      continue;
+    }
+
+    const txt = extractSingleBlockText(b);
+    const wCount = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+
+    if (b.type === "list") {
+      concreteItemsCount++;
+      if (currentSec) currentSec.hasConcreteElement = true;
+    } else if (b.type === "quote") {
+      concreteItemsCount++;
+      if (currentSec) currentSec.hasConcreteElement = true;
+    } else if (b.type === "html") {
+      const rawHtml = typeof (b.value as any)?.code === "string" ? String((b.value as any).code) : JSON.stringify(b.value || "");
+      if (/<table|<ul|<ol/i.test(rawHtml)) {
+        concreteItemsCount++;
+        if (currentSec) currentSec.hasConcreteElement = true;
+      }
+    } else if (b.type === "text" && wCount >= 20) {
+      if (/(?:\b\d+(?:\.\d+)?\s*(?:mm|%|mg|sec|min|ml|°C|میلی‌?متر|درصد|ثانیه|دقیقه|گرم|ساعت|بار|مرحله|گام)|گام\s+[۱-۹0-9]|مرحله\s+[۱-۹0-9]|سناریوی\s+بالینی\s+فرضی)/i.test(txt)) {
+        concreteItemsCount++;
+        if (currentSec) currentSec.hasConcreteElement = true;
+      }
+      const tokens = new Set(txt.toLowerCase().split(/\s+/).filter((t) => t.length >= 3));
+      if (tokens.size >= 12) {
+        paragraphTokensList.push({
+          heading: currentSec?.heading || "مقدمه",
+          tokens,
+          raw: txt,
+        });
+      }
+    }
+
+    if (currentSec) {
+      currentSec.words += wCount;
+    }
+  }
+  flushSection();
+
+  // Detect duplicated or near-identical paragraphs across sections
+  let repeatedParagraphsCount = 0;
+  const failingHeadingsSet = new Set<string>();
+  for (let i = 0; i < paragraphTokensList.length; i++) {
+    for (let j = i + 1; j < paragraphTokensList.length; j++) {
+      const a = paragraphTokensList[i];
+      const b = paragraphTokensList[j];
+      if (a.raw === b.raw) {
+        repeatedParagraphsCount++;
+        failingHeadingsSet.add(b.heading);
+        continue;
+      }
+      let intersection = 0;
+      for (const tk of a.tokens) {
+        if (b.tokens.has(tk)) intersection++;
+      }
+      const union = a.tokens.size + b.tokens.size - intersection;
+      if (union > 0 && intersection / union >= 0.85) {
+        repeatedParagraphsCount++;
+        failingHeadingsSet.add(b.heading);
+      }
+    }
+  }
+
+  const thinSections = h2Sections.filter((s) => s.issues.length > 0);
+  for (const s of thinSections) {
+    failingHeadingsSet.add(s.heading);
+  }
+
+  let genericityScore = 92;
+  genericityScore -= Math.min(30, bannedFillerHits.length * 10);
+  genericityScore -= Math.min(35, thinSections.length * 9);
+  genericityScore -= Math.min(30, repeatedParagraphsCount * 15);
+  if (concreteItemsCount === 0) genericityScore -= 22;
+  else if (concreteItemsCount < 3) genericityScore -= 10;
+
+  const sectionWordCounts: SectionWordCountItem[] = h2Sections.map((s) => ({
+    heading: s.heading,
+    wordCount: s.wordCount,
+    minRecommendedWords: minWordsPerH2,
+    isThin: s.issues.length > 0,
+  }));
+
+  return {
+    genericityScore: Math.max(10, Math.min(100, genericityScore)),
+    h2SectionCount: h2Sections.length,
+    thinSections,
+    sectionWordCounts,
+    concreteItemsCount,
+    bannedFillerHits,
+    repeatedParagraphsCount,
+    failingSectionHeadings: Array.from(failingHeadingsSet),
+  };
 }
 
 /**
@@ -570,10 +793,38 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     safetyFlags.push(`${refValidation.unverifiedCount} unverified or mismatched citation(s) detected and flagged.`);
   }
 
+  const effectiveMinWordCount = Math.max(100, Number(input.minWordCount ?? 250) || 250);
+  const depthLower = String(input.contentDepth || "").toLowerCase();
+  const inferredTargetWords =
+    input.targetWordCount ??
+    (effectiveMinWordCount >= 600
+      ? depthLower === "detailed" || depthLower === "comprehensive" || depthLower === "deep"
+        ? 3000
+        : depthLower === "short"
+        ? 1000
+        : 1900
+      : null);
+  const strictAntiGeneric = Boolean(input.strictAntiGenericCheck ?? effectiveMinWordCount >= 600);
+  const minWordsPerH2 =
+    effectiveMinWordCount >= 1800
+      ? 150
+      : effectiveMinWordCount >= 900
+      ? 110
+      : effectiveMinWordCount >= 400
+      ? 60
+      : 25;
+  const genericityDiagnostics = analyzeSectionSpecificityAndGenericity(input.blocks, { minWordsPerH2 });
+
   // Deterministic baselines per dimension (0..100)
   const structureScoreDet = Math.min(
     100,
-    (headingsCount >= 3 ? 52 : headingsCount * 17) + (hasChecklistOrTable ? 22 : 6) + (wordCount >= 450 ? 26 : wordCount >= 280 ? 18 : 6)
+    (headingsCount >= 5 ? 54 : headingsCount >= 3 ? 46 : headingsCount * 15) +
+      (hasChecklistOrTable ? 22 : 6) +
+      (wordCount >= (inferredTargetWords ? Math.round(inferredTargetWords * 0.6) : 450)
+        ? 24
+        : wordCount >= 280
+        ? 16
+        : 6)
   );
   const rawPersianScoreDet = persianRatio >= 0.65 ? 95 : persianRatio >= 0.45 ? 78 : persianRatio >= 0.35 ? 60 : 25;
   const persianScoreDet = wordCount < 100 ? Math.min(rawPersianScoreDet, 65) : rawPersianScoreDet;
@@ -584,9 +835,41 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
 
   const uniqueTokens = new Set(words.map((w) => w.toLowerCase()));
   const lexicalDiversity = wordCount > 0 ? uniqueTokens.size / wordCount : 0;
-  const repetitionPenalty = wordCount > 200 && lexicalDiversity < 0.28 ? 22 : 0;
-  const completenessScoreDet = wordCount >= 550 ? 90 : wordCount >= 400 ? 82 : wordCount >= 280 ? 72 : wordCount >= 180 ? 50 : 24;
-  const practicalScoreDet = wordCount >= 450 ? 86 : wordCount >= 280 ? 76 : wordCount >= 150 ? 48 : 25;
+  const ttrThreshold = wordCount > 1500 ? 0.14 : wordCount > 800 ? 0.19 : 0.24;
+  const repetitionPenalty = wordCount > 200 && lexicalDiversity < ttrThreshold ? 22 : 0;
+
+  let completenessScoreDet: number;
+  if (inferredTargetWords && inferredTargetWords > 0) {
+    const ratio = wordCount / inferredTargetWords;
+    if (wordCount < effectiveMinWordCount) {
+      completenessScoreDet = Math.min(44, Math.max(18, Math.round((wordCount / effectiveMinWordCount) * 44)));
+    } else if (ratio >= 0.9) completenessScoreDet = 94;
+    else if (ratio >= 0.75) completenessScoreDet = 86;
+    else if (ratio >= 0.6) completenessScoreDet = 78;
+    else completenessScoreDet = 68;
+    if (strictAntiGeneric && genericityDiagnostics.thinSections.length > 0) {
+      completenessScoreDet = Math.max(30, completenessScoreDet - Math.min(20, genericityDiagnostics.thinSections.length * 5));
+    }
+  } else {
+    completenessScoreDet = wordCount >= 550 ? 90 : wordCount >= 400 ? 82 : wordCount >= 280 ? 72 : wordCount >= 180 ? 50 : 24;
+  }
+
+  const practicalScoreDet =
+    inferredTargetWords && inferredTargetWords >= 1200
+      ? wordCount < effectiveMinWordCount
+        ? 42
+        : genericityDiagnostics.concreteItemsCount >= 4
+        ? 88
+        : genericityDiagnostics.concreteItemsCount >= 2
+        ? 78
+        : 58
+      : wordCount >= 450
+      ? 86
+      : wordCount >= 280
+      ? 76
+      : wordCount >= 150
+      ? 48
+      : 25;
   const clarityScoreDet =
     (wordCount < 150 ? 48 : terminology.hasInlineDefinitions ? 88 : 82) - (headingsCount === 0 ? 15 : 0);
   const scientificScoreDet =
@@ -595,7 +878,10 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
       : refValidation.unverifiedCount > 0
       ? Math.max(20, 82 - (25 + refValidation.unverifiedCount * 12))
       : 88;
-  const originalityScoreDet = wordCount < 120 ? 55 : Math.max(25, 86 - repetitionPenalty);
+  const baseOriginalityDet = wordCount < 120 ? 55 : Math.max(25, 86 - repetitionPenalty);
+  const originalityScoreDet = strictAntiGeneric
+    ? Math.round(baseOriginalityDet * 0.5 + genericityDiagnostics.genericityScore * 0.5)
+    : baseOriginalityDet;
 
   const deterministicBaselines: Record<QualityDimensionKey, number> = {
     scientificAccuracy: scientificScoreDet,
@@ -667,16 +953,83 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
       pointsDeducted: 45,
     });
   }
-  if (wordCount < 250) {
-    const msg = `حجم محتوای مقاله (${wordCount} کلمه) کمتر از حداقل استاندارد ۲۵۰ کلمه است.`;
+  if (wordCount < effectiveMinWordCount) {
+    const thresholdLabel = effectiveMinWordCount === 250 ? "۲۵۰ کلمه" : `${effectiveMinWordCount} کلمه`;
+    const msg = `حجم محتوای مقاله (${wordCount} کلمه) کمتر از حداقل استاندارد ${thresholdLabel} است.`;
     categorizedIssues.push({
       severity: "serious",
       dimension: "completeness",
       message: msg,
-      evidence: `wordCount=${wordCount}`,
-      recommendation: "بخش‌های بالینی، پروتکل گام‌به‌گام و ملاحظات علمی مقاله را تکمیل کنید.",
-      pointsDeducted: 28,
+      evidence: `wordCount=${wordCount}, minWordCount=${effectiveMinWordCount}`,
+      recommendation: "بخش‌های بالینی، پروتکل گام‌به‌گام، سناریوی آموزشی و جزئیات مبتنی بر شواهد را گسترش دهید.",
+      pointsDeducted: 32,
     });
+  }
+  if (genericityDiagnostics.bannedFillerHits.length > 0) {
+    categorizedIssues.push({
+      severity: genericityDiagnostics.bannedFillerHits.length >= 2 && strictAntiGeneric ? "serious" : "moderate",
+      dimension: "originality",
+      message: `عبارات کلیشه‌ای و عمومی در متن دیده شد: ${genericityDiagnostics.bannedFillerHits.join("، ")}`,
+      evidence: genericityDiagnostics.bannedFillerHits.join(" | "),
+      recommendation: "مقدمه را با یک قلاب بالینی واقعی و جزئیات تخصصی آغاز کرده و جملات کلیشه‌ای را حذف کنید.",
+      pointsDeducted: Math.min(20, genericityDiagnostics.bannedFillerHits.length * 8),
+    });
+  }
+  if (strictAntiGeneric) {
+    if (genericityDiagnostics.repeatedParagraphsCount > 0) {
+      categorizedIssues.push({
+        severity: genericityDiagnostics.repeatedParagraphsCount >= 2 ? "critical" : "serious",
+        dimension: "originality",
+        message: `${genericityDiagnostics.repeatedParagraphsCount} پاراگراف تکراری یا بسیار مشابه بین بخش‌ها شناسایی شد.`,
+        evidence: genericityDiagnostics.failingSectionHeadings.join("، "),
+        recommendation: "بخش‌های تکراری را با جزئیات جدید و غیرتکراری بازنویسی کنید.",
+        pointsDeducted: Math.min(35, genericityDiagnostics.repeatedParagraphsCount * 14),
+      });
+    }
+    if (genericityDiagnostics.thinSections.length > 0) {
+      categorizedIssues.push({
+        severity: genericityDiagnostics.thinSections.length >= 3 ? "serious" : "moderate",
+        dimension: "completeness",
+        message: `${genericityDiagnostics.thinSections.length} بخش H2 بیش از حد کوتاه/کم‌عمق است: ${genericityDiagnostics.thinSections
+          .slice(0, 4)
+          .map((s) => `${s.heading} (${s.wordCount} کلمه)`)
+          .join("، ")}`,
+        evidence: genericityDiagnostics.thinSections.map((s) => `${s.heading}:${s.wordCount}`).join(" | "),
+        recommendation: "هر بخش H2 را با پروتکل گام‌به‌گام، معیارهای انتخاب بیمار و شواهد مستند بسط دهید.",
+        pointsDeducted: Math.min(24, genericityDiagnostics.thinSections.length * 6),
+      });
+    }
+    if (genericityDiagnostics.concreteItemsCount < 3) {
+      categorizedIssues.push({
+        severity: genericityDiagnostics.concreteItemsCount === 0 ? "serious" : "moderate",
+        dimension: "practicalUsefulness",
+        message: `عناصر بالینی مشخص (لیست گام‌به‌گام، جدول مقایسه‌ای html، مقادیر مستند یا سناریوی بالینی فرضی) ناکافی است (${genericityDiagnostics.concreteItemsCount} مورد).`,
+        evidence: `concreteItemsCount=${genericityDiagnostics.concreteItemsCount}`,
+        recommendation: "حداقل ۳ جزء کاربردی شامل جدول مقایسه‌ای html، چک‌لیست مرحله‌ای و سناریوی فرضی برچسب‌خورده اضافه کنید.",
+        pointsDeducted: 16,
+      });
+    }
+  }
+  const genericityResolvedByRevision =
+    Boolean(input.wasRevisedAfterReview) &&
+    !input.aiReportedFreshPostRevision &&
+    genericityDiagnostics.genericityScore >= 80 &&
+    genericityDiagnostics.thinSections.length === 0 &&
+    genericityDiagnostics.repeatedParagraphsCount === 0 &&
+    genericityDiagnostics.bannedFillerHits.length === 0;
+
+  if (!genericityResolvedByRevision) {
+    for (const genIssue of input.aiGenericityIssues || []) {
+      const trimmed = String(genIssue || "").trim();
+      if (!trimmed) continue;
+      categorizedIssues.push({
+        severity: "moderate",
+        dimension: "originality",
+        message: `نقد کلی‌گویی: ${trimmed}`,
+        recommendation: "پاسخ‌ها و پروتکل‌های بخش مربوطه را با شواهد اختصاصی بازنویسی کنید.",
+        pointsDeducted: 10,
+      });
+    }
   }
   if (repetitionPenalty > 0) {
     categorizedIssues.push({
@@ -846,9 +1199,11 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
         rawAiScore !== null
           ? Number((baseAiOrImputed * 0.6 + detScore * 0.4).toFixed(1))
           : detScore;
-    } else if (key === "completeness" && wordCount < 250) {
-      // Short articles (<250 words) cannot receive inflated completeness from AI alone
+    } else if (key === "completeness" && wordCount < effectiveMinWordCount) {
+      // Short articles (< effectiveMinWordCount) cannot receive inflated completeness from AI alone
       blendedBase = Math.min(blendedBase, Math.max(detScore, 45));
+    } else if (key === "originality" && strictAntiGeneric && genericityDiagnostics.genericityScore < 75) {
+      blendedBase = Math.min(blendedBase, Number(((blendedBase + genericityDiagnostics.genericityScore) / 2).toFixed(1)));
     } else if (
       input.wasRevisedAfterReview &&
       !input.aiReportedFreshPostRevision &&
@@ -972,8 +1327,26 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   if (persianRatio < 0.35) {
     gateFailureReasons.push(`نسبت متن فارسی (${Math.round(persianRatio * 100)}٪) کمتر از حداقل مجاز ۳۵٪ است.`);
   }
-  if (wordCount < 250) {
-    gateFailureReasons.push(`طول مقاله (${wordCount} کلمه) کمتر از حداقل مجاز ۲۵۰ کلمه است.`);
+  if (wordCount < effectiveMinWordCount) {
+    const thresholdLabel = effectiveMinWordCount === 250 ? "۲۵۰ کلمه" : `${effectiveMinWordCount} کلمه`;
+    gateFailureReasons.push(`طول مقاله (${wordCount} کلمه) کمتر از حداقل مجاز ${thresholdLabel} است.`);
+  }
+  if (strictAntiGeneric) {
+    if (genericityDiagnostics.repeatedParagraphsCount >= 2) {
+      gateFailureReasons.push(`تکرار پاراگراف بین بخش‌ها (${genericityDiagnostics.repeatedParagraphsCount} مورد) شناسایی شد.`);
+    }
+    if (genericityDiagnostics.bannedFillerHits.length >= 2) {
+      gateFailureReasons.push(`محتوای کلیشه‌ای بیش‌ازحد (${genericityDiagnostics.bannedFillerHits.join("، ")}) در مقاله وجود دارد.`);
+    }
+    if (genericityDiagnostics.thinSections.length > 0) {
+      const thinList = genericityDiagnostics.thinSections
+        .slice(0, 3)
+        .map((s) => `${s.heading} (${s.wordCount} کلمه)`)
+        .join("، ");
+      gateFailureReasons.push(
+        `عمق بخش‌های مقاله ناکافی است (${genericityDiagnostics.thinSections.length} از ${Math.max(1, genericityDiagnostics.h2SectionCount)} بخش H2 کمتر از حداقل مجاز هستند: ${thinList}).`
+      );
+    }
   }
   if (criticalFailures.length > 0 && !gateFailureReasons.some((r) => r.includes("منبع نامعتبر") || r.includes("نسبت متن فارسی"))) {
     gateFailureReasons.push(`ایراد بحرانی علمی/ایمنی: ${criticalFailures[0]}`);
@@ -1004,6 +1377,8 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     overallScore,
     passed,
     thresholdUsed: input.threshold,
+    minWordCountUsed: effectiveMinWordCount,
+    targetWordCountUsed: inferredTargetWords,
     dimensions,
     dimensionBreakdown,
     categorizedIssues: sortedCategorizedIssues,
@@ -1016,6 +1391,8 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     unverifiedReferencesCount: refValidation.unverifiedCount,
     persianRatio: Number(persianRatio.toFixed(3)),
     wordCount,
+    sectionWordCounts: genericityDiagnostics.sectionWordCounts,
+    genericityDiagnostics,
     reviewerSummary,
     revisionNotes,
   };

@@ -7,11 +7,18 @@ import { createLocalNodeD1Database, ensureAutomationSeedData } from "./automatio
 import { handleWorkerRequest } from "./automation-worker/src/router.ts";
 import type { WorkerEnv } from "./automation-worker/src/types.ts";
 
+function ensureLocalDataDir(): string {
+  const dataDir = path.resolve(process.cwd(), ".data");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  return dataDir;
+}
+
 function resolveLocalDevKey(): string {
   if (process.env.ENCRYPTION_MASTER_KEY && process.env.ENCRYPTION_MASTER_KEY.trim().length >= 16) {
     return process.env.ENCRYPTION_MASTER_KEY.trim();
   }
-  const keyFile = "/tmp/dentalfy-bot-preview.key";
+  const dataDir = ensureLocalDataDir();
+  const keyFile = path.join(dataDir, "dentalfy-bot-preview.key");
   if (fs.existsSync(keyFile)) {
     const existing = fs.readFileSync(keyFile, "utf8").trim();
     if (existing.length >= 16) return existing;
@@ -26,6 +33,7 @@ export async function startBotHost() {
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
 
+  const dataDir = ensureLocalDataDir();
   const migrationsDir = path.resolve(process.cwd(), "automation-worker/migrations");
   const migrationFiles = fs
     .readdirSync(migrationsDir)
@@ -34,7 +42,10 @@ export async function startBotHost() {
   const combinedMigrations = migrationFiles
     .map((f) => fs.readFileSync(path.join(migrationsDir, f), "utf8"))
     .join("\n");
-  const dbPath = process.env.LOCAL_AUTOMATION_D1_PATH || "/tmp/dentalfy-bot-d1.sqlite";
+  const dbPath = process.env.LOCAL_AUTOMATION_D1_PATH || path.join(dataDir, "dentalfy-bot-d1.sqlite");
+  if (dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+  }
 
   const db = await createLocalNodeD1Database(dbPath, combinedMigrations);
   await ensureAutomationSeedData(db, {

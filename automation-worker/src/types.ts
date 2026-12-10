@@ -43,7 +43,9 @@ export type CanonicalTaskType =
   | "persian_language_review"
   | "final_article_validation"
   | "category_classification"
-  | "duplicate_detection";
+  | "duplicate_detection"
+  | "image_query_generation"
+  | "image_relevance_check";
 
 export type LegacyTaskType =
   | "article_outlining"
@@ -76,6 +78,8 @@ export const CANONICAL_TASK_TYPES: CanonicalTaskType[] = [
   "final_article_validation",
   "category_classification",
   "duplicate_detection",
+  "image_query_generation",
+  "image_relevance_check",
 ];
 
 /** Backward-compatible list preserving original 11 legacy keys for existing API consumers */
@@ -212,6 +216,11 @@ export type StepLifecycleEvent =
   | "QUALITY_GATE_BLOCKED"
   | "FEATURED_IMAGE_READY"
   | "FEATURED_IMAGE_FAILED"
+  | "IMAGE_SLOT_RESOLVED"
+  | "IMAGE_SLOT_DROPPED"
+  | "MEDIA_PREFLIGHT_FAILED"
+  | "SECTION_EXPANDED"
+  | "LENGTH_GATE_BLOCKED"
   | "SUBMISSION_STARTED"
   | "SUBMISSION_HTTP_RESPONSE"
   | "SUBMISSION_ASYNC_ACCEPTED"
@@ -377,9 +386,17 @@ export interface ClassifiedProviderError {
   unsupportedParameter?: string | null;
 }
 
+export interface GenerateTextRequestImage {
+  url?: string;
+  mimeType?: string;
+  base64?: string;
+  detail?: "low" | "high" | "auto";
+}
+
 export interface GenerateTextRequest {
   systemPrompt: string;
   userPrompt: string;
+  images?: GenerateTextRequestImage[];
   temperature?: number;
   maxOutputTokens?: number;
   jsonMode?: boolean;
@@ -407,17 +424,20 @@ export interface VerifiedReference {
   year: string;
   doi?: string;
   pmid?: string;
+  pmcid?: string;
+  isOpenAccess?: boolean;
   url: string;
   sourceProvider: "pubmed" | "europe_pmc" | "crossref" | "openalex";
   studyType: string;
   evidenceRank: number;
   verified: boolean;
   abstractSnippet?: string;
+  fullTextExcerpt?: string;
 }
 
 export interface DentalfyBlock {
   id: string;
-  type: "text" | "heading" | "image" | "video" | "pdf" | "quote" | "list" | "divider" | "html" | "quiz" | "code";
+  type: "text" | "heading" | "image" | "image_slot" | "video" | "pdf" | "quote" | "list" | "divider" | "html" | "quiz" | "code";
   value: unknown;
 }
 

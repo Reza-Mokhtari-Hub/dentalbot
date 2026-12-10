@@ -855,7 +855,14 @@ describe("Dentalfy Explainable Quality Evaluation System", () => {
       testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
       classifyError: classifyHttpError,
       generateText: async () => ({ text: "ok", promptTokens: 1, completionTokens: 1, totalTokens: 2, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true }),
-      generateStructuredOutput: async () => {
+      generateStructuredOutput: async (_modelId, req) => {
+        if (req.systemPrompt.includes("image search queries")) {
+          const qData = { featuredQueries: ["orthodontic space management"], sectionQueries: {} };
+          return {
+            data: qData as any,
+            raw: { text: JSON.stringify(qData), promptTokens: 10, completionTokens: 10, totalTokens: 20, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true },
+          };
+        }
         editCalls++;
         const polished = {
           ...preSteps.drafting,

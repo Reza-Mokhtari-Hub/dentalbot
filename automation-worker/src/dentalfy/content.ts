@@ -55,14 +55,29 @@ function nonEmptyString(val: unknown): string {
   return typeof val === "string" ? val.trim() : "";
 }
 
+export interface ImageSlotValue {
+  query: string;
+  altFa: string;
+  captionFa?: string;
+}
+
+export interface ImageSlotRef {
+  blockIndex: number;
+  blockId: string;
+  query: string;
+  altFa: string;
+  captionFa: string;
+}
+
 /**
  * Normalizes and validates article blocks against the live Dentalfy Post content schema:
  * - Every block MUST have non-empty `id`, valid `type`, and defined non-null `value`
  * - Never invents fake semantic prose when meaningful fields (text/items/code/url/question) are empty
+ * - Only accepts transient `image_slot` placeholders when `options.allowImageSlots === true`
  */
 export function normalizeAndValidateDentalfyContent(
   rawBlocks: unknown,
-  options?: { allowEmpty?: boolean }
+  options?: { allowEmpty?: boolean; allowImageSlots?: boolean }
 ): { ok: true; blocks: DentalfyBlock[]; repairedCount: number } | { ok: false; errors: ContentBlockValidationError[] } {
   if (!Array.isArray(rawBlocks)) {
     return {
@@ -133,7 +148,8 @@ export function normalizeAndValidateDentalfyContent(
       inferredHeadingLevel = rawTypeInput;
     }
 
-    if (!rawType || !ALLOWED_BLOCK_TYPES.has(rawType)) {
+    const isAllowedSlot = rawType === "image_slot" && Boolean(options?.allowImageSlots);
+    if (!rawType || (!ALLOWED_BLOCK_TYPES.has(rawType) && !isAllowedSlot)) {
       errors.push({
         index: i,
         path: `content.${i}.type`,
@@ -432,6 +448,43 @@ export function normalizeAndValidateDentalfyContent(
         });
         break;
       }
+      case "image_slot": {
+        const obj =
+          rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)
+            ? (rawValue as Record<string, unknown>)
+            : block;
+        const query =
+          nonEmptyString(obj.query) ||
+          nonEmptyString(block.query) ||
+          nonEmptyString(obj.altFa) ||
+          nonEmptyString(block.altFa);
+        const altFa =
+          nonEmptyString(obj.altFa) ||
+          nonEmptyString(obj.alt) ||
+          nonEmptyString(block.altFa) ||
+          query;
+        const captionFa =
+          nonEmptyString(obj.captionFa) ||
+          nonEmptyString(obj.caption) ||
+          nonEmptyString(block.captionFa) ||
+          "";
+        if (!query) {
+          errors.push({
+            index: i,
+            path: `content.${i}.value`,
+            blockType: "image_slot",
+            code: "SUBMISSION_VALIDATION_FAILED",
+            message: "Path `value.query` is required for image_slot block.",
+          });
+          continue;
+        }
+        normalized.push({
+          id,
+          type: "image_slot",
+          value: captionFa ? { query, altFa, captionFa } : { query, altFa },
+        });
+        break;
+      }
     }
   }
 
@@ -442,9 +495,46 @@ export function normalizeAndValidateDentalfyContent(
   return { ok: true, blocks: normalized, repairedCount };
 }
 
+export function extractImageSlotsFromBlocks(blocks: DentalfyBlock[]): ImageSlotRef[] {
+  const slots: ImageSlotRef[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.type !== "image_slot") continue;
+    const v =
+      b.value && typeof b.value === "object" && !Array.isArray(b.value)
+        ? (b.value as Record<string, unknown>)
+        : {};
+    const query = nonEmptyString(v.query);
+    if (!query) continue;
+    slots.push({
+      blockIndex: i,
+      blockId: b.id || `slot-${i + 1}`,
+      query,
+      altFa: nonEmptyString(v.altFa) || nonEmptyString(v.alt) || query,
+      captionFa: nonEmptyString(v.captionFa) || nonEmptyString(v.caption) || "",
+    });
+  }
+  return slots;
+}
+
+export function stripUnresolvedImageSlots(blocks: DentalfyBlock[]): {
+  blocks: DentalfyBlock[];
+  droppedCount: number;
+} {
+  let droppedCount = 0;
+  const filtered = blocks.filter((b) => {
+    if (b && b.type === "image_slot") {
+      droppedCount++;
+      return false;
+    }
+    return true;
+  });
+  return { blocks: filtered, droppedCount };
+}
+
 export function assertValidDentalfyContent(
   rawBlocks: unknown,
-  options?: { allowEmpty?: boolean }
+  options?: { allowEmpty?: boolean; allowImageSlots?: boolean }
 ): DentalfyBlock[] {
   const res = normalizeAndValidateDentalfyContent(rawBlocks, options);
   if (!res.ok) {

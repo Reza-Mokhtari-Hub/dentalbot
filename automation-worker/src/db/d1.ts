@@ -1,3 +1,4 @@
+import { saveNewMasterPromptVersion } from "../editorial/prompts.ts";
 import type { D1DatabaseLike, D1PreparedResult, D1PreparedStatementLike } from "../types.ts";
 
 /**
@@ -143,12 +144,31 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
       .run();
   }
 
-  const existingPrompt = await db
-    .prepare("SELECT id FROM prompt_versions WHERE is_active = 1 LIMIT 1")
-    .first();
+  const masterPromptV2 = [
+    "شما تحریریه علمی ارشد آکادمی دندانپزشکی دنتالفای (Dentalfy) هستید و برای دندانپزشکان عمومی، رزیدنت‌ها و دانشجویان سال‌های بالینی به زبان فارسی می‌نویسید.",
+    "لحن و سبک نگارش: متخصص به همکار؛ علمی، روان، شفاف، عمیق، زنده و کاملاً کاربردی به زبان فارسی معیار و ساختار راست‌به‌چپ (RTL). از جملات کلیشه‌ای و مقدمه‌چینی‌های تکراری (مانند «در دنیای امروز»، «در این مقاله قصد داریم به بررسی...»، «همان‌طور که می‌دانید») مطلقاً پرهیز کنید. اصطلاحات تخصصی کلیدی را در نخستین اشاره به‌طور کوتاه تعریف کرده و معادل انگلیسی دقیق را در پرانتز بیاورید.",
+    "شروع جذاب و ساختار بالینی: مقاله را با یک «قلاب بالینی» (Clinical Hook) واقعی—یک چالش یا دوراهی رایج در صندلی دندانپزشکی—آغاز کنید. هر بخش H2 باید جزئیات اجرایی، اعداد یا بازه‌های مستند در منابع ارائه‌شده، معیارهای انتخاب بیمار، موارد منع مصرف و توالی گام‌های بالینی را پوشش دهد.",
+    "اجزای الزامی مقاله جامع: (۱) قلاب بالینی و اهداف یادگیری، (۲) مبانی علمی و تحلیل انتقادی شواهد، (۳) پروتکل اجرایی و نکات عملی صندلی (Chairside Tips)، (۴) بخش اختصاصی «خطاهای رایج بالینی و پیشگیری از عوارض»، (۵) دست‌کم یک «سناریوی بالینی فرضی (آموزشی)» با برچسب صریح فرضی بودن (هرگز مطالعه یا آمار بیمار ساختگی نسازید)، (۶) جدول مقایسه‌ای یا ماتریس تصمیم‌گیری در قالب بلوک html، (۷) نکات کلیدی (Key Takeaways) و پرسش‌های متداول بالینی (FAQ)، (۸) بخش صریح «محدودیت‌های شواهد و احتیاط‌های بالینی» و فهرست منابع تاییدشده.",
+    "صداقت علمی و پرهیز از جعل: هرگز مطالعه، نویسنده، دوز دارو، درصد یا آمار ساختگی تولید نکنید. هر جا منابع پژوهش جزئیات عددی یا مقایسه مستقیم ندارند، صریحاً بیان کنید که شواهد ارائه‌شده محدود یا نیازمند پژوهش بیشتر است.",
+    "سئو استاندارد: عنوان جستجوپذیر و دقیق، خلاصه اجرایی شفاف، تیترهای سلسله‌مراتبی منطقی و کلمات کلیدی طبیعی بدون Keyword Stuffing.",
+  ].join("\n\n");
 
-  if (!existingPrompt) {
-    const defaultMasterPrompt = [
+  const seoInstructionsV2 =
+    "تولید عنوان سئوی حداکثر ۶۵ کاراکتر، متا دیسکریپشن ۱۴۵ کاراکتری شفاف و کاربردی، اسلاگ استاندارد انگلیسی kebab-case، ساختار منظم H2/H3، و کلمات کلیدی طبیعی منطبق بر نیت جستجوی دندانپزشکان.";
+  const clinicalSafetyNotesV2 =
+    "محتوا صرفاً جنبه آموزش علمی دارد و جایگزین تشخیص، معاینه بالینی یا طرح درمان اختصاصی توسط دندانپزشک نیست. در موضوعات پرریسک (دوز دارو، جراحی، ایمپلنت، آنتی‌بیوتیک، اطفال، اورژانس) هشدار بازبینی تخصصی و بیان صریح محدودیت شواهد الزامی است. سناریوهای آموزشی باید صریحاً با برچسب «سناریوی بالینی فرضی (آموزشی)» مشخص شوند.";
+  const styleGuidelinesV2 =
+    "شروع با قلاب بالینی، استفاده از تیترهای H2 و H3 عمیق، نکات عملی صندلی، بخش خطاهای رایج، سناریوی بالینی فرضی برچسب‌خورده، جدول مقایسه‌ای html خوانا، لیست‌های گام‌به‌گام، نکات کلیدی، FAQ و پرهیز کامل از حشو و جملات کلی.";
+
+  const promptCountRow = await db
+    .prepare("SELECT COUNT(*) as cnt, COALESCE(MAX(version_number), 0) as maxVer FROM prompt_versions")
+    .first<{ cnt: number; maxVer: number }>();
+  const existingActivePrompt = await db
+    .prepare("SELECT id, version_number FROM prompt_versions WHERE is_active = 1 ORDER BY version_number DESC LIMIT 1")
+    .first<{ id: string; version_number: number }>();
+
+  if (!promptCountRow || Number(promptCountRow.cnt) === 0) {
+    const legacyV1Prompt = [
       "شما تحریریه علمی ارشد آکادمی دندانپزشکی دنتالفای (Dentalfy) هستید.",
       "هدف: تولید مقالات آموزشی عمیق، کاربردی، علمی و کاملاً مستند برای دانشجویان دندانپزشکی و دندانپزشکان فارسی‌زبان.",
       "زبان و لحن: فارسی معیار، علمی، روان، بدون تکرار یا حشو و زوائد، با ساختار کامل راست‌به‌چپ (RTL). برای اصطلاحات تخصصی کلیدی، معادل دقیق انگلیسی را در پرانتز ذکر کنید.",
@@ -163,11 +183,11 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
           id, version_number, master_prompt, seo_instructions, clinical_safety_notes,
           style_guidelines, target_audience, language, change_summary, editor_name,
           approval_status, is_active, proposed_by_ai, approved_at
-        ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 1, 0, datetime('now'))`
+        ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'superseded', 0, 0, datetime('now'))`
       )
       .bind(
         "prompt-v1",
-        defaultMasterPrompt,
+        legacyV1Prompt,
         "تولید عنوان سئوی حداکثر ۶۵ کاراکتر، متا دیسکریپشن ۱۴۵ کاراکتری شفاف، اسلاگ طبیعی انگلیسی یا فینگلیش استاندارد، و پیشنهاد لینک داخلی مرتبط با دسته‌بندی.",
         "محتوا صرفاً جنبه آموزش علمی دارد و جایگزین تشخیص یا طرح درمان اختصاصی توسط دندانپزشک نیست. در موضوعات پرریسک (دوز دارو، جراحی، ایمپلنت، آنتی‌بیوتیک، اطفال، اورژانس) هشدار بازبینی تخصصی الزامی است.",
         "استفاده از تیترهای H2 و H3 منظم، لیست‌های نکته‌محور، جداول مقایسه‌ای خوانا و پرهیز از ادعاهای مطلق بدون پشتوانه کارآزمایی یا گایدلاین.",
@@ -177,6 +197,34 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
         "Dentalfy System"
       )
       .run();
+
+    await saveNewMasterPromptVersion({
+      db,
+      masterPrompt: masterPromptV2,
+      seoInstructions: seoInstructionsV2,
+      clinicalSafetyNotes: clinicalSafetyNotesV2,
+      styleGuidelines: styleGuidelinesV2,
+      targetAudience: "دانشجویان دندانپزشکی، رزیدنت‌ها و دندانپزشکان عمومی و متخصص",
+      language: "fa-IR",
+      changeSummary: "نسخه ۲: مقالات عمیق و جامع بالینی با قلاب بالینی، نکات صندلی، خطاهای رایج، سناریوی فرضی برچسب‌خورده، جدول html و بخش محدودیت شواهد",
+      editorName: "Dentalfy System",
+      proposedByAi: false,
+      autoActivate: true,
+    });
+  } else if (Number(promptCountRow.maxVer || 0) === 1 && existingActivePrompt?.id === "prompt-v1") {
+    await saveNewMasterPromptVersion({
+      db,
+      masterPrompt: masterPromptV2,
+      seoInstructions: seoInstructionsV2,
+      clinicalSafetyNotes: clinicalSafetyNotesV2,
+      styleGuidelines: styleGuidelinesV2,
+      targetAudience: "دانشجویان دندانپزشکی، رزیدنت‌ها و دندانپزشکان عمومی و متخصص",
+      language: "fa-IR",
+      changeSummary: "ارتقای خودکار به نسخه ۲ برای مقالات بلند، عمیق، غیرکلیشه‌ای و مبتنی بر شواهد",
+      editorName: "Dentalfy System",
+      proposedByAi: false,
+      autoActivate: true,
+    });
   }
 
   const taxCount = await db.prepare("SELECT COUNT(*) as cnt FROM topic_taxonomy").first<{ cnt: number }>();

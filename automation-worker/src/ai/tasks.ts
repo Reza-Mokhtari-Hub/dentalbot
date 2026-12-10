@@ -13,6 +13,7 @@ export interface TaskSpecification {
   minQualityThreshold: number;
   preferredOutputFormat: "json" | "persian_blocks_json" | "persian_text" | "metadata_json";
   isEditorialCritical: boolean;
+  requiresVision?: boolean;
   runInLevel3TestCenter: boolean;
   requiredJsonKeys?: string[];
   testPrompt: {
@@ -99,8 +100,8 @@ export const TASK_REGISTRY: Record<CanonicalTaskType, TaskSpecification> = {
     requiresJson: true,
     requiresPersian: true,
     minContextWindow: 8192,
-    maxOutputTokens: 1500,
-    defaultTimeoutMs: 40000,
+    maxOutputTokens: 2400,
+    defaultTimeoutMs: 45000,
     minQualityThreshold: 75,
     preferredOutputFormat: "json",
     isEditorialCritical: true,
@@ -122,8 +123,8 @@ export const TASK_REGISTRY: Record<CanonicalTaskType, TaskSpecification> = {
     requiresJson: true,
     requiresPersian: true,
     minContextWindow: 8192,
-    maxOutputTokens: 1600,
-    defaultTimeoutMs: 40000,
+    maxOutputTokens: 3200,
+    defaultTimeoutMs: 45000,
     minQualityThreshold: 75,
     preferredOutputFormat: "json",
     isEditorialCritical: true,
@@ -214,7 +215,7 @@ export const TASK_REGISTRY: Record<CanonicalTaskType, TaskSpecification> = {
     requiresJson: true,
     requiresPersian: true,
     minContextWindow: 4096,
-    maxOutputTokens: 800,
+    maxOutputTokens: 1200,
     defaultTimeoutMs: 30000,
     minQualityThreshold: 75,
     preferredOutputFormat: "metadata_json",
@@ -282,8 +283,8 @@ export const TASK_REGISTRY: Record<CanonicalTaskType, TaskSpecification> = {
     requiresJson: true,
     requiresPersian: true,
     minContextWindow: 4096,
-    maxOutputTokens: 1000,
-    defaultTimeoutMs: 30000,
+    maxOutputTokens: 1800,
+    defaultTimeoutMs: 35000,
     minQualityThreshold: 75,
     preferredOutputFormat: "json",
     isEditorialCritical: false,
@@ -443,6 +444,51 @@ export const TASK_REGISTRY: Record<CanonicalTaskType, TaskSpecification> = {
       systemPrompt: "Compare topics for semantic duplication. Return ONLY valid JSON.",
       userPrompt: 'Return JSON: { "isDuplicate": false, "reason": "Distinct clinical angle" }.',
       expectedJsonKeys: ["isDuplicate"],
+    },
+  },
+  image_query_generation: {
+    canonicalKey: "image_query_generation",
+    labelFa: "تولید کوئری هوشمند تصویر (Image Query Generation)",
+    descriptionFa: "تبدیل عنوان مقاله و تیتر بخش‌ها به عبارات دقیق بالینی انگلیسی برای جستجوی تصویر مرتبط",
+    aliases: ["image_query_generation"],
+    requiresJson: true,
+    requiresPersian: false,
+    minContextWindow: 4096,
+    maxOutputTokens: 900,
+    defaultTimeoutMs: 25000,
+    minQualityThreshold: 70,
+    preferredOutputFormat: "json",
+    isEditorialCritical: false,
+    runInLevel3TestCenter: true,
+    requiredJsonKeys: ["featuredQueries"],
+    testPrompt: {
+      systemPrompt: "Generate specific clinical English stock/medical image search queries. Return ONLY valid JSON.",
+      userPrompt:
+        'Return JSON: { "featuredQueries": ["rubber dam isolation molar", "endodontic access cavity"], "sectionQueries": {} }.',
+      expectedJsonKeys: ["featuredQueries"],
+    },
+  },
+  image_relevance_check: {
+    canonicalKey: "image_relevance_check",
+    labelFa: "ارزیابی ارتباط بصری تصویر (Image Relevance Check)",
+    descriptionFa: "تطبیق تصویر کاندید با موضوع علمی بخش و رد تصاویر نامرتبط یا تبلیغاتی با کمک بینایی ماشین",
+    aliases: ["image_relevance_check"],
+    requiresJson: true,
+    requiresPersian: false,
+    minContextWindow: 4096,
+    maxOutputTokens: 500,
+    defaultTimeoutMs: 25000,
+    minQualityThreshold: 72,
+    preferredOutputFormat: "json",
+    isEditorialCritical: false,
+    requiresVision: true,
+    runInLevel3TestCenter: false,
+    requiredJsonKeys: ["relevant"],
+    testPrompt: {
+      systemPrompt: "Evaluate whether a dental image matches a clinical section topic. Return ONLY valid JSON.",
+      userPrompt:
+        'Return JSON: { "relevant": true, "confidence": 0.9, "reason": "Shows dental molar isolation diagram" }.',
+      expectedJsonKeys: ["relevant"],
     },
   },
 };

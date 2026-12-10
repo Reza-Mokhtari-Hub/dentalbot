@@ -44,6 +44,10 @@ const ALL_MIGRATIONS_SQL = [
   "0008_submission_verification_and_quality_gate.sql",
   "0009_quality_explainability.sql",
   "0010_database_storage_cleanup.sql",
+  "0011_long_article_pipeline.sql",
+  "0012_task_model_preferences.sql",
+  "0013_model_benchmarks.sql",
+  "0014_image_diagnostics_and_section_counts.sql",
 ]
   .map((file) => fs.readFileSync(new URL(`../migrations/${file}`, import.meta.url), "utf8"))
   .join("\n");

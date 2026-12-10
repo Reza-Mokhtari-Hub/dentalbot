@@ -624,7 +624,7 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
     assert.equal(isKnownTaskKey("seo_metadata"), true);
     assert.equal(isKnownTaskKey("non_existent_task"), false);
     assert.throws(() => normalizeTaskKey("definitely_invalid_task"), UnknownTaskError);
-    assert.equal(Object.keys(TASK_REGISTRY).length, 19);
+    assert.equal(Object.keys(TASK_REGISTRY).length, 21);
 
     // #24: strict_chain_only restricts candidates solely to task_model_routes
     await env.DB.prepare("UPDATE ai_task_configs SET fallback_policy='strict_chain_only' WHERE task_key='title_generation'").run();
@@ -955,6 +955,8 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
           categoryName: "اندودنتیکس",
           overallScore: 90,
           passed: true,
+          featuredQueries: ["endodontic irrigation protocol"],
+          sectionQueries: {},
         }),
       });
     };
@@ -970,11 +972,11 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
     assert.equal(l2Cached.fromCache, true);
     assert.equal(l2Calls, callsAfterFirst);
 
-    // #40: Level 3 tests 15 canonical tasks & stops early on quota error
+    // #40: Level 3 tests 16 canonical tasks & stops early on quota error
     const level3Tasks = getLevel3TestTasks();
-    assert.equal(level3Tasks.length, 15);
+    assert.equal(level3Tasks.length, 16);
     const l3Suite = await runModelTaskCompatibilitySuite(env, "p-ok", "healthy-pro", { adapterFactory: factory });
-    assert.equal(l3Suite.passedCount, 15);
+    assert.equal(l3Suite.passedCount, 16);
 
     let l3Calls = 0;
     const l3RateLimit = await runModelTaskCompatibilitySuite(env, "p-ok", "healthy-pro", {

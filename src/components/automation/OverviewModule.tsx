@@ -226,9 +226,16 @@ export function OverviewModule({
                 <div className="flex items-start gap-3">
                   <UserCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <div className="space-y-1">
-                    <p className="text-xs font-extrabold text-emerald-900 dark:text-emerald-200">
-                      حساب نویسنده دنتالفای متصل است: {conn?.authorName || conn?.authorEmail}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-extrabold text-emerald-900 dark:text-emerald-200">
+                        حساب نویسنده دنتالفای متصل است: {conn?.authorName || conn?.authorEmail}
+                      </p>
+                      {overview?.mediaPreflight?.canUpload && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 text-[10px] font-bold">
+                          آپلود تصویر آماده است
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-emerald-800 dark:text-emerald-300/90 leading-relaxed">
                       ارسال مقالات با نشست رسمی نویسنده از طریق{" "}
                       <code dir="ltr" className="mx-1 font-mono">POST /api/posts/create</code> انجام می‌شود (نقش:{" "}
@@ -316,6 +323,38 @@ export function OverviewModule({
 
         return null;
       })()}
+
+      {/* Media Upload Preflight Warning Banner */}
+      {overview?.mediaPreflight && !overview.mediaPreflight.canUpload && (
+        <div className="bg-rose-50/90 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-extrabold text-rose-900 dark:text-rose-200">
+                  پیش‌نیاز آپلود تصویر فعال نیست (آپلود رسانه به دنتالفای غیرفعال است)
+                </p>
+                {overview.mediaPreflight.errorCode && (
+                  <span dir="ltr" className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300">
+                    {overview.mediaPreflight.errorCode}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-rose-800 dark:text-rose-300/90 leading-relaxed">
+                {overview.mediaPreflight.message}
+                {overview.mediaPreflight.actionHint ? ` (${overview.mediaPreflight.actionHint})` : ""}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab("author_connection")}
+            className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+          >
+            راه‌اندازی اتصال نویسنده
+          </button>
+        </div>
+      )}
 
       {/* Cloudflare Workers AI Runtime Status Notice (Non-blocking for other providers) */}
       {overview?.workersAiRuntime?.status === "configuration_missing" &&
