@@ -542,7 +542,27 @@ export function buildSectionEvidencePackets(
       refIndex,
     }));
 
-    const formattedEvidence = packetRefs
+    const sanitizeCell = (raw: string, maxLen = 140) =>
+      String(raw || "")
+        .replace(/\|/g, "،")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, maxLen) || "—";
+
+    const evidenceTableHeader =
+      `| ردیف | مطالعه و سال | نوع مطالعه | شناسه معتبر | چکیده و یافته‌های کلیدی |\n` +
+      `| --- | --- | --- | --- | --- |\n` +
+      packetRefs
+        .map((r) => {
+          const studyLabel = sanitizeCell(`${r.title} (${r.authors}, ${r.journal}, ${r.year})`, 110);
+          const typeLabel = sanitizeCell(r.studyType, 40);
+          const idLabel = sanitizeCell(r.doi ? `DOI:${r.doi}` : r.pmid ? `PMID:${r.pmid}` : r.url, 60);
+          const findingLabel = sanitizeCell(r.fullTextExcerpt || r.abstractSnippet || r.title, 180);
+          return `| [${r.refIndex}] | ${studyLabel} | ${typeLabel} | ${idLabel} | ${findingLabel} |`;
+        })
+        .join("\n");
+
+    const formattedDetails = packetRefs
       .map((r) => {
         const parts = [
           `[${r.refIndex}] ${r.title} (${r.authors}, ${r.journal}, ${r.year}) DOI:${r.doi || "N/A"} PMID:${r.pmid || "N/A"} Type:${r.studyType}`,
@@ -552,6 +572,8 @@ export function buildSectionEvidencePackets(
         return parts.join("\n");
       })
       .join("\n\n");
+
+    const formattedEvidence = `جدول شواهد بخش:\n${evidenceTableHeader}\n\nجزئیات چکیده و متن شواهد:\n${formattedDetails}`;
 
     return {
       sectionIndex,

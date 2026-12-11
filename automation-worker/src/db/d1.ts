@@ -127,21 +127,45 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
 
   if (!existingSettings) {
     const nextReview = new Date(Date.now() + 14 * 86400000).toISOString();
-    await db
-      .prepare(
-        `INSERT INTO automation_settings (
-          id, is_enabled, is_paused, free_only_mode, allow_paid_fallback,
-          dentalfy_base_url, default_language, timezone, next_prompt_review_at
-        ) VALUES (?, 0, 0, 1, 0, ?, ?, ?, ?)`
-      )
-      .bind(
-        "default",
-        defaults?.dentalfyBaseUrl || "https://dentalfy.ir",
-        defaults?.defaultLanguage || "fa-IR",
-        defaults?.defaultTimezone || "Asia/Tehran",
-        nextReview
-      )
-      .run();
+    const colsInfo = await db
+      .prepare("PRAGMA table_info('automation_settings')")
+      .all<{ name: string }>()
+      .catch(() => ({ results: [] as Array<{ name: string }> }));
+    const hasMinCols = (colsInfo.results || []).some((c) => c.name === "min_word_count_standard");
+    if (hasMinCols) {
+      await db
+        .prepare(
+          `INSERT INTO automation_settings (
+            id, is_enabled, is_paused, free_only_mode, allow_paid_fallback,
+            dentalfy_base_url, default_language, timezone, next_prompt_review_at,
+            min_word_count_standard, min_word_count_deep
+          ) VALUES (?, 0, 0, 1, 0, ?, ?, ?, ?, 1600, 2560)`
+        )
+        .bind(
+          "default",
+          defaults?.dentalfyBaseUrl || "https://dentalfy.ir",
+          defaults?.defaultLanguage || "fa-IR",
+          defaults?.defaultTimezone || "Asia/Tehran",
+          nextReview
+        )
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO automation_settings (
+            id, is_enabled, is_paused, free_only_mode, allow_paid_fallback,
+            dentalfy_base_url, default_language, timezone, next_prompt_review_at
+          ) VALUES (?, 0, 0, 1, 0, ?, ?, ?, ?)`
+        )
+        .bind(
+          "default",
+          defaults?.dentalfyBaseUrl || "https://dentalfy.ir",
+          defaults?.defaultLanguage || "fa-IR",
+          defaults?.defaultTimezone || "Asia/Tehran",
+          nextReview
+        )
+        .run();
+    }
   }
 
   const masterPromptV2 = [

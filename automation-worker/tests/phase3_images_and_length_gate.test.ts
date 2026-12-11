@@ -1035,4 +1035,113 @@ describe("Phase 3: Media Preflight, Smart Queries, Vision Check, 1-Image-Per-Hop
     assert.equal(patchedBodies[0].content.filter((b: any) => b.type === "image").length, 1);
     assert.ok(!patchedBodies[0].content.some((b: any) => b.type === "image_slot"));
   });
+
+  it("6. Mocked fetch diagnostics record no-candidates, oversize image (>2.2MB) download errors, and upload 401 auth errors cleanly", async () => {
+    const { env } = await setupPhase3Env({ authMode: "author_session", connectAuthor: true });
+    env.LOCAL_DENTALFY_FETCH = async (reqPath) => {
+      if (reqPath === "/api/media/list") return new Response(JSON.stringify([]), { status: 200 });
+      if (reqPath === "/api/media/upload") {
+        return new Response(JSON.stringify({ error: "Unauthorized author session" }), { status: 401 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    // a) No candidates returned by any provider -> not_found + providerDiagnostics preserved
+    const noCandFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      if (u.startsWith("https://commons.wikimedia.org")) return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const noCandRes = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-nocand-6a",
+      title: "ایزولاسیون رابردم",
+      aiQueries: ["rubber dam isolation molar"],
+      externalFetchFn: noCandFetch,
+    });
+    assert.equal(noCandRes.status, "not_found");
+    assert.equal(noCandRes.candidatesFound, 0);
+    assert.ok(Array.isArray(noCandRes.providerDiagnostics) && noCandRes.providerDiagnostics.length >= 1);
+
+    // b) Oversize image (>2.2MB) -> rejected cleanly & recorded in downloadErrors
+    const oversizeFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-huge-6b",
+                title: "Rubber dam isolation molar high-res clinical",
+                url: "https://cdn.example.org/huge-molar.jpg",
+                width: 1400,
+                height: 800,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      const tooBig = new Uint8Array(2_400_000);
+      return new Response(toBody(tooBig), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", "Content-Length": String(tooBig.byteLength) },
+      });
+    }) as typeof fetch;
+
+    const oversizeRes = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-oversize-6b",
+      title: "ایزولاسیون رابردم",
+      aiQueries: ["rubber dam isolation molar"],
+      externalFetchFn: oversizeFetch,
+      enableVisionCheck: false,
+    });
+    assert.equal(oversizeRes.status, "failed");
+    const ovHugeDiag = oversizeRes.providerDiagnostics?.find((d) => d.provider === "openverse");
+    assert.ok(ovHugeDiag && ovHugeDiag.downloadErrors.length >= 1);
+
+    // c) Upload auth error (401) -> fails visibly & records uploadErrors
+    const validBytes = makeValidJpegBytes(1400, 800, 91);
+    const authFailFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.startsWith("https://api.openverse.org")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: "ov-auth-6c",
+                title: "Rubber dam isolation molar clinical",
+                url: "https://cdn.example.org/auth-fail-molar.jpg",
+                width: 1400,
+                height: 800,
+                license: "cc0",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.startsWith("https://commons.wikimedia.org")) return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
+      return new Response(toBody(validBytes), { status: 200, headers: { "Content-Type": "image/jpeg" } });
+    }) as typeof fetch;
+
+    const authErrRes = await acquireAndUploadFeaturedImage({
+      env,
+      jobId: "job-autherr-6c",
+      title: "ایزولاسیون رابردم",
+      aiQueries: ["rubber dam isolation molar"],
+      externalFetchFn: authFailFetch,
+      enableVisionCheck: false,
+    });
+    assert.equal(authErrRes.status, "failed");
+    assert.ok(String(authErrRes.errorCode || "").includes("UNAUTHORIZED"));
+    const ovAuthDiag = authErrRes.providerDiagnostics?.find((d) => d.provider === "openverse");
+    assert.ok(ovAuthDiag && ovAuthDiag.uploadErrors.length >= 1);
+  });
 });
+

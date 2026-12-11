@@ -7,6 +7,7 @@ import {
   toPublicAuthorConnection,
 } from "./authorAuth.ts";
 import { DentalfyContentValidationError, normalizeAndValidateDentalfyContent } from "./content.ts";
+import { parseDbUtc } from "../ai/health.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import { decryptSecret } from "../security/crypto.ts";
 import type { AuthorAuthMode, DentalfyBlock, WorkerEnv } from "../types.ts";
@@ -767,7 +768,8 @@ export async function checkDentalfyMediaUploadPreflight(
     };
   }
 
-  if (row.rate_limited_until && Date.parse(row.rate_limited_until) > Date.now()) {
+  const rateLimitedMs = parseDbUtc(row.rate_limited_until);
+  if (rateLimitedMs !== null && rateLimitedMs > Date.now()) {
     return {
       canUpload: false,
       authMode,

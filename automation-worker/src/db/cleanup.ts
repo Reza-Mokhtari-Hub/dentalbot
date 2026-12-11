@@ -1,4 +1,5 @@
 import { hasColumn, hasTable } from "../ai/config.ts";
+import { parseDbUtc } from "../ai/health.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import { getZonedParts, isValidIanaTimezone } from "../scheduler/engine.ts";
 import type { D1DatabaseLike } from "../types.ts";
@@ -736,11 +737,13 @@ export function computeNextScheduledCleanupAt(
   const start = parseHhMm(cfg.preferredWindowStart) || { hour: 3, minute: 0 };
 
   if (cfg.scheduleFrequency === "every_6_hours") {
-    const baseMs = cfg.lastCleanupAt ? Math.max(nowUtc.getTime(), Date.parse(cfg.lastCleanupAt) + 6 * 3600_000) : nowUtc.getTime() + 60_000;
+    const lastMs = parseDbUtc(cfg.lastCleanupAt);
+    const baseMs = lastMs !== null ? Math.max(nowUtc.getTime(), lastMs + 6 * 3600_000) : nowUtc.getTime() + 60_000;
     return new Date(baseMs).toISOString();
   }
   if (cfg.scheduleFrequency === "every_12_hours") {
-    const baseMs = cfg.lastCleanupAt ? Math.max(nowUtc.getTime(), Date.parse(cfg.lastCleanupAt) + 12 * 3600_000) : nowUtc.getTime() + 60_000;
+    const lastMs = parseDbUtc(cfg.lastCleanupAt);
+    const baseMs = lastMs !== null ? Math.max(nowUtc.getTime(), lastMs + 12 * 3600_000) : nowUtc.getTime() + 60_000;
     return new Date(baseMs).toISOString();
   }
 
@@ -761,8 +764,8 @@ export function computeNextScheduledCleanupAt(
     }
     if (guess > nowUtc.getTime() + 30_000) {
       if (cfg.scheduleFrequency === "weekly" && cfg.lastCleanupAt) {
-        const lastMs = Date.parse(cfg.lastCleanupAt);
-        if (Number.isFinite(lastMs) && guess - lastMs < 6 * 86400_000) {
+        const lastMs = parseDbUtc(cfg.lastCleanupAt);
+        if (lastMs !== null && guess - lastMs < 6 * 86400_000) {
           continue;
         }
       }
@@ -1687,8 +1690,8 @@ export async function getStorageOverview(
     const latestSnap = await db
       .prepare("SELECT captured_at FROM storage_snapshots ORDER BY captured_at DESC LIMIT 1")
       .first<{ captured_at: string }>();
-    const latestMs = latestSnap?.captured_at ? Date.parse(latestSnap.captured_at) : 0;
-    if (!Number.isFinite(latestMs) || now.getTime() - latestMs >= 15 * 60_000) {
+    const latestMs = parseDbUtc(latestSnap?.captured_at) ?? 0;
+    if (latestMs === 0 || now.getTime() - latestMs >= 15 * 60_000) {
       await captureStorageSnapshot(db, {
         now,
         totalRecords,
@@ -2002,8 +2005,8 @@ async function acquireCleanupLock(
     .first<Record<string, any>>();
 
   if (existing && existing.status === "active") {
-    const expMs = Date.parse(String(existing.expires_at || ""));
-    if (Number.isFinite(expMs) && expMs > now.getTime()) {
+    const expMs = parseDbUtc(String(existing.expires_at || ""));
+    if (expMs !== null && expMs > now.getTime()) {
       return {
         acquired: false,
         activeExecutionId: String(existing.execution_id),
@@ -2925,8 +2928,8 @@ export async function evaluateScheduledCleanupCron(
 
   let periodKey = `daily:${localDateKey}`;
   if (settings.lastCleanupAt) {
-    const lastMs = Date.parse(settings.lastCleanupAt);
-    if (Number.isFinite(lastMs)) {
+    const lastMs = parseDbUtc(settings.lastCleanupAt);
+    if (lastMs !== null) {
       const elapsedHours = (now.getTime() - lastMs) / 3600_000;
       if (settings.scheduleFrequency === "daily") {
         const lastLocal = getZonedParts(new Date(lastMs), tz);

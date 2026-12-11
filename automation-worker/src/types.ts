@@ -155,6 +155,7 @@ export type JobStatus =
   | "completed"
   | "waiting_for_provider"
   | "failed"
+  | "needs_review"
   | "cancelled"
   | "paused";
 
@@ -369,6 +370,7 @@ export type FailureCategory =
   | "invalid_request"
   | "unsupported_parameter"
   | "empty_response"
+  | "output_truncated"
   | "malformed_json"
   | "invalid_response"
   | "incompatible_output_modality"
@@ -399,6 +401,7 @@ export interface GenerateTextRequest {
   images?: GenerateTextRequestImage[];
   temperature?: number;
   maxOutputTokens?: number;
+  thinkingBudget?: number | null;
   jsonMode?: boolean;
   jsonSchema?: Record<string, unknown>;
   timeoutMs?: number;
@@ -412,6 +415,8 @@ export interface GenerateTextResponse {
   latencyMs: number;
   estimatedCostUsd: number;
   isCostEstimated: boolean;
+  finishReason?: string | null;
+  truncated?: boolean;
   observedRemainingRequests?: number | null;
   observedRemainingTokens?: number | null;
   observedResetAt?: string | null;

@@ -193,10 +193,10 @@ export const ARTICLE_FORMAT_OPTIONS = [
 ];
 
 export const ARTICLE_LENGTH_OPTIONS = [
-  { value: "short", label: "خلاصه کلینیکی (۹۰۰–۱۲۰۰ کلمه)" },
-  { value: "standard", label: "استاندارد آکادمیک (۱۵۰۰–۲۰۰۰ کلمه)" },
-  { value: "detailed", label: "تفصیلی تخصصی (۲۲۰۰–۳۰۰۰ کلمه)" },
-  { value: "comprehensive", label: "مرجع جامع (۳۲۰۰+ کلمه)" },
+  { value: "short", label: "خلاصه کلینیکی (هدف ۱۰۰۰ · حداقل ۸۰۰ کلمه)" },
+  { value: "standard", label: "استاندارد آکادمیک (هدف ۲۰۰۰ · حداقل ۱۶۰۰ کلمه)" },
+  { value: "detailed", label: "تفصیلی تخصصی (هدف ۲۸۰۰ · حداقل ۲۲۴۰ کلمه)" },
+  { value: "comprehensive", label: "مرجع جامع (هدف ۳۵۰۰ · حداقل ۲۸۰۰ کلمه)" },
 ];
 
 export function EditorialStrategyModule({
@@ -210,7 +210,7 @@ export function EditorialStrategyModule({
   // Section 5: Generation Defaults state
   const [genFormat, setGenFormat] = React.useState("comprehensive_guide");
   const [genDepth, setGenDepth] = React.useState("standard");
-  const [genWordCount, setGenWordCount] = React.useState(1800);
+  const [genWordCount, setGenWordCount] = React.useState(2000);
   const [genAudience, setGenAudience] = React.useState("دانشجویان دندانپزشکی و دندانپزشکان عمومی");
   const [genEnableImages, setGenEnableImages] = React.useState(true);
   const [genRequireDisclaimer, setGenRequireDisclaimer] = React.useState(true);
@@ -218,8 +218,8 @@ export function EditorialStrategyModule({
   const [defaultSubStatus, setDefaultSubStatus] = React.useState<"pending" | "draft" | "published">("pending");
   const [autoPublishEnabled, setAutoPublishEnabled] = React.useState(false);
   const [qualityThreshold, setQualityThreshold] = React.useState(85);
-  const [minWordCountStandard, setMinWordCountStandard] = React.useState(1200);
-  const [minWordCountDeep, setMinWordCountDeep] = React.useState(2200);
+  const [minWordCountStandard, setMinWordCountStandard] = React.useState(1600);
+  const [minWordCountDeep, setMinWordCountDeep] = React.useState(2560);
   const [maxRevisionAttempts, setMaxRevisionAttempts] = React.useState(2);
   const [dedupeRejectThreshold, setDedupeRejectThreshold] = React.useState(0.82);
   const [promptReviewDays, setPromptReviewDays] = React.useState(14);
@@ -344,7 +344,7 @@ export function EditorialStrategyModule({
       if (settings.generationDefaults) {
         setGenFormat(settings.generationDefaults.defaultFormat || "comprehensive_guide");
         setGenDepth(settings.generationDefaults.defaultDepth || "standard");
-        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 1800));
+        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 2000));
         setGenAudience(settings.generationDefaults.defaultAudience || "دانشجویان دندانپزشکی و دندانپزشکان عمومی");
         setGenEnableImages(settings.generationDefaults.enableImages !== false);
         setGenRequireDisclaimer(settings.generationDefaults.requireClinicalDisclaimer !== false);
@@ -385,8 +385,8 @@ export function EditorialStrategyModule({
           : "pending"
       );
       setQualityThreshold(Number(settings.quality_threshold || 85));
-      setMinWordCountStandard(Number(settings.minWordCountStandard ?? settings.min_word_count_standard ?? 1200));
-      setMinWordCountDeep(Number(settings.minWordCountDeep ?? settings.min_word_count_deep ?? 2200));
+      setMinWordCountStandard(Number(settings.minWordCountStandard ?? settings.min_word_count_standard ?? 1600));
+      setMinWordCountDeep(Number(settings.minWordCountDeep ?? settings.min_word_count_deep ?? 2560));
       setMaxRevisionAttempts(Number(settings.max_revision_attempts || 2));
       setDedupeRejectThreshold(Number(settings.dedupe_reject_threshold || 0.82));
       setPromptReviewDays(Number(settings.prompt_review_interval_days || 14));

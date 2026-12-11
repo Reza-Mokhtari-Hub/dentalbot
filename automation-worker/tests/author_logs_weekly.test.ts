@@ -424,15 +424,47 @@ describe("Author Auth, Sanitized Activity Logs, and Weekly Reports", () => {
       listModels: async () => [],
       testConnection: async () => ({ ok: true, latencyMs: 10, message: "ok" }),
       classifyError: classifyHttpError,
-      generateText: async () => ({
-        text: "ok",
-        promptTokens: 5,
-        completionTokens: 5,
-        totalTokens: 10,
-        latencyMs: 10,
-        estimatedCostUsd: 0,
-        isCostEstimated: true,
-      }),
+      generateText: async (_m, req) => {
+        if (req.systemPrompt.includes("article_writing")) {
+          const md = [
+            "## مبانی بالینی و طراحی خط خاتمه تراش",
+            "",
+            persianText + " [1]",
+            "",
+            "## آماده‌سازی سطح داخلی روکش زیرکونیا",
+            "",
+            persianText + " [1]",
+            "",
+            "## پروتکل ایزولاسیون و سمان‌گذاری نهایی",
+            "",
+            persianText,
+            "",
+            persianText,
+            "",
+            "- ایزولاسیون کامل حاشیه تراش با رابردم یا نخ رترکشن",
+            "- تمیزکاری پس از امتحان کلینیکی با خمیر غیرچرب",
+            "- استفاده از پرایمر حاوی مونومر MDP برای استحکام باند پایدار [1]",
+          ].join("\n");
+          return {
+            text: md,
+            promptTokens: 100,
+            completionTokens: 200,
+            totalTokens: 300,
+            latencyMs: 40,
+            estimatedCostUsd: 0,
+            isCostEstimated: true,
+          };
+        }
+        return {
+          text: "ok",
+          promptTokens: 5,
+          completionTokens: 5,
+          totalTokens: 10,
+          latencyMs: 10,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        };
+      },
       generateStructuredOutput: async <T = Record<string, unknown>>(_m: string, req: { systemPrompt: string }) => {
         const makeResp = (data: unknown, promptTokens = 20, completionTokens = 20, latencyMs = 20) => ({
           data: data as T,

@@ -785,6 +785,14 @@ export class GeminiAdapter implements AIProviderAdapter {
     if (req.maxOutputTokens) {
       generationConfig.maxOutputTokens = req.maxOutputTokens;
     }
+    const thinkingAllowedOnModel =
+      typeof req.thinkingBudget === "number" &&
+      (!cleanModel.toLowerCase().includes("gemini-1.") && !cleanModel.toLowerCase().includes("gemma"));
+    if (thinkingAllowedOnModel) {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: Math.max(0, Math.round(req.thinkingBudget!)),
+      };
+    }
 
     const userParts: Array<Record<string, unknown>> = [{ text: req.userPrompt }];
     if (Array.isArray(req.images)) {
@@ -805,45 +813,67 @@ export class GeminiAdapter implements AIProviderAdapter {
       }
     }
 
-    const body: Record<string, unknown> = {
-      contents: [{ role: "user", parts: userParts }],
-      generationConfig,
-    };
-    if (req.systemPrompt) {
-      body.systemInstruction = { parts: [{ text: req.systemPrompt }] };
-    }
-
-    const { res, rawText } = await fetchWithTimeoutAndSsrfCheck(
-      `${base}/models/${encodeURIComponent(cleanModel)}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": this.config.apiKey,
+    const sendGeminiRequest = async (cfg: Record<string, unknown>) => {
+      const body: Record<string, unknown> = {
+        contents: [{ role: "user", parts: userParts }],
+        generationConfig: cfg,
+      };
+      if (req.systemPrompt) {
+        body.systemInstruction = { parts: [{ text: req.systemPrompt }] };
+      }
+      return fetchWithTimeoutAndSsrfCheck(
+        `${base}/models/${encodeURIComponent(cleanModel)}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": this.config.apiKey,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      },
-      req.timeoutMs || 45000
-    );
+        req.timeoutMs || 45000
+      );
+    };
+
+    let { res, rawText } = await sendGeminiRequest(generationConfig);
+    if (!res.ok) {
+      const classified = this.classifyError(res.status, rawText, res.headers);
+      if (
+        classified.category === "unsupported_parameter" &&
+        "thinkingConfig" in generationConfig &&
+        /thinking/i.test(rawText)
+      ) {
+        const retryCfg = { ...generationConfig };
+        delete retryCfg.thinkingConfig;
+        const retryOut = await sendGeminiRequest(retryCfg);
+        res = retryOut.res;
+        rawText = retryOut.rawText;
+      }
+    }
 
     if (!res.ok) {
       throw new ProviderApiError(this.classifyError(res.status, rawText, res.headers));
     }
 
     const parsed = JSON.parse(rawText) as Record<string, any>;
+    const firstCandidate = parsed.candidates?.[0];
+    const finishReason = firstCandidate?.finishReason ? String(firstCandidate.finishReason) : null;
+    const truncated = finishReason === "MAX_TOKENS";
     const candidateText =
-      parsed.candidates?.[0]?.content?.parts
+      firstCandidate?.content?.parts
         ?.map((p: any) => p?.text || "")
         .join("") || "";
 
     if (!candidateText.trim()) {
       throw new ProviderApiError({
-        category: "empty_response",
+        category: truncated ? "output_truncated" : "empty_response",
         httpStatus: res.status,
         retryable: true,
         skipModelImmediately: false,
-        retryAfterSeconds: 2,
-        message: "Gemini returned empty response text",
+        retryAfterSeconds: truncated ? 1 : 2,
+        message: truncated
+          ? "Gemini response exhausted tokens before producing visible text (finishReason=MAX_TOKENS)"
+          : "Gemini returned empty response text",
       });
     }
 
@@ -860,6 +890,8 @@ export class GeminiAdapter implements AIProviderAdapter {
       latencyMs: Date.now() - start,
       estimatedCostUsd: 0,
       isCostEstimated: true,
+      finishReason,
+      truncated,
     };
   }
 
@@ -883,6 +915,16 @@ export class GeminiAdapter implements AIProviderAdapter {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
     } catch {
+      if (raw.truncated || raw.finishReason === "MAX_TOKENS") {
+        throw new ProviderApiError({
+          category: "output_truncated",
+          httpStatus: 200,
+          retryable: true,
+          skipModelImmediately: false,
+          retryAfterSeconds: 0,
+          message: `Gemini structured output truncated (finishReason=${raw.finishReason || "MAX_TOKENS"})`,
+        });
+      }
       throw new ProviderApiError({
         category: "malformed_json",
         httpStatus: 200,
@@ -1198,7 +1240,10 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     }
 
     const parsed = JSON.parse(rawText) as Record<string, any>;
-    const msgObj = parsed.choices?.[0]?.message || {};
+    const firstChoice = parsed.choices?.[0];
+    const finishReason = firstChoice?.finish_reason ? String(firstChoice.finish_reason) : null;
+    const truncated = finishReason === "length";
+    const msgObj = firstChoice?.message || {};
     let content = String(msgObj.content || "");
     if (!content.trim() && req.jsonMode) {
       const reasoningRaw = String(msgObj.reasoning_content || msgObj.reasoning || "");
@@ -1216,12 +1261,14 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     }
     if (!content.trim()) {
       throw new ProviderApiError({
-        category: "empty_response",
+        category: truncated ? "output_truncated" : "empty_response",
         httpStatus: res.status,
         retryable: true,
         skipModelImmediately: false,
-        retryAfterSeconds: 2,
-        message: "Provider returned empty completion",
+        retryAfterSeconds: truncated ? 1 : 2,
+        message: truncated
+          ? "Provider completion truncated before emitting visible text (finish_reason=length)"
+          : "Provider returned empty completion",
       });
     }
 
@@ -1248,6 +1295,8 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       latencyMs: Date.now() - start,
       estimatedCostUsd: Number(usage.cost || 0),
       isCostEstimated: !usage.cost,
+      finishReason,
+      truncated,
       observedRemainingRequests: obsRemReq,
       observedRemainingTokens: obsRemTok,
       observedResetAt: obsReset,
@@ -1274,6 +1323,16 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
     } catch {
+      if (raw.truncated || raw.finishReason === "length") {
+        throw new ProviderApiError({
+          category: "output_truncated",
+          httpStatus: 200,
+          retryable: true,
+          skipModelImmediately: false,
+          retryAfterSeconds: 0,
+          message: `OpenAI-compatible structured output truncated (finish_reason=${raw.finishReason || "length"})`,
+        });
+      }
       throw new ProviderApiError({
         category: "malformed_json",
         httpStatus: 200,
@@ -1513,6 +1572,8 @@ export class AnthropicAdapter implements AIProviderAdapter {
     }
     const promptTokens = Number(parsed.usage?.input_tokens || 0);
     const completionTokens = Number(parsed.usage?.output_tokens || 0);
+    const finishReason = typeof parsed.stop_reason === "string" ? parsed.stop_reason : null;
+    const truncated = finishReason === "max_tokens";
     return {
       text,
       promptTokens,
@@ -1521,6 +1582,8 @@ export class AnthropicAdapter implements AIProviderAdapter {
       latencyMs: Date.now() - start,
       estimatedCostUsd: 0,
       isCostEstimated: true,
+      finishReason,
+      truncated,
       observedRemainingRequests: parseIntHeader(res.headers, ["anthropic-ratelimit-requests-remaining"]),
       observedRemainingTokens: parseIntHeader(res.headers, ["anthropic-ratelimit-tokens-remaining"]),
       observedResetAt: res.headers.get("anthropic-ratelimit-requests-reset") || null,
@@ -1536,6 +1599,16 @@ export class AnthropicAdapter implements AIProviderAdapter {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
     } catch {
+      if (raw.truncated) {
+        throw new ProviderApiError({
+          category: "output_truncated",
+          httpStatus: 200,
+          retryable: true,
+          skipModelImmediately: false,
+          retryAfterSeconds: 1,
+          message: `Anthropic structured JSON truncated (${raw.finishReason || "max_tokens"})`,
+        });
+      }
       throw new ProviderApiError({
         category: "malformed_json",
         httpStatus: 200,

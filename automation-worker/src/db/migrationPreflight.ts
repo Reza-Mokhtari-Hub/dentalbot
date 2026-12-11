@@ -34,6 +34,7 @@ export interface ParsedMigrationContract {
   createdTables: CreateTableSpec[];
   addedColumns: AlterAddColumnSpec[];
   createdIndexes: CreateIndexSpec[];
+  dmlStatements?: string[];
 }
 
 export interface SchemaSnapshot {
@@ -211,6 +212,7 @@ export function parseMigrationContract(name: string, sql: string): ParsedMigrati
   const createdTables: CreateTableSpec[] = [];
   const addedColumns: AlterAddColumnSpec[] = [];
   const createdIndexes: CreateIndexSpec[] = [];
+  const dmlStatements: string[] = [];
 
   for (const stmt of splitSqlStatements(sql)) {
     const normalized = stmt.replace(/\s+/g, " ").trim();
@@ -270,10 +272,15 @@ export function parseMigrationContract(name: string, sql: string): ParsedMigrati
         tableName: unquoteIdentifier(indexMatch[2]),
         statementSql: `${normalized};`,
       });
+      continue;
+    }
+
+    if (/^(INSERT|UPDATE)\b/i.test(normalized)) {
+      dmlStatements.push(`${stmt.trim()};`);
     }
   }
 
-  return { name, createdTables, addedColumns, createdIndexes };
+  return { name, createdTables, addedColumns, createdIndexes, dmlStatements };
 }
 
 function buildMissingColumnAlterSql(tableName: string, col: TableColumnSpec): string | null {
@@ -547,6 +554,15 @@ export async function applyVerifiedMigrationPlan(
     for (const stmt of item.remediationStatements) {
       await db.exec(stmt);
       executedStatements.push({ migration: item.name, sql: stmt });
+    }
+
+    const matchedInput = sorted.find((m) => m.name === item.name);
+    if (matchedInput && (item.status === "pending_clean" || item.status === "partially_applied")) {
+      const contract = parseMigrationContract(matchedInput.name, matchedInput.sql);
+      for (const dml of contract.dmlStatements || []) {
+        await db.exec(dml);
+        executedStatements.push({ migration: item.name, sql: dml });
+      }
     }
 
     // Re-verify 100% of this migration's schema before recording in d1_migrations

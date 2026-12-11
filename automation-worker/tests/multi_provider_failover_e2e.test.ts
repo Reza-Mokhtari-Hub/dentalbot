@@ -781,15 +781,51 @@ describe("Comprehensive Multi-Provider Failover, Recovery & E2E Article Pipeline
       listModels: async () => [],
       testConnection: async () => ({ ok: true, latencyMs: 10, message: "ok" }),
       classifyError: classifyHttpError,
-      generateText: async () => ({
-        text: "ok",
-        promptTokens: 10,
-        completionTokens: 10,
-        totalTokens: 20,
-        latencyMs: 10,
-        estimatedCostUsd: 0,
-        isCostEstimated: true,
-      }),
+      generateText: async (_modelId, req) => {
+        if (req.systemPrompt.includes("article_writing")) {
+          executedStages.push(`${cfg.id}:writing_or_editing`);
+          const para =
+            "در مقاله «شستشوی اولتراسونیک کانال ریشه در اندودنتیکس بالینی» بررسی بالینی و مبتنی بر شواهد پروتکل‌های نوین درمان ریشه و کنترل عفونت کانال با استفاده از شستشودهنده‌های فعال اولتراسونیک ارائه می‌شود [1]. " +
+            "بر اساس راهنماهای معتبر اندودنتیکس، رعایت دقیق طول کارکرد، استفاده از محلول هیپوکلریت سدیم با غلظت استاندارد و پرهیز از اکستروژن به بافت پری‌اپیکال در پیشگیری از درد پس از درمان بسیار حیاتی است [1]. " +
+            "ارزیابی رادیوگرافیک پیش از درمان، ایزولاسیون کامل با رابردم و پایش دقیق مراحل دبریدمان مکانیکی و شیمیایی جزو اصول غیرقابل چشم‌پوشی درمان موفق به شمار می‌روند. " +
+            "همچنین دندانپزشک باید در کانال‌های دارای انحنای شدید از فایل‌های انعطاف‌پذیر غیربرنده استفاده کرده و تصمیم‌گیری نهایی را بر اساس شرایط بالینی هر بیمار اتخاذ نماید.";
+          const md = [
+            "## مقدمه و اهداف یادگیری بالینی",
+            "",
+            para,
+            "",
+            "## شواهد پژوهشی و نکات اجرایی",
+            "",
+            para,
+            "",
+            "## چک‌لیست کنترل کیفیت درمان",
+            "",
+            para,
+            "",
+            "- ایزولاسیون استاندارد با رابردم",
+            "- تعیین دقیق طول کارکرد با اپکس‌لوکیتور",
+            "- شستشوی ایمن بدون تماس با دیواره عاجی [1]",
+          ].join("\n");
+          return {
+            text: md,
+            promptTokens: 120,
+            completionTokens: 240,
+            totalTokens: 360,
+            latencyMs: 35,
+            estimatedCostUsd: 0,
+            isCostEstimated: true,
+          };
+        }
+        return {
+          text: "ok",
+          promptTokens: 10,
+          completionTokens: 10,
+          totalTokens: 20,
+          latencyMs: 10,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        };
+      },
       generateStructuredOutput: async (_modelId, req) => {
         const prompt = req.systemPrompt;
         const makeRaw = (obj: unknown) => ({

@@ -311,15 +311,44 @@ function makeMockAdapter(options?: {
     listModels: async () => [],
     testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
     classifyError: classifyHttpError,
-    generateText: async () => ({
-      text: "ok",
-      promptTokens: 10,
-      completionTokens: 10,
-      totalTokens: 20,
-      latencyMs: 5,
-      estimatedCostUsd: 0,
-      isCostEstimated: true,
-    }),
+    generateText: async (_modelId, req) => {
+      if (req.systemPrompt.includes("article_writing")) {
+        options?.stageTracker?.push("drafting");
+        const md = [
+          "## مقدمه بالینی و اهداف یادگیری",
+          "",
+          validPersianParagraph() + " [1]",
+          "",
+          "## مبانی علمی و شواهد کارآزمایی",
+          "",
+          validPersianParagraph() + " [1]",
+          "",
+          "- تایید طول کارکرد با اپکس‌لوکیتور",
+          "- تنظیم استاپ ۲ میلی‌متر کوتاه‌تر از اپکس",
+          "- اجتناب از تماس دیواره عاجی",
+          "",
+          validPersianParagraph(),
+        ].join("\n");
+        return {
+          text: md,
+          promptTokens: 50,
+          completionTokens: 150,
+          totalTokens: 200,
+          latencyMs: 15,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        };
+      }
+      return {
+        text: "ok",
+        promptTokens: 10,
+        completionTokens: 10,
+        totalTokens: 20,
+        latencyMs: 5,
+        estimatedCostUsd: 0,
+        isCostEstimated: true,
+      };
+    },
     generateStructuredOutput: async (_modelId, req) => {
       if (options?.stageTracker) {
         if (req.systemPrompt.includes("topic_planning")) options.stageTracker.push("topic_selection");

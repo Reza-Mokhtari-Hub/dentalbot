@@ -1,3 +1,4 @@
+import { parseDbUtc } from "../ai/health.ts";
 import { cleanupExpiredLogs, formatDisplayTimestamp, recordActivityLog } from "../logging/logger.ts";
 import { getZonedParts, isValidIanaTimezone } from "../scheduler/engine.ts";
 import type { D1DatabaseLike, WeeklyReportSummary } from "../types.ts";
@@ -172,9 +173,9 @@ export function shouldRunWeeklyReportAt(
 
   const anchorUtc = zonedDateTimeToUtc(local.year, local.month, local.day, hour, minute, safeTz);
   if (settings.last_generated_at) {
-    const lastGenMs = Date.parse(settings.last_generated_at);
+    const lastGenMs = parseDbUtc(settings.last_generated_at);
     // Already generated for today's scheduled anchor (or within last 12 hours)
-    if (Number.isFinite(lastGenMs) && lastGenMs >= anchorUtc.getTime() - 12 * 3600_000) {
+    if (lastGenMs !== null && lastGenMs >= anchorUtc.getTime() - 12 * 3600_000) {
       return { due: false, reason: "Weekly report already generated for this period" };
     }
   }

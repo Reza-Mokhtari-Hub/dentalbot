@@ -10,6 +10,7 @@ import { getAiOrchestrationConfig, hasColumn, hasTable, saveAiOrchestrationConfi
 import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
 import {
   mapFailureToProviderHealthStatus,
+  parseDbUtc,
   resetProviderAndModelHealth,
   sanitizeIncorrectProviderCooldowns,
 } from "./ai/health.ts";
@@ -739,7 +740,7 @@ export async function handleWorkerRequest(
       ] = await Promise.all([
         db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed' AND requested_submission_status = 'pending'").first<{ cnt: number }>(),
         db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status = 'completed'").first<{ cnt: number }>(),
-        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('failed','waiting_for_provider','failed_quality_threshold','submission_failed','submission_verification_failed','submission_pending_verification')").first<{ cnt: number }>(),
+        db.prepare("SELECT COUNT(*) as cnt FROM article_jobs WHERE status IN ('failed','needs_review','waiting_for_provider','failed_quality_threshold','submission_failed','submission_verification_failed','submission_pending_verification')").first<{ cnt: number }>(),
         db.prepare("SELECT COUNT(*) as cnt FROM topic_candidates WHERE status = 'rejected'").first<{ cnt: number }>(),
         db.prepare("SELECT AVG(overall_score) as avgScore FROM quality_reports").first<{ avgScore: number | null }>(),
         db
@@ -1673,7 +1674,7 @@ export async function handleWorkerRequest(
       let generationDefaults = {
         defaultFormat: "comprehensive_guide",
         defaultDepth: "standard",
-        defaultWordCount: 1800,
+        defaultWordCount: 2000,
         defaultAudience: "دانشجویان دندانپزشکی و دندانپزشکان عمومی",
         enableImages: true,
         requireClinicalDisclaimer: true,
@@ -1703,8 +1704,8 @@ export async function handleWorkerRequest(
         success: true,
         settings: {
           ...settings,
-          minWordCountStandard: Number(settings?.min_word_count_standard ?? 1200),
-          minWordCountDeep: Number(settings?.min_word_count_deep ?? 2200),
+          minWordCountStandard: Number(settings?.min_word_count_standard ?? 1600),
+          minWordCountDeep: Number(settings?.min_word_count_deep ?? 2560),
           upcomingRuns,
           autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
           encryptionKeyConfigured: Boolean(env.ENCRYPTION_MASTER_KEY && env.ENCRYPTION_MASTER_KEY.trim().length >= 16),
@@ -1883,11 +1884,11 @@ export async function handleWorkerRequest(
       const hasMinWordCountCols = await hasColumn(db, "automation_settings", "min_word_count_standard");
       const nextMinWordsStandard = Math.max(
         250,
-        Math.min(5000, Number(body.minWordCountStandard ?? current.min_word_count_standard ?? 1200) || 1200)
+        Math.min(5000, Number(body.minWordCountStandard ?? current.min_word_count_standard ?? 1600) || 1600)
       );
       const nextMinWordsDeep = Math.max(
         nextMinWordsStandard,
-        Math.min(8000, Number(body.minWordCountDeep ?? current.min_word_count_deep ?? 2200) || 2200)
+        Math.min(8000, Number(body.minWordCountDeep ?? current.min_word_count_deep ?? 2560) || 2560)
       );
 
       const nextRunAt = merged.is_enabled
@@ -2037,10 +2038,11 @@ export async function handleWorkerRequest(
         const stallInfo = isJobStalled(j, jSteps, now);
         const activeStep = jSteps[0] || null;
         const queueEntry = contByJob.get(String(j.id)) || null;
+        const leaseExpMs = parseDbUtc(j.lease_expires_at);
         const waitingForContinuation =
           j.status === "queued" &&
           !j.pause_reason &&
-          (!j.lease_owner || !j.lease_expires_at || Date.parse(String(j.lease_expires_at)) <= now.getTime());
+          (!j.lease_owner || leaseExpMs === null || leaseExpMs <= now.getTime());
 
         let coverImage = "";
         let inlineImagesCount = typeof j.inline_images_count === "number" ? Number(j.inline_images_count) : 0;
@@ -2301,7 +2303,7 @@ export async function handleWorkerRequest(
           waitingForContinuation:
             job.status === "queued" &&
             !job.pause_reason &&
-            (!job.lease_owner || !job.lease_expires_at || Date.parse(String(job.lease_expires_at)) <= now.getTime()),
+            (!job.lease_owner || (parseDbUtc(job.lease_expires_at) ?? 0) <= now.getTime()),
         },
         steps: enrichedSteps,
         logs: logs.results,

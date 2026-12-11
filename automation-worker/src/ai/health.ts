@@ -22,16 +22,31 @@ export interface ModelAttemptGateResult {
   nextRetryAt?: string | null;
 }
 
-export function parseUtcMs(ts: string | null | undefined): number | null {
-  if (!ts) return null;
+export function parseDbUtc(ts: string | number | null | undefined): number | null {
+  if (ts === null || ts === undefined) return null;
+  if (typeof ts === "number") {
+    return Number.isFinite(ts) ? ts : null;
+  }
   const raw = String(ts).trim();
   if (!raw) return null;
-  const normalized =
-    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(raw)
-      ? `${raw.replace(" ", "T")}Z`
-      : raw;
+  if (/^\d{10,13}$/.test(raw)) {
+    const num = Number(raw);
+    return Number.isFinite(num) ? (raw.length === 10 ? num * 1000 : num) : null;
+  }
+  let normalized = raw;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    normalized = `${raw}T00:00:00Z`;
+  } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(raw)) {
+    normalized = `${raw.replace(" ", "T")}Z`;
+  } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(raw)) {
+    normalized = `${raw.replace(" ", "T")}Z`;
+  }
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms : null;
+}
+
+export function parseUtcMs(ts: string | null | undefined): number | null {
+  return parseDbUtc(ts);
 }
 
 export function isTimestampAfter(
@@ -54,6 +69,7 @@ export function isModelSpecificFailureCategory(category: FailureCategory | strin
     category === "incompatible_output_modality" ||
     category === "invalid_request" ||
     category === "unsupported_parameter" ||
+    category === "output_truncated" ||
     category === "malformed_json" ||
     category === "empty_response" ||
     category === "invalid_response"
@@ -121,6 +137,7 @@ export function mapFailureToModelHealthStatus(category: FailureCategory | string
     case "invalid_request":
     case "unsupported_parameter":
       return "degraded";
+    case "output_truncated":
     case "malformed_json":
     case "empty_response":
     case "invalid_response":
@@ -155,6 +172,7 @@ export function mapFailureToAuditClassification(category: FailureCategory | stri
     case "unsupported_parameter":
     case "invalid_request":
       return "MODEL_UNSUPPORTED";
+    case "output_truncated":
     case "malformed_json":
     case "empty_response":
     case "invalid_response":
@@ -202,6 +220,7 @@ export function computeCooldownSeconds(
     return retryAfterSeconds ?? Math.min(300, 15 * Math.pow(2, Math.min(4, consecutiveFailures)));
   }
   if (
+    category === "output_truncated" ||
     category === "malformed_json" ||
     category === "empty_response" ||
     category === "invalid_response" ||

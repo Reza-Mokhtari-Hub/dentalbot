@@ -1,3 +1,4 @@
+import { parseDbUtc } from "../ai/health.ts";
 import type { D1DatabaseLike } from "../types.ts";
 
 export interface CategoryBalanceItem {
@@ -173,7 +174,8 @@ export async function computeCategoryBalance(
     let isCoolingDown = false;
     let cooldownRemainingHours = 0;
     if (c.last_generated_at && c.cooldown_hours > 0) {
-      const elapsedHrs = (nowMs - Date.parse(c.last_generated_at)) / 3600_000;
+      const lastGenMs = parseDbUtc(c.last_generated_at);
+      const elapsedHrs = lastGenMs !== null ? (nowMs - lastGenMs) / 3600_000 : Infinity;
       if (elapsedHrs >= 0 && elapsedHrs < c.cooldown_hours) {
         isCoolingDown = true;
         cooldownRemainingHours = Math.ceil(c.cooldown_hours - elapsedHrs);

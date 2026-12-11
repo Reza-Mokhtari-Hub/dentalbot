@@ -104,15 +104,55 @@ describe("Durable 11-Step Article Pipeline & Dentalfy Integration", () => {
       listModels: async () => [],
       testConnection: async () => ({ ok: true, latencyMs: 10, message: "ok" }),
       classifyError: classifyHttpError,
-      generateText: async () => ({
-        text: "ok",
-        promptTokens: 10,
-        completionTokens: 10,
-        totalTokens: 20,
-        latencyMs: 10,
-        estimatedCostUsd: 0,
-        isCostEstimated: true,
-      }),
+      generateText: async (_modelId, req) => {
+        if (req.systemPrompt.includes("article_writing")) {
+          if (shouldFailDraftOnce) {
+            shouldFailDraftOnce = false;
+            const { ProviderApiError } = await import("../src/providers/adapters.ts");
+            throw new ProviderApiError(classifyHttpError(404, "Model temporarily unavailable"));
+          }
+          const persianParagraph =
+            "شستشوی فعال کانال ریشه با استفاده از امواج اولتراسونیک غیرفعال (Passive Ultrasonic Irrigation) یکی از روش‌های کمکی مبتنی بر شواهد برای ارتقای ضدعفونی سیستم کانال ریشه در دندانپزشکی نوین است. " +
+            "در این روش انرژی آکوستیک سبب ایجاد جریان آکوستیک و میکروکاویتاسیون در محلول هیپوکلریت سدیم و اتیلن‌دی‌آمین تترااستیک اسید می‌شود و نفوذ محلول به ایستموس‌ها، کانال‌های جانبی و توبول‌های عاجی را افزایش می‌دهد [1]. " +
+            "بر اساس شواهد مطالعات مروری نظام‌مند و کارآزمایی‌های بالینی، رعایت فاصله دو تا سه میلی‌متری از طول کارکرد واقعی و پرهیز از فشار مستقیم به دیواره عاجی، خطر اکستروژن محلول به بافت پری‌اپیکال و ایجاد پله را به‌طور قابل توجهی کاهش می‌دهد [1]. " +
+            "در بیماران با کانال‌های منحنی یا دیواره نازک ریشه، انتخاب فایل نرم غیربرنده با توان متوسط دستگاه و فعال‌سازی در چرخه‌های کوتاه بیست ثانیه‌ای توصیه می‌شود و همواره باید بر اساس قضاوت بالینی دندانپزشک اجرا گردد.";
+          const md = [
+            "## اهداف یادگیری و مقدمه بالینی",
+            "",
+            persianParagraph,
+            "",
+            "## مبانی علمی و شواهد پژوهشی",
+            "",
+            persianParagraph,
+            "",
+            "## چک‌لیست اجرای ایمن پروتکل",
+            "",
+            "- تایید طول کارکرد با اپکس‌لوکیتور",
+            "- تنظیم استاپ ۲ میلی‌متر کوتاه‌تر از اپکس",
+            "- اجتناب از تماس فایل اولتراسونیک با دیواره عاجی",
+            "",
+            persianParagraph,
+          ].join("\n");
+          return {
+            text: md,
+            promptTokens: 100,
+            completionTokens: 200,
+            totalTokens: 300,
+            latencyMs: 25,
+            estimatedCostUsd: 0,
+            isCostEstimated: true,
+          };
+        }
+        return {
+          text: "ok",
+          promptTokens: 10,
+          completionTokens: 10,
+          totalTokens: 20,
+          latencyMs: 10,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        };
+      },
       generateStructuredOutput: async (_modelId, req) => {
         let data: any = {};
         if (req.systemPrompt.includes("topic_planning")) {

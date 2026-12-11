@@ -1,3 +1,4 @@
+import { parseDbUtc } from "../ai/health.ts";
 import type { D1DatabaseLike, ScheduleMode } from "../types.ts";
 
 export interface ScheduleSettingsRow {
@@ -332,7 +333,7 @@ export function evaluateScheduleAt(
   }
 
   const defaultSlotKey = `${local.dateStr}_${local.timeStr.slice(0, 4)}0`;
-  const parsedNextRun = settings.next_run_at ? Date.parse(settings.next_run_at) : NaN;
+  const parsedNextRun = parseDbUtc(settings.next_run_at) ?? NaN;
   const staleNextRun = !settings.next_run_at || Number.isNaN(parsedNextRun) || parsedNextRun < now.getTime() - MATCH_WINDOW_MS;
   const refreshedNextRunIso = () =>
     computeNextScheduledRunIso(settings, now, {
@@ -422,7 +423,7 @@ export function evaluateScheduleAt(
 
   // Enforce minimum hours between articles
   if (settings.last_run_at && settings.min_hours_between_articles > 0) {
-    const lastMs = Date.parse(settings.last_run_at);
+    const lastMs = parseDbUtc(settings.last_run_at) ?? NaN;
     const elapsedHrs = Number.isNaN(lastMs) ? Infinity : (now.getTime() - lastMs) / 3600_000;
     if (elapsedHrs >= 0 && elapsedHrs < settings.min_hours_between_articles) {
       return {
@@ -463,7 +464,7 @@ export function evaluateScheduleAt(
     if (ageMs <= 35 * 60_000 || ageMs > 4 * 3600_000) return false;
     const missedLocal = getZonedParts(new Date(parsedNextRun), tz);
     if (missedLocal.dateStr !== local.dateStr) return false;
-    const nextUpcomingMs = Date.parse(computeNextScheduledRunIso(settings, now));
+    const nextUpcomingMs = parseDbUtc(computeNextScheduledRunIso(settings, now)) ?? NaN;
     const minProtectedMs = Math.max(60 * 60_000, Math.max(0, Number(settings.min_hours_between_articles || 0)) * 3600_000);
     if (!Number.isNaN(nextUpcomingMs) && nextUpcomingMs - now.getTime() <= minProtectedMs) {
       return false;
@@ -511,7 +512,7 @@ export function evaluateScheduleAt(
       settings.interval_unit === "days"
         ? Math.max(1, settings.interval_value) * 86400_000
         : Math.max(1, settings.interval_value) * 3600_000;
-    const lastMs = settings.last_run_at ? Date.parse(settings.last_run_at) : NaN;
+    const lastMs = parseDbUtc(settings.last_run_at) ?? NaN;
     if (!settings.last_run_at || Number.isNaN(lastMs) || now.getTime() - lastMs >= stepMs) {
       dueByMode = true;
       modeReason = `Interval ${settings.interval_value} ${settings.interval_unit} elapsed`;
@@ -633,7 +634,7 @@ export function computeNextScheduledRunIso(
         : Math.max(1, settings.interval_value) * 3600_000;
     const minGapMs = Math.max(0, Number(settings.min_hours_between_articles || 0)) * 3600_000;
     const effectiveStepMs = Math.max(stepMs, minGapMs);
-    const lastMs = settings.last_run_at ? Date.parse(settings.last_run_at) : NaN;
+    const lastMs = parseDbUtc(settings.last_run_at) ?? NaN;
     const baseMs =
       settings.last_run_at && !Number.isNaN(lastMs)
         ? Math.max(fromDate.getTime(), lastMs + effectiveStepMs)
@@ -646,7 +647,7 @@ export function computeNextScheduledRunIso(
   ]);
   const weeklyDays = normalizeWeekdayArray(parseJsonArray<number>(settings.weekly_days_json, [1, 3, 5]), [1, 3, 5]);
   const minGapMs = Math.max(0, Number(settings.min_hours_between_articles || 0)) * 3600_000;
-  const lastRunMs = settings.last_run_at ? Date.parse(settings.last_run_at) : NaN;
+  const lastRunMs = parseDbUtc(settings.last_run_at) ?? NaN;
   const minAllowedMs = settings.last_run_at && !Number.isNaN(lastRunMs) && minGapMs > 0 ? lastRunMs + minGapMs : 0;
 
   const fromLocal = getZonedParts(fromDate, tz);
@@ -718,7 +719,7 @@ export function computeUpcomingScheduledRuns(
   for (let i = 0; i < Math.max(1, Math.min(20, count)); i++) {
     const nextIso = computeNextScheduledRunIso(simSettings, cursor);
     results.push(nextIso);
-    const nextMs = Date.parse(nextIso);
+    const nextMs = parseDbUtc(nextIso) ?? NaN;
     if (Number.isNaN(nextMs)) break;
     cursor = new Date(nextMs + 60_000);
     simSettings = { ...simSettings, last_run_at: nextIso };

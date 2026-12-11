@@ -6,6 +6,7 @@ import { getAiOrchestrationConfig, hasTable } from "./config.ts";
 import { discoverProviderModels } from "./discovery.ts";
 import {
   mapFailureToProviderHealthStatus,
+  parseDbUtc,
   recordModelFailure,
   recordModelSuccess,
 } from "./health.ts";
@@ -381,9 +382,9 @@ export async function runModelHealthTest(
       .first<Record<string, any>>();
 
     if (cached?.last_tested_at) {
-      const testedMs = Date.parse(String(cached.last_tested_at));
+      const testedMs = parseDbUtc(String(cached.last_tested_at));
       const cacheTtlMs = config.maintenance.testResultCacheMinutes * 60_000;
-      if (!Number.isNaN(testedMs) && Date.now() - testedMs < cacheTtlMs) {
+      if (testedMs !== null && Date.now() - testedMs < cacheTtlMs) {
         const cachedStatus: TestStatus =
           cached.health_status === "healthy"
             ? "PASSED"

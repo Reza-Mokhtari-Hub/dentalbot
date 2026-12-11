@@ -7,6 +7,7 @@ import { recordActivityLog } from "../logging/logger.ts";
 import type { WorkerEnv } from "../types.ts";
 import { getAiOrchestrationConfig, hasTable } from "./config.ts";
 import { discoverAllProviders } from "./discovery.ts";
+import { parseDbUtc } from "./health.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
 import { selectModelCandidatesForTask } from "./selection.ts";
 import { runModelHealthTest } from "./testing.ts";
@@ -24,6 +25,8 @@ export interface MaintenanceSummary {
   stalledRecovered?: number;
   recoveredStalledJobIds?: string[];
   queuedProcessed?: number;
+  needsReviewEscalatedCount?: number;
+  needsReviewJobIds?: string[];
 }
 
 export async function runScheduledAiMaintenance(
@@ -52,10 +55,11 @@ export async function runScheduledAiMaintenance(
 
   let discoveryRan = false;
   let discoveredProviders = 0;
+  const lastDiscoveryMs = parseDbUtc(lastDiscoveryIso);
   const discoveryDue =
     options?.force ||
-    !lastDiscoveryIso ||
-    now.getTime() - Date.parse(lastDiscoveryIso) >= config.maintenance.discoveryIntervalHours * 3600_000;
+    lastDiscoveryMs === null ||
+    now.getTime() - lastDiscoveryMs >= config.maintenance.discoveryIntervalHours * 3600_000;
 
   if (discoveryDue) {
     const disc = await discoverAllProviders(env, { adapterFactory: options?.adapterFactory });
@@ -137,6 +141,173 @@ export async function runScheduledAiMaintenance(
   };
 }
 
+export async function escalateNeedsReviewJobs(
+  env: WorkerEnv,
+  options?: {
+    now?: Date;
+    waitingMaxAgeMinutes?: number;
+    failedGraceMinutes?: number;
+    excludeJobIds?: Iterable<string>;
+  }
+): Promise<{ escalatedCount: number; escalatedJobIds: string[] }> {
+  const db = env.DB;
+  const now = options?.now || new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const waitingMaxAgeMs = Math.max(0, Number(options?.waitingMaxAgeMinutes ?? 360)) * 60_000;
+  const failedGraceMs = Math.max(0, Number(options?.failedGraceMinutes ?? 30)) * 60_000;
+  const excluded = new Set<string>(options?.excludeJobIds || []);
+
+  const colRows = await db
+    .prepare("PRAGMA table_info(article_jobs)")
+    .all<{ name: string }>()
+    .catch(() => ({ results: [] as Array<{ name: string }> }));
+  const colSet = new Set((colRows.results || []).map((c) => String(c.name || "")));
+  const hasNeedsReviewCols = colSet.has("needs_review_reason") && colSet.has("needs_review_at");
+  const hasRetryCols = colSet.has("retry_count");
+  const hasLastErrCol = colSet.has("last_error_code");
+  const hasNotifTable = await hasTable(db, "notification_events").catch(() => false);
+
+  const selectCols = [
+    "id",
+    "status",
+    "title",
+    "error_summary",
+    "updated_at",
+    "created_at",
+    hasRetryCols ? "retry_count" : "0 as retry_count",
+    hasLastErrCol ? "last_error_code" : "NULL as last_error_code",
+  ].join(", ");
+
+  const rows = await db
+    .prepare(
+      `SELECT ${selectCols}
+       FROM article_jobs
+       WHERE status IN ('waiting_for_provider', 'failed', 'failed_quality_threshold', 'submission_verification_failed', 'submission_failed')
+       ORDER BY updated_at ASC
+       LIMIT 25`
+    )
+    .all<{
+      id: string;
+      status: string;
+      title: string | null;
+      error_summary: string | null;
+      updated_at: string | null;
+      created_at: string | null;
+      retry_count: number | null;
+      last_error_code: string | null;
+    }>()
+    .catch(() => ({ results: [] }));
+
+  const escalatedJobIds: string[] = [];
+
+  for (const job of rows.results || []) {
+    if (excluded.has(job.id)) continue;
+    const refMs = parseDbUtc(job.updated_at) ?? parseDbUtc(job.created_at) ?? nowMs;
+    const ageMs = Math.max(0, nowMs - refMs);
+
+    let shouldEscalate = false;
+    let reason = "";
+
+    if (job.status === "waiting_for_provider") {
+      if (ageMs >= waitingMaxAgeMs) {
+        shouldEscalate = true;
+        reason = "توقف طولانی در وضعیت انتظار برای مدل یا سهمیه بدون بازیابی خودکار؛ نیازمند بررسی انسانی.";
+      }
+    } else if (
+      Number(job.retry_count || 0) >= 1 ||
+      job.last_error_code === "MAX_CONTINUATION_HOPS_EXCEEDED" ||
+      ageMs >= failedGraceMs
+    ) {
+      shouldEscalate = true;
+      if (job.status === "failed_quality_threshold") {
+        reason =
+          (job.error_summary && job.error_summary.trim()) ||
+          "مقاله در گیت کیفیت متوقف شد و پس از تلاش‌های مجاز نیازمند بررسی انسانی است.";
+      } else {
+        reason =
+          (job.error_summary && job.error_summary.trim()) ||
+          "خطای تکرارشونده در پردازش خودکار کار؛ نیازمند بررسی و تصمیم انسانی.";
+      }
+    }
+
+    if (!shouldEscalate) continue;
+    const cleanReason = reason.slice(0, 600);
+
+    if (hasNeedsReviewCols) {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'needs_review',
+               needs_review_reason = ?,
+               needs_review_at = ?,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               updated_at = datetime('now')
+           WHERE id = ? AND status != 'needs_review'`
+        )
+        .bind(cleanReason, nowIso, job.id)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'needs_review',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               updated_at = datetime('now')
+           WHERE id = ? AND status != 'needs_review'`
+        )
+        .bind(job.id)
+        .run();
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO job_logs (id, job_id, level, category, error_type, message, details_json)
+         VALUES (?, ?, 'warn', 'maintenance', 'needs_review', ?, ?)`
+      )
+      .bind(
+        crypto.randomUUID(),
+        job.id,
+        `کار به وضعیت نیازمند بررسی انسانی منتقل شد: ${cleanReason}`,
+        JSON.stringify({ previousStatus: job.status, escalatedAt: nowIso })
+      )
+      .run()
+      .catch(() => {});
+
+    if (hasNotifTable) {
+      await db
+        .prepare(
+          `INSERT INTO notification_events (id, type, severity, title, message, related_job_id)
+           VALUES (?, 'needs_review', 'warning', ?, ?, ?)`
+        )
+        .bind(
+          crypto.randomUUID(),
+          `نیازمند بررسی انسانی: ${job.title || job.id}`,
+          cleanReason,
+          job.id
+        )
+        .run()
+        .catch(() => {});
+    }
+
+    await recordActivityLog(db, {
+      severity: "WARNING",
+      category: "retry",
+      action: "job_escalated_needs_review",
+      description: `کار ${job.id} به دلیل «${cleanReason}» به وضعیت نیازمند بررسی انسانی (needs_review) منتقل شد.`,
+      status: "warning",
+      jobId: job.id,
+      details: { previousStatus: job.status, reason: cleanReason },
+    }).catch(() => {});
+
+    escalatedJobIds.push(job.id);
+  }
+
+  return { escalatedCount: escalatedJobIds.length, escalatedJobIds };
+}
+
 export async function recoverWaitingJobs(
   env: WorkerEnv,
   params: {
@@ -174,6 +345,8 @@ export async function recoverWaitingJobs(
   stalledRecovered: number;
   recoveredStalledJobIds: string[];
   queuedProcessed: number;
+  needsReviewEscalatedCount: number;
+  needsReviewJobIds: string[];
 }> {
   const db = env.DB;
   const now = params.now || new Date();
@@ -246,6 +419,10 @@ export async function recoverWaitingJobs(
   let availableSlots = Math.max(0, maxConcurrent - Number(activeRow?.cnt || 0));
 
   if (availableSlots === 0) {
+    const escalationRes = await escalateNeedsReviewJobs(env, { now }).catch(() => ({
+      escalatedCount: 0,
+      escalatedJobIds: [] as string[],
+    }));
     return {
       waitingJobsChecked: 0,
       waitingJobsResumed: 0,
@@ -254,6 +431,8 @@ export async function recoverWaitingJobs(
       stalledRecovered: stalledRes.recoveredCount,
       recoveredStalledJobIds: stalledRes.recoveredJobIds,
       queuedProcessed: queuedRes.queuedProcessed,
+      needsReviewEscalatedCount: escalationRes.escalatedCount,
+      needsReviewJobIds: escalationRes.escalatedJobIds,
     };
   }
 
@@ -350,6 +529,11 @@ export async function recoverWaitingJobs(
     }
   }
 
+  const escalationRes = await escalateNeedsReviewJobs(env, {
+    now,
+    excludeJobIds: resumedJobIds,
+  }).catch(() => ({ escalatedCount: 0, escalatedJobIds: [] as string[] }));
+
   return {
     waitingJobsChecked: waitingRows.results.length,
     waitingJobsResumed,
@@ -358,5 +542,7 @@ export async function recoverWaitingJobs(
     stalledRecovered: stalledRes.recoveredCount,
     recoveredStalledJobIds: stalledRes.recoveredJobIds,
     queuedProcessed: queuedRes.queuedProcessed,
+    needsReviewEscalatedCount: escalationRes.escalatedCount,
+    needsReviewJobIds: escalationRes.escalatedJobIds,
   };
 }

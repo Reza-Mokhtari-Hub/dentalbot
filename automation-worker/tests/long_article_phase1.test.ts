@@ -11,6 +11,7 @@ import {
   analyzeSectionSpecificityAndGenericity,
   evaluateArticleQuality,
 } from "../src/editorial/quality.ts";
+import { blocksToMarkdown } from "../src/dentalfy/content.ts";
 import { createArticleJob, runArticleJobPipeline } from "../src/jobs/pipeline.ts";
 import { classifyHttpError, type AIProviderAdapter } from "../src/providers/adapters.ts";
 import { handleWorkerRequest } from "../src/router.ts";
@@ -440,7 +441,35 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
       listModels: async () => [],
       testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
       classifyError: classifyHttpError,
-      generateText: async () => ({ text: "ok", promptTokens: 5, completionTokens: 5, totalTokens: 10, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true }),
+      generateText: async (_modelId, req) => {
+        if (req.systemPrompt.includes("article_writing")) {
+          writingCalls++;
+          const secIndex = writingCalls - 1;
+          const sec = outlineSections[secIndex] || outlineSections[0];
+          // Keep sections 0 >= 120 words (not thin for Stage 7) while total stays < 1600 to trigger Stage 10 article_expansion!
+          const blocks =
+            secIndex === 0
+              ? [
+                  { id: "lead-hook", type: "text" as const, value: "اکسپوز ناگهانی پالپ حین برداشت پوسیدگی عمیق یکی از چالش‌برانگیزترین تصمیم‌های بالینی روزمره است [1]." },
+                  { id: `h2-${secIndex}`, type: "heading" as const, value: { text: sec.heading, level: "h2" as const } },
+                  ...buildSectionProse(sec.heading, 130),
+                ]
+              : [
+                  { id: `h2-${secIndex}`, type: "heading" as const, value: { text: sec.heading, level: "h2" as const } },
+                  ...buildSectionProse(sec.heading, 125, secIndex === 1, secIndex === 4),
+                ];
+          return {
+            text: blocksToMarkdown(blocks) + "\n\n[1]",
+            promptTokens: 80,
+            completionTokens: 200,
+            totalTokens: 280,
+            latencyMs: 12,
+            estimatedCostUsd: 0,
+            isCostEstimated: true,
+          };
+        }
+        return { text: "ok", promptTokens: 5, completionTokens: 5, totalTokens: 10, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true };
+      },
       generateStructuredOutput: async (_modelId, req) => {
         let data: any = {};
         if (req.systemPrompt.includes("topic_planning")) {
@@ -489,33 +518,14 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
           };
         } else if (req.systemPrompt.includes("article_expansion")) {
           expansionCalls++;
+          const hMatch = /Section Heading: ([^\n]+)/.exec(req.userPrompt);
+          const secHeading = hMatch ? hMatch[1].trim() : outlineSections[0].heading;
           data = {
             title: "بخش توسعه‌یافته",
             blocks: [
-              { id: "h2-exp", type: "heading", value: { text: outlineSections[0].heading, level: "h2" } },
-              ...buildSectionProse("بخش توسعه‌یافته پوشش پالپ", 310),
+              { id: `h2-exp-${expansionCalls}`, type: "heading", value: { text: secHeading, level: "h2" } },
+              ...buildSectionProse(secHeading + " توسعه‌یافته", 550),
             ],
-          };
-        } else if (req.systemPrompt.includes("article_writing")) {
-          writingCalls++;
-          const secIndex = writingCalls - 1;
-          const sec = outlineSections[secIndex] || outlineSections[0];
-          // Deliberately make section 0 short (~80 words) to trigger bounded article_expansion automatically!
-          const blocks =
-            secIndex === 0
-              ? [
-                  { id: "lead-hook", type: "text", value: "اکسپوز ناگهانی پالپ حین برداشت پوسیدگی عمیق یکی از چالش‌برانگیزترین تصمیم‌های بالینی روزمره است." },
-                  { id: `h2-${secIndex}`, type: "heading", value: { text: sec.heading, level: "h2" } },
-                  ...buildSectionProse(sec.heading, 75),
-                ]
-              : [
-                  { id: `h2-${secIndex}`, type: "heading", value: { text: sec.heading, level: "h2" } },
-                  ...buildSectionProse(sec.heading, 310, secIndex === 1, secIndex === 4),
-                ];
-          data = {
-            title: "راهنمای جامع بالینی پوشش مستقیم پالپ با سمان‌های بیوسرامیک",
-            blocks,
-            citedReferenceIndices: [1, 2],
           };
         } else if (req.systemPrompt.includes("medical_evidence_review")) {
           data = {
@@ -597,7 +607,7 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
     const dbRow3 = await db.prepare("SELECT error_summary, status, current_stage FROM article_jobs WHERE id = ?").bind(jobId).first<any>();
     assert.equal(res.status, "completed", `Expected completed, got ${res.status}: ${res.error || dbRow3?.error_summary} (stage=${dbRow3?.current_stage})`);
     assert.equal(writingCalls, 6, "Must invoke article_writing once per section (6 sections)");
-    assert.equal(expansionCalls, 1, "Must automatically invoke article_expansion for the short section 0");
+    assert.ok(expansionCalls >= 1, `Must automatically invoke article_expansion when short (got ${expansionCalls})`);
     assert.equal(seoCalls, 1, "Must run dedicated seo_optimization call");
     assert.equal(faqCalls, 1, "Must run dedicated faq_generation call");
     assert.equal(submittedPayloads.length, 1);
@@ -666,8 +676,7 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
       listModels: async () => [],
       testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
       classifyError: classifyHttpError,
-      generateText: async () => ({ text: "ok", promptTokens: 5, completionTokens: 5, totalTokens: 10, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true }),
-      generateStructuredOutput: async (_modelId, req) => {
+      generateText: async (_modelId, req) => {
         if (req.systemPrompt.includes("article_writing")) {
           // Slow down section 1 slightly so tight maxInvocationDurationMs yields after section 1 or 2
           await new Promise((r) => setTimeout(r, 40));
@@ -675,18 +684,23 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
           const idx = match ? Number(match[1]) - 1 : 0;
           const heading = fourSections[idx]?.heading || `Section ${idx + 1}`;
           draftedSectionsCalled.push(heading);
+          const blocks: DentalfyBlock[] = [
+            { id: `h2-${idx}`, type: "heading", value: { text: heading, level: "h2" } },
+            ...buildSectionProse(heading, 380, idx === 1, idx === 2),
+          ];
           return {
-            data: {
-              title: "پروتکل باندینگ عاجی",
-              blocks: [
-                { id: `h2-${idx}`, type: "heading", value: { text: heading, level: "h2" } },
-                ...buildSectionProse(heading, 330, idx === 1, idx === 2),
-              ],
-              citedReferenceIndices: [1],
-            } as any,
-            raw: { text: "{}", promptTokens: 50, completionTokens: 120, totalTokens: 170, latencyMs: 40, estimatedCostUsd: 0, isCostEstimated: true },
+            text: blocksToMarkdown(blocks) + "\n\n[1]",
+            promptTokens: 50,
+            completionTokens: 120,
+            totalTokens: 170,
+            latencyMs: 40,
+            estimatedCostUsd: 0,
+            isCostEstimated: true,
           };
         }
+        return { text: "ok", promptTokens: 5, completionTokens: 5, totalTokens: 10, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true };
+      },
+      generateStructuredOutput: async (_modelId, req) => {
         if (req.systemPrompt.includes("seo_optimization")) {
           return {
             data: { slug: "dentin-bonding-protocol", summary: "پروتکل باندینگ عاجی.", seoTitle: "پروتکل باندینگ عاجی", seoDescription: "راهنمای علمی پروتکل باندینگ عاجی و کنترل رطوبت." } as any,
@@ -876,21 +890,30 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
       generateText: async () => ({ text: "ok", promptTokens: 5, completionTokens: 5, totalTokens: 10, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true }),
       generateStructuredOutput: async (_m, req) => {
         if (req.systemPrompt.includes("medical_evidence_review")) {
+          const isWeakSection = req.userPrompt.includes("بخش ضعیف و کلیشه‌ای");
           return {
             data: {
-              needsRevision: true,
+              needsRevision: isWeakSection,
               criticalFailures: [],
               unsupportedClaims: [],
-              moderateIssues: ["بخش دوم بسیار کوتاه و کلی است"],
+              moderateIssues: isWeakSection ? ["بخش دوم بسیار کوتاه و کلی است"] : [],
               minorImprovements: [],
-              issues: ["بخش دوم بسیار کوتاه و کلی است"],
+              issues: isWeakSection ? ["بخش دوم بسیار کوتاه و کلی است"] : [],
               persianIssues: [],
               seoIssues: [],
-              genericityScore: 68,
-              genericityIssues: ["کلیشه‌ای بودن بخش دوم"],
-              failingSectionHeadings: ["بخش ضعیف و کلیشه‌ای"],
-              rubricScores: { scientificAccuracy: 88, practicalUsefulness: 86, originality: 84, completeness: 82, educationalClarity: 86, logicalStructure: 88, persianQuality: 88, seoQuality: 86 },
-              summary: "تنها بخش دوم نیازمند بازنویسی است.",
+              genericityScore: isWeakSection ? 68 : 92,
+              genericityIssues: isWeakSection ? ["کلیشه‌ای بودن بخش دوم"] : [],
+              rubricScores: {
+                scientificAccuracy: 90,
+                practicalUsefulness: 88,
+                originality: 88,
+                completeness: isWeakSection ? 78 : 90,
+                educationalClarity: 88,
+                logicalStructure: 90,
+                persianQuality: 90,
+                seoQuality: 88,
+              },
+              summary: isWeakSection ? "این بخش نیازمند بازنویسی است." : "این بخش غنی و دقیق است.",
             } as any,
             raw: { text: "{}", promptTokens: 20, completionTokens: 20, totalTokens: 40, latencyMs: 8, estimatedCostUsd: 0, isCostEstimated: true },
           };
@@ -950,8 +973,8 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
     );
     assert.equal(getRes.status, 200);
     const getData = (await getRes.json()) as any;
-    assert.equal(getData.settings.minWordCountStandard, 1200);
-    assert.equal(getData.settings.minWordCountDeep, 2200);
+    assert.equal(getData.settings.minWordCountStandard, 1600);
+    assert.equal(getData.settings.minWordCountDeep, 2560);
 
     const putRes = await handleWorkerRequest(
       new Request("https://worker.local/api/v1/settings", {

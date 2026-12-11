@@ -509,6 +509,7 @@ export function JobsAndReportsModule({
           "submitted",
           "cancelled",
           "failed",
+          "needs_review",
           "failed_quality_threshold",
           "submission_verification_failed",
           "submission_failed",
@@ -523,6 +524,7 @@ export function JobsAndReportsModule({
         "submitted",
         "cancelled",
         "failed",
+        "needs_review",
         "failed_quality_threshold",
         "submission_verification_failed",
         "submission_failed",
@@ -1353,6 +1355,7 @@ export function JobsAndReportsModule({
   if (mode === "queue") {
     const FAILED_OR_ATTENTION_STATUSES = [
       "failed",
+      "needs_review",
       "waiting_for_provider",
       "failed_quality_threshold",
       "submission_pending_verification",
@@ -1502,6 +1505,7 @@ export function JobsAndReportsModule({
                   [
                     "paused",
                     "failed",
+                    "needs_review",
                     "waiting_for_provider",
                     "failed_quality_threshold",
                     "submission_pending_verification",
@@ -1620,6 +1624,11 @@ export function JobsAndReportsModule({
                       {needsImageRetry && (j.imageError || (j.mediaPreflight && !j.mediaPreflight.canUpload)) && !j.error_summary && (
                         <p className="text-[11px] text-amber-700 dark:text-amber-300">
                           تصویر شاخص: {j.imageError || j.mediaPreflight?.message}
+                        </p>
+                      )}
+                      {j.needs_review_reason && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                          دلیل بررسی انسانی: {j.needs_review_reason}
                         </p>
                       )}
                       {j.error_summary && (

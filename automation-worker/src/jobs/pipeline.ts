@@ -1,4 +1,5 @@
 import { hasColumn, hasTable } from "../ai/config.ts";
+import { parseDbUtc } from "../ai/health.ts";
 import {
   checkDentalfyMediaUploadPreflight,
   checkDentalfySubmissionStatus,
@@ -15,7 +16,9 @@ import {
 } from "../dentalfy/client.ts";
 import {
   DentalfyContentValidationError,
+  blocksToMarkdown,
   extractImageSlotsFromBlocks,
+  markdownToDentalfyBlocks,
   normalizeAndValidateDentalfyContent,
   stripUnresolvedImageSlots,
 } from "../dentalfy/content.ts";
@@ -29,6 +32,8 @@ import { composeLayeredSystemPrompt } from "../editorial/prompts.ts";
 import {
   analyzeSectionSpecificityAndGenericity,
   evaluateArticleQuality,
+  getDepthProfile,
+  scoreTopicSpecificity,
 } from "../editorial/quality.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
 import {
@@ -201,6 +206,7 @@ interface SchemaCapabilities {
   hasQualityExplainabilityCols: boolean;
   hasLongArticleCols: boolean;
   hasPhase3DiagnosticsCols: boolean;
+  hasAuditGapsCols: boolean;
 }
 
 async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabilities> {
@@ -215,6 +221,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasQualityExplainabilityCols,
     hasLongArticleCols,
     hasPhase3DiagnosticsCols,
+    hasAuditGapsCols,
   ] = await Promise.all([
     hasColumn(db, "job_steps", "execution_type"),
     hasColumn(db, "article_jobs", "last_heartbeat_at"),
@@ -226,6 +233,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasColumn(db, "quality_reports", "dimension_breakdown_json"),
     hasColumn(db, "automation_settings", "min_word_count_standard"),
     hasColumn(db, "article_jobs", "image_diagnostics_json"),
+    hasColumn(db, "article_jobs", "section_reviews_json"),
   ]);
   return {
     hasStepVisibilityCols,
@@ -238,6 +246,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasQualityExplainabilityCols,
     hasLongArticleCols,
     hasPhase3DiagnosticsCols,
+    hasAuditGapsCols,
   };
 }
 
@@ -368,41 +377,48 @@ async function persistSubmissionEvidence(
   }
 }
 
-function resolveTargetAndMinWords(
+export function resolveTargetAndMinWords(
   job: Record<string, any> | null | undefined,
   settings: Record<string, any> | null | undefined,
   hasLongArticleCols: boolean
-): { effectiveTargetWords: number; effectiveMinWords: number; contentDepth: string } {
+): { effectiveTargetWords: number; effectiveMinWords: number; contentDepth: string; recommendedSections: number } {
   const contentDepth = String(job?.content_depth || "standard").toLowerCase();
-  const isDeep =
-    contentDepth === "detailed" || contentDepth === "comprehensive" || contentDepth === "deep";
-  const isShort = contentDepth === "short";
+  const profile = getDepthProfile(contentDepth);
   const explicitTarget =
     job?.target_word_count && Number(job.target_word_count) > 0 ? Number(job.target_word_count) : 0;
 
-  const effectiveTargetWords =
-    explicitTarget > 0 ? explicitTarget : isDeep ? 3200 : isShort ? 950 : 2000;
+  const effectiveTargetWords = explicitTarget > 0 ? explicitTarget : profile.targetWords;
 
   if (!hasLongArticleCols) {
     return {
       effectiveTargetWords,
-      effectiveMinWords: explicitTarget > 0 ? Math.max(250, Math.round(explicitTarget * 0.65)) : 250,
-      contentDepth,
+      effectiveMinWords: explicitTarget > 0 ? Math.max(250, Math.round(explicitTarget * 0.8)) : 250,
+      contentDepth: profile.key,
+      recommendedSections: profile.sectionCount,
     };
   }
 
-  const settingsMinStd = Math.max(300, Number(settings?.min_word_count_standard ?? 1200));
-  const settingsMinDeep = Math.max(600, Number(settings?.min_word_count_deep ?? 2200));
-  const effectiveMinWords = isDeep
-    ? settingsMinDeep
-    : isShort
-    ? Math.min(700, settingsMinStd)
-    : settingsMinStd;
+  const settingsMinStd = Math.max(300, Number(settings?.min_word_count_standard ?? 1600));
+  const settingsMinDeep = Math.max(600, Number(settings?.min_word_count_deep ?? 2560));
+
+  let effectiveMinWords: number;
+  if (explicitTarget > 0) {
+    effectiveMinWords = Math.max(300, Math.round(explicitTarget * 0.8));
+  } else if (profile.key === "short") {
+    effectiveMinWords = Math.min(profile.minWords, Math.max(800, settingsMinStd));
+  } else if (profile.key === "comprehensive") {
+    effectiveMinWords = Math.max(profile.minWords, settingsMinDeep);
+  } else if (profile.key === "detailed") {
+    effectiveMinWords = settingsMinDeep === 2560 ? profile.minWords : Math.max(profile.minWords, settingsMinDeep);
+  } else {
+    effectiveMinWords = settingsMinStd;
+  }
 
   return {
     effectiveTargetWords,
     effectiveMinWords,
-    contentDepth,
+    contentDepth: profile.key,
+    recommendedSections: profile.sectionCount,
   };
 }
 
@@ -1862,6 +1878,7 @@ export function isJobStalled(
     "paused",
     "failed",
     "failed_quality_threshold",
+    "needs_review",
     "submission_pending_verification",
     "submission_verification_failed",
     "submission_failed",
@@ -1873,7 +1890,7 @@ export function isJobStalled(
   }
 
   const nowMs = now.getTime();
-  const leaseExpMs = job?.lease_expires_at ? Date.parse(String(job.lease_expires_at)) : NaN;
+  const leaseExpMs = parseDbUtc(job?.lease_expires_at) ?? NaN;
   const leaseExpired = Number.isNaN(leaseExpMs) || leaseExpMs <= nowMs;
 
   const runningStep = steps.find((s) => s.status === "running");
@@ -1883,7 +1900,7 @@ export function isJobStalled(
     job?.last_heartbeat_at ||
     job?.updated_at ||
     job?.started_at;
-  const heartbeatMs = heartbeatRaw ? Date.parse(String(heartbeatRaw)) : NaN;
+  const heartbeatMs = parseDbUtc(heartbeatRaw) ?? NaN;
   const ageMs = Number.isNaN(heartbeatMs) ? null : Math.max(0, nowMs - heartbeatMs);
   const heartbeatStale = ageMs !== null && ageMs >= staleThresholdMs;
 
@@ -1944,7 +1961,7 @@ export async function detectAndRecoverStalledJobs(
   const candidates = await db
     .prepare(
       `SELECT * FROM article_jobs
-       WHERE status NOT IN ('completed','submitted','cancelled','paused','failed','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
+       WHERE status NOT IN ('completed','submitted','cancelled','paused','failed','needs_review','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
        ORDER BY updated_at ASC
        LIMIT 25`
     )
@@ -1962,7 +1979,8 @@ export async function detectAndRecoverStalledJobs(
     const check = isJobStalled(job, stepsRes.results, now, staleThresholdMs);
 
     if (!check.stalled) {
-      if (job.lease_owner && job.lease_expires_at && Date.parse(String(job.lease_expires_at)) > now.getTime()) {
+      const jExpMs = parseDbUtc(job.lease_expires_at);
+      if (job.lease_owner && jExpMs !== null && jExpMs > now.getTime()) {
         skippedActiveCount++;
       }
       continue;
@@ -2314,16 +2332,18 @@ export async function prepareJobForCheckpointRetry(
     .all<Record<string, any>>();
 
   const stallInfo = isJobStalled(job, stepsRes.results, now, options?.staleThresholdMs ?? 60_000);
+  const jobExpMs = parseDbUtc(job.lease_expires_at);
   const leaseActive =
     job.lease_owner &&
-    job.lease_expires_at &&
-    Date.parse(String(job.lease_expires_at)) > now.getTime();
+    jobExpMs !== null &&
+    jobExpMs > now.getTime();
 
   const retryableStatuses = [
     "paused",
     "failed",
     "waiting_for_provider",
     "failed_quality_threshold",
+    "needs_review",
     "submission_pending_verification",
     "submission_verification_failed",
     "submission_failed",
@@ -2517,6 +2537,7 @@ export async function runArticleJobPipeline(params: {
   continuationHop?: number;
   isolateSubmissionInvocation?: boolean;
   maxImagesPerInvocation?: number;
+  maxSectionsPerHop?: number;
   dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
 }): Promise<{
   status: JobStatus;
@@ -2561,13 +2582,14 @@ export async function runArticleJobPipeline(params: {
     await db
       .prepare(
         `UPDATE article_jobs
-         SET status = 'failed', error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
+         SET status = ${caps.hasAuditGapsCols ? "'needs_review', needs_review_reason = ?, needs_review_at = ?," : "'failed',"}
+             error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
              lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
          WHERE id = ?`
       )
-      .bind(hopErr, jobId)
+      .bind(...(caps.hasAuditGapsCols ? [hopErr, new Date().toISOString(), hopErr, jobId] : [hopErr, jobId]))
       .run();
-    return { status: "failed", error: hopErr };
+    return { status: (caps.hasAuditGapsCols ? "needs_review" : "failed") as JobStatus, error: hopErr };
   }
   const nowIso = new Date().toISOString();
   const leaseResult = caps.hasJobVisibilityCols
@@ -2716,14 +2738,29 @@ export async function runArticleJobPipeline(params: {
       params.isolateSubmissionInvocation ??
       (hasInvocationBudget && !env.LOCAL_DENTALFY_FETCH);
     // Guarantee Stage 11 (dentalfy_submission) starts on a fresh Cloudflare Worker invocation
-    // with 0 prior subrequests, and prevent long multi-stage hops from approaching the 50-subrequest ceiling.
+    // with 0 prior subrequests, and run 1 drafted section per continuation hop whenever
+    // bounded/queued continuation execution is active.
     const submissionIsolationReached =
       shouldIsolateForSubrequests && nextStepName === "dentalfy_submission" && stepsExecutedThisRun > 0;
+    const oneSectionPerHopEnabled =
+      typeof params.maxSectionsPerHop === "number"
+        ? params.maxSectionsPerHop > 0
+        : hasInvocationBudget || Boolean(env.ARTICLE_QUEUE) || Boolean(params.dispatchContinuation);
+    const maxSectionsThisHop = Math.max(1, params.maxSectionsPerHop ?? 1);
+    const sectionHopCapReached =
+      nextStepName === "drafting" &&
+      oneSectionPerHopEnabled &&
+      Number(options?.sectionsExecutedInStage || 0) >= maxSectionsThisHop;
     const subrequestHopCapReached =
-      shouldIsolateForSubrequests &&
-      (stepsExecutedThisRun >= 3 || Number(options?.sectionsExecutedInStage || 0) >= 4);
+      shouldIsolateForSubrequests && stepsExecutedThisRun >= 3;
 
-    if (!stepsLimitReached && !timeLimitReached && !submissionIsolationReached && !subrequestHopCapReached) {
+    if (
+      !stepsLimitReached &&
+      !timeLimitReached &&
+      !submissionIsolationReached &&
+      !sectionHopCapReached &&
+      !subrequestHopCapReached
+    ) {
       return null;
     }
 
@@ -2740,14 +2777,15 @@ export async function runArticleJobPipeline(params: {
       await db
         .prepare(
           `UPDATE article_jobs
-           SET status = 'failed', error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
+           SET status = ${caps.hasAuditGapsCols ? "'needs_review', needs_review_reason = ?, needs_review_at = ?," : "'failed',"}
+               error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
                lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
            WHERE id = ?`
         )
-        .bind(hopErr, jobId)
+        .bind(...(caps.hasAuditGapsCols ? [hopErr, new Date().toISOString(), hopErr, jobId] : [hopErr, jobId]))
         .run();
       leaseReleased = true;
-      return { status: "failed" as JobStatus, error: hopErr };
+      return { status: (caps.hasAuditGapsCols ? "needs_review" : "failed") as JobStatus, error: hopErr };
     }
 
     const nextHop = currentHop + 1;
@@ -3018,6 +3056,51 @@ export async function runArticleJobPipeline(params: {
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
 
         const candidate = res.output;
+        const specificityCheck = scoreTopicSpecificity({
+          title: candidate.title,
+          englishQuery: candidate.englishQuery,
+          subcategory: candidate.subcategory,
+          angle: candidate.angle,
+          educationalObjective: candidate.educationalObjective,
+          keywords: candidate.keywords,
+        });
+
+        if (!specificityCheck.passed && attempt < maxRegen) {
+          rejectedAngles.push(`${candidate.title} (${specificityCheck.reason})`);
+          await logJob(
+            db,
+            jobId,
+            "warn",
+            "topic_specificity",
+            `Topic candidate rejected as too generic (attempt ${attempt}/${maxRegen}, score=${specificityCheck.score}): ${specificityCheck.reason}`
+          );
+          await recordActivityLog(db, {
+            severity: "WARNING",
+            category: "generation",
+            action: "topic_generic_rejected",
+            description: `موضوع پیشنهادی «${candidate.title}» به دلیل کلی‌بودن رد شد: ${specificityCheck.reason}`,
+            status: "warning",
+            jobId,
+          }).catch(() => {});
+          await db
+            .prepare(
+              `INSERT INTO topic_candidates (id, title, category_name, subcategory, topic, angle, status, rejection_reason, source)
+               VALUES (?, ?, ?, ?, ?, ?, 'rejected', ?, 'ai_planner')`
+            )
+            .bind(
+              crypto.randomUUID(),
+              candidate.title,
+              categoryName,
+              candidate.subcategory || "",
+              candidate.title,
+              candidate.angle || "",
+              specificityCheck.reason
+            )
+            .run()
+            .catch(() => {});
+          continue;
+        }
+
         const dedupeCheck = await evaluateDuplicateContent(
           db,
           {
@@ -3034,7 +3117,7 @@ export async function runArticleJobPipeline(params: {
           }
         );
 
-        if (dedupeCheck.passed) {
+        if (dedupeCheck.passed && specificityCheck.passed) {
           topicResult = {
             ...candidate,
             categoryName,
@@ -3046,13 +3129,14 @@ export async function runArticleJobPipeline(params: {
           if (!commitRes.committed) return await handleLeaseConflictReturn();
           break;
         } else {
-          rejectedAngles.push(`${candidate.title} (${dedupeCheck.reason})`);
-          await logJob(db, jobId, "warn", "dedupe", `Topic candidate rejected (attempt ${attempt}/${maxRegen}): ${dedupeCheck.reason}`);
+          const rejectReason = !specificityCheck.passed ? specificityCheck.reason : dedupeCheck.reason;
+          rejectedAngles.push(`${candidate.title} (${rejectReason})`);
+          await logJob(db, jobId, "warn", "dedupe", `Topic candidate rejected (attempt ${attempt}/${maxRegen}): ${rejectReason}`);
           await recordActivityLog(db, {
             severity: "WARNING",
-            category: "duplicate",
-            action: "topic_duplicate_skipped",
-            description: `موضوع پیشنهادی «${candidate.title}» به دلیل تشابه با محتوای موجود رد شد: ${dedupeCheck.reason}`,
+            category: !specificityCheck.passed ? "generation" : "duplicate",
+            action: !specificityCheck.passed ? "topic_generic_rejected" : "topic_duplicate_skipped",
+            description: `موضوع پیشنهادی «${candidate.title}» رد شد: ${rejectReason}`,
             status: "warning",
             jobId,
           }).catch(() => {});
@@ -3068,7 +3152,7 @@ export async function runArticleJobPipeline(params: {
               candidate.subcategory || "",
               candidate.title,
               candidate.angle || "",
-              dedupeCheck.reason
+              rejectReason
             )
             .run();
         }
@@ -3326,7 +3410,7 @@ export async function runArticleJobPipeline(params: {
     const yieldAfterSynthesis = await yieldForContinuationIfBudgetReached("outlining");
     if (yieldAfterSynthesis) return yieldAfterSynthesis;
 
-    const { effectiveTargetWords, effectiveMinWords, contentDepth } = resolveTargetAndMinWords(
+    const { effectiveTargetWords, effectiveMinWords, contentDepth, recommendedSections } = resolveTargetAndMinWords(
       job,
       settings,
       caps.hasLongArticleCols
@@ -3363,7 +3447,7 @@ export async function runArticleJobPipeline(params: {
         taskType: "article_outlining",
         articleInstructions: job.additional_instructions || undefined,
         taskInstructions:
-          "Design a comprehensive, deeply practical Persian (fa-IR) dental article outline with 6 to 9 substantive H2 sections. " +
+          `Design a comprehensive, deeply practical Persian (fa-IR) dental article outline targeting ${recommendedSections} (between 4 and 9) substantive H2 sections aligned with depth "${contentDepth}". ` +
           "Each section MUST define subheadings, subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete parameters, diagnostic criteria, material/technique differences, steps, chairside tips, common mistakes, or a clearly-labelled hypothetical clinical scenario), targetWordCount (~250-450), and referenceIndices (1-based indices into the verified references). " +
           "Include an html comparison table section, a hypothetical clinical scenario ('سناریوی بالینی فرضی (آموزشی)'), an evidence limitations note, and keyTakeaways. " +
           "Return ONLY JSON: { title, learningObjectives: string[], sections: [{ heading, subheadings: string[], keyPoints: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, referenceIndices: number[] }], includeTableOrChecklist: boolean, includeHypotheticalScenario: boolean, keyTakeaways: string[] }.",
@@ -3386,7 +3470,7 @@ export async function runArticleJobPipeline(params: {
         request: {
           systemPrompt: sysPrompt,
           userPrompt:
-            `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth}\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}`,
+            `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth} (recommended ${recommendedSections} H2 sections)\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}`,
           maxOutputTokens: 3200,
         },
       });
@@ -3433,7 +3517,7 @@ export async function runArticleJobPipeline(params: {
     if (yieldAfterOutline) return yieldAfterOutline;
 
     // -----------------------------------------------------------------------
-    // STAGE 5: RESUMABLE SECTION-BY-SECTION DRAFTING + EXPANSION + SEO & FAQ
+    // STAGE 5: RESUMABLE SECTION-BY-SECTION MARKDOWN DRAFTING (1 section = 1 call = 1 hop) + SEO & FAQ
     // -----------------------------------------------------------------------
     type ArticleDraftPayload = {
       title: string;
@@ -3445,15 +3529,17 @@ export async function runArticleJobPipeline(params: {
       tags: string[];
       blocks: DentalfyBlock[];
       citedReferenceIndices: number[];
+      writerModelKeys?: string[];
     };
     type DraftSectionCheckpoint = {
       index: number;
       heading: string;
+      markdown?: string;
       blocks: DentalfyBlock[];
       wordCount: number;
       citedReferenceIndices: number[];
       summaryLine: string;
-      expanded?: boolean;
+      writerModelKey?: string;
     };
     type DraftCheckpointState = {
       title?: string;
@@ -3466,6 +3552,7 @@ export async function runArticleJobPipeline(params: {
       introBlocks: DentalfyBlock[];
       completedSections: DraftSectionCheckpoint[];
       citedReferenceIndices: number[];
+      writerModelKeys?: string[];
       lastProviderId?: string;
       lastModelId?: string;
       totalLatencyMs: number;
@@ -3501,6 +3588,7 @@ export async function runArticleJobPipeline(params: {
         introBlocks: [],
         completedSections: [],
         citedReferenceIndices: [],
+        writerModelKeys: [],
         totalLatencyMs: 0,
       };
       try {
@@ -3534,6 +3622,7 @@ export async function runArticleJobPipeline(params: {
               introBlocks: Array.isArray(parsed.introBlocks) ? parsed.introBlocks : [],
               completedSections: parsed.completedSections,
               citedReferenceIndices: Array.isArray(parsed.citedReferenceIndices) ? parsed.citedReferenceIndices : [],
+              writerModelKeys: Array.isArray(parsed.writerModelKeys) ? parsed.writerModelKeys : [],
               lastProviderId: parsed.lastProviderId,
               lastModelId: parsed.lastModelId,
               totalLatencyMs: Number(parsed.totalLatencyMs || 0),
@@ -3578,7 +3667,7 @@ export async function runArticleJobPipeline(params: {
         const secPacket = sectionPackets[sIdx];
         const evidenceText = secPacket?.formattedEvidence || refsFallbackList;
         const secTargetWords = Math.max(
-          180,
+          200,
           Number(sec.targetWordCount || Math.round(effectiveTargetWords / Math.max(1, outlineSections.length)))
         );
         const rollingSummary =
@@ -3592,24 +3681,26 @@ export async function runArticleJobPipeline(params: {
           taskType: "article_writing",
           articleInstructions: job.additional_instructions || undefined,
           taskInstructions:
-            `Write section ${sIdx + 1} of ${outlineSections.length} for the Persian (fa-IR) dental education article "${resolvedOutline.title || topicResult.title}". ` +
+            `Write section ${sIdx + 1} of ${outlineSections.length} in fluent Persian (fa-IR) Markdown ONLY (do NOT wrap in JSON) for the dental education article "${resolvedOutline.title || topicResult.title}". ` +
             (isFirstSection
-              ? "Start with an engaging clinical hook paragraph (1-2 sharp paragraphs introducing the chairside dilemma without clichéd openings like 'در دنیای امروز'), followed immediately by this section's H2 heading and full prose. "
-              : "Do NOT write a general article introduction and do NOT repeat concepts already covered in the rolling summary. Start directly with this section's H2 heading. ") +
-            `Target length for THIS section: ~${secTargetWords} Persian words. Include concrete clinical parameters, subheadings (H3), bullet/numbered steps, chairside tips, common mistakes, and an HTML <table> comparison or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
-            `Never fabricate studies, statistics, or dosages; if sources lack a detail, explicitly state that evidence is limited. ` +
-            `Return JSON with keys: title, slug (kebab-case English), summary, seoTitle, seoDescription, seoKeywords (string[]), tags (string[]), blocks, citedReferenceIndices (1-based indices matching provided verified references). ${BLOCK_FORMAT_INSTRUCTIONS}`,
+              ? `Start with an engaging clinical hook paragraph (1-2 sharp paragraphs introducing the chairside dilemma without clichéd openings like 'در دنیای امروز'), followed immediately by "## ${sec.heading}" and full clinical prose. `
+              : `Do NOT write a general article introduction and do NOT repeat concepts covered in the rolling summary. Start directly with "## ${sec.heading}". `) +
+            `Target length for THIS section: ~${secTargetWords} Persian words. Use clean Markdown: ## heading, ### subheadings, bullet (-) or numbered (1.) clinical steps, > clinical pearls, and a Markdown table (| col | col |) or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
+            (job.enable_images
+              ? `Optionally insert at most 1 inline clinical image placeholder line as [IMAGE_SLOT: query="specific English dental procedure photo" alt="توضیح فارسی" caption="کپشن علمی کوتاه"] (never use generic words like 'dentist' or 'smiling'). `
+              : "") +
+            `Cite verified sources inline as [1], [2] matching the provided section evidence table. Never fabricate studies, statistics, or dosages; if sources lack a detail, explicitly state that evidence is limited.`,
         });
 
         const hooks = makeStageAiHooks(currentStep);
-        const res = await executeWithFailover<ArticleDraftPayload>({
+        const res = await executeWithFailover<string>({
           env,
           taskType: "article_writing",
           jobId,
-          structured: true,
+          structured: false,
           adapterFactory,
           sleepMs: params.sleepMs,
-          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 35_000),
+          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 38_000),
           heartbeatIntervalMs,
           onProgress: hooks.onProgress,
           shouldAbort: hooks.shouldAbort,
@@ -3623,16 +3714,26 @@ export async function runArticleJobPipeline(params: {
               `Current Section (${sIdx + 1}/${outlineSections.length}):\n${JSON.stringify(sec)}\n` +
               `Target Section Word Count: ~${secTargetWords} words\n` +
               `Conflicting Evidence Note: ${researchResult.conflictSummary || "None"}\n` +
-              `Verified Section Evidence Packet (ONLY cite from provided reference numbers):\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(evidenceText, 12000)}\n</UNTRUSTED_RESEARCH_DATA>`,
-            maxOutputTokens: outlineSections.length > 1 ? 2400 : 4500,
+              `Verified Section Evidence Table & Abstracts (ONLY cite from provided reference numbers):\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(evidenceText, 12000)}\n</UNTRUSTED_RESEARCH_DATA>`,
+            maxOutputTokens: outlineSections.length > 1 ? 3200 : 4800,
           },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
-        if (!res.output) {
-          throw new Error(`Drafting stage returned empty payload for section ${sIdx + 1}`);
+        const writerKey = `${res.providerId}::${res.modelId}`;
+        if (!cp.writerModelKeys) cp.writerModelKeys = [];
+        if (!cp.writerModelKeys.includes(writerKey)) cp.writerModelKeys.push(writerKey);
+
+        const rawMarkdown = String(res.raw?.text || res.output || "").trim();
+        if (!rawMarkdown) {
+          throw new Error(`Drafting stage returned empty Markdown for section ${sIdx + 1}`);
         }
 
-        const normSec = normalizeAndValidateDentalfyContent(res.output.blocks || [], {
+        const parsedMdBlocks = markdownToDentalfyBlocks(rawMarkdown, {
+          allowImageSlots: Boolean(job.enable_images),
+          maxImageSlots: 2,
+          idPrefix: `sec${sIdx + 1}`,
+        });
+        const normSec = normalizeAndValidateDentalfyContent(parsedMdBlocks, {
           allowEmpty: false,
           allowImageSlots: Boolean(job.enable_images),
         });
@@ -3640,99 +3741,38 @@ export async function runArticleJobPipeline(params: {
           throw new DentalfyContentValidationError(normSec.errors);
         }
 
-        const { leadIntroBlocks, sectionBlocks: initialSecBlocks } = normalizeSectionHeadingBlocks(
+        const { leadIntroBlocks, sectionBlocks: secBlocks } = normalizeSectionHeadingBlocks(
           normSec.blocks,
           sec.heading,
           sIdx,
           isFirstSection && cp.introBlocks.length === 0 && outlineSections.length > 1
         );
+        const secWordCount = countWordsInBlocks(secBlocks);
 
-        let secBlocks = initialSecBlocks;
-        let expanded = false;
-        let secWordCount = countWordsInBlocks(secBlocks);
-
-        // Bounded expansion if a multi-section draft section is substantially below target word count
-        const shouldAttemptExpansion =
-          (caps.hasLongArticleCols || outlineSections.length > 1 || Boolean(job.target_word_count)) &&
-          secWordCount < Math.round(secTargetWords * 0.65);
-        if (shouldAttemptExpansion) {
-          try {
-            const expPrompt = await composeLayeredSystemPrompt({
-              db,
-              taskType: "article_expansion",
-              taskInstructions:
-                `Expand ONLY this single Persian dental section "${sec.heading}" from ${secWordCount} words to at least ${secTargetWords} words with deep, concrete chairside clinical detail, step-by-step protocol/decision criteria, common pitfalls, and verified citations. NEVER pad with generic filler. Return JSON with title and blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
-            });
-            const expHooks = makeStageAiHooks(currentStep);
-            const expRes = await executeWithFailover<ArticleDraftPayload>({
-              env,
-              taskType: "article_expansion",
-              jobId,
-              structured: true,
-              adapterFactory,
-              sleepMs: params.sleepMs,
-              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 28_000),
-              heartbeatIntervalMs,
-              onProgress: expHooks.onProgress,
-              shouldAbort: expHooks.shouldAbort,
-              request: {
-                systemPrompt: expPrompt,
-                userPrompt:
-                  `Section Blueprint: ${JSON.stringify(sec)}\nCurrent Short Section Blocks: ${JSON.stringify(secBlocks)}\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(evidenceText, 8000)}\n</UNTRUSTED_RESEARCH_DATA>`,
-                maxOutputTokens: 2400,
-              },
-            });
-            if (expRes?.output?.blocks) {
-              const normExp = normalizeAndValidateDentalfyContent(expRes.output.blocks, {
-                allowEmpty: false,
-                allowImageSlots: Boolean(job.enable_images),
-              });
-              if (normExp.ok) {
-                const normalizedExp = normalizeSectionHeadingBlocks(normExp.blocks, sec.heading, sIdx, false).sectionBlocks;
-                const expWords = countWordsInBlocks(normalizedExp);
-                if (expWords > secWordCount) {
-                  modelsUsed.add(`${expRes.providerName}:${expRes.modelId}`);
-                  secBlocks = normalizedExp;
-                  secWordCount = expWords;
-                  expanded = true;
-                }
-              }
-            }
-          } catch {
-            // Non-fatal: retain initial section blocks if expansion call fails or route unavailable
-          }
-        }
-
-        // Preserve metadata captured from section outputs as fallback
-        if (res.output.title && !cp.title) cp.title = res.output.title;
-        if (res.output.slug && !cp.slug) cp.slug = res.output.slug;
-        if (res.output.summary && !cp.summary) cp.summary = res.output.summary;
-        if (res.output.seoTitle && !cp.seoTitle) cp.seoTitle = res.output.seoTitle;
-        if (res.output.seoDescription && !cp.seoDescription) cp.seoDescription = res.output.seoDescription;
-        if (Array.isArray(res.output.seoKeywords) && res.output.seoKeywords.length > 0 && !cp.seoKeywords?.length) {
-          cp.seoKeywords = res.output.seoKeywords;
-        }
-        if (Array.isArray(res.output.tags) && res.output.tags.length > 0 && !cp.tags?.length) {
-          cp.tags = res.output.tags;
-        }
         if (leadIntroBlocks.length > 0 && cp.introBlocks.length === 0) {
           cp.introBlocks = leadIntroBlocks;
         }
 
-        const sectionCites = Array.isArray(res.output.citedReferenceIndices) ? res.output.citedReferenceIndices : [];
-        const mergedCites = Array.from(new Set([...cp.citedReferenceIndices, ...sectionCites]));
-        cp.citedReferenceIndices = mergedCites;
+        const extractedCiteMatches = Array.from(rawMarkdown.matchAll(/\[(\d{1,2})\]/g))
+          .map((m) => Number(m[1]))
+          .filter((idx) => idx >= 1 && idx <= researchResult.references.length);
+        const sectionCites =
+          extractedCiteMatches.length > 0
+            ? Array.from(new Set(extractedCiteMatches))
+            : secPacket?.referenceIndices || [];
+        cp.citedReferenceIndices = Array.from(new Set([...cp.citedReferenceIndices, ...sectionCites]));
         cp.lastProviderId = res.providerId;
         cp.lastModelId = res.modelId;
         cp.totalLatencyMs += Number(res.raw.latencyMs || 0);
         cp.completedSections.push({
           index: sIdx,
           heading: sec.heading,
+          markdown: rawMarkdown,
           blocks: secBlocks,
           wordCount: secWordCount,
           citedReferenceIndices: sectionCites,
           summaryLine: summarizeSectionForRollingContext(sec.heading, secBlocks),
-          expanded,
+          writerModelKey: writerKey,
         });
 
         await saveDraftCheckpoint(cp);
@@ -3740,11 +3780,11 @@ export async function runArticleJobPipeline(params: {
           ...execCtx,
           progressMade: true,
           emitLogEvent: "step_progress",
-          message: `Completed section ${sIdx + 1}/${outlineSections.length} (${sec.heading}, ${secWordCount} words)`,
+          message: `Completed section ${sIdx + 1}/${outlineSections.length} (${sec.heading}, ${secWordCount} words, 1 call)`,
         });
         sectionsExecutedThisHop++;
 
-        // Checkpoint & yield cleanly if invocation time/subrequest budget gets tight mid-drafting
+        // Checkpoint & yield after 1 section per hop when bounded/continuation execution is active
         if (sIdx + 1 < outlineSections.length) {
           const midYield = await yieldForContinuationIfBudgetReached("drafting", {
             midStageBudgetMs: 14_000,
@@ -3760,7 +3800,7 @@ export async function runArticleJobPipeline(params: {
         ...cp.completedSections.flatMap((cs) => cs.blocks),
       ];
 
-      // Dedicated SEO metadata call + FAQ generation call for multi-section / Phase 1 articles
+      // Dedicated SEO metadata call + FAQ generation call for multi-section / Phase 1+ articles
       if (isMultiSectionPlan) {
         try {
           const seoSysPrompt = await composeLayeredSystemPrompt({
@@ -3903,6 +3943,7 @@ export async function runArticleJobPipeline(params: {
         tags: cp.tags || [topicResult.categoryName],
         blocks: normalizedDraftBlocks.blocks,
         citedReferenceIndices: cp.citedReferenceIndices,
+        writerModelKeys: cp.writerModelKeys || [],
       };
 
       const draftWordCount = countWordsInBlocks(draftArticle.blocks);
@@ -3944,10 +3985,27 @@ export async function runArticleJobPipeline(params: {
     if (yieldAfterDraft) return yieldAfterDraft;
 
     // -----------------------------------------------------------------------
-    // STAGE 6: INDEPENDENT REVIEW
+    // STAGE 6: SECTION-LEVEL INDEPENDENT REVIEW (prefers independent reviewer model)
     // -----------------------------------------------------------------------
     currentStep = "independent_review";
-    let reviewReport = await getCompletedStepOutput<{
+    type SectionReviewReportItem = {
+      sectionIndex: number;
+      heading: string;
+      reviewerModelKey?: string;
+      needsRevision: boolean;
+      criticalFailures: string[];
+      unsupportedClaims: string[];
+      moderateIssues: string[];
+      minorImprovements: string[];
+      issues: string[];
+      persianIssues: string[];
+      seoIssues: string[];
+      genericityScore: number;
+      genericityIssues: string[];
+      rubricScores: Partial<QualityWeights>;
+      summary: string;
+    };
+    type ReviewReportPayload = {
       needsRevision: boolean;
       issues: string[];
       unsupportedClaims: string[];
@@ -3959,6 +4017,7 @@ export async function runArticleJobPipeline(params: {
       genericityScore?: number;
       genericityIssues?: string[];
       failingSectionHeadings?: string[];
+      sectionReviews?: SectionReviewReportItem[];
       rubricScores: Partial<QualityWeights>;
       dimensionDetails?: Partial<Record<keyof QualityWeights, {
         score?: unknown;
@@ -3968,56 +4027,220 @@ export async function runArticleJobPipeline(params: {
       }>>;
       overallScore?: unknown;
       summary: string;
-    }>(db, jobId, currentStep);
+    };
+    let reviewReport = await getCompletedStepOutput<ReviewReportPayload>(db, jobId, currentStep);
 
     if (!reviewReport) {
       await markStepRunning(db, caps, jobId, currentStep, "reviewing", execCtx);
       const targetAudienceLabel = String(job.target_audience || "دندانپزشکان و دانشجویان دندانپزشکی");
-      const genDiagnostics = analyzeSectionSpecificityAndGenericity(draftArticle.blocks || [], {
-        minWordsPerH2: caps.hasLongArticleCols ? 110 : 40,
-      });
       const parsedDraftSections = splitBlocksByH2Sections(draftArticle.blocks || []);
-      const sectionWordSummary = parsedDraftSections.sections.map((s) => ({
-        heading: s.heading,
-        wordCount: s.wordCount,
-      }));
+      const draftStepMeta = await db
+        .prepare("SELECT provider_id, model_id FROM job_steps WHERE job_id = ? AND step_name = 'drafting'")
+        .bind(jobId)
+        .first<{ provider_id: string | null; model_id: string | null }>()
+        .catch(() => null);
+      const writerModelKeys = Array.from(
+        new Set([
+          ...((draftArticle.writerModelKeys as string[] | undefined) || []),
+          ...(draftStepMeta?.provider_id && draftStepMeta?.model_id && draftStepMeta.provider_id !== "multi_section"
+            ? [`${draftStepMeta.provider_id}::${draftStepMeta.model_id}`]
+            : []),
+        ])
+      );
+
+      const reviewSectionsList =
+        parsedDraftSections.sections.length > 0
+          ? parsedDraftSections.sections
+              .filter((s) => !isFaqOrSummaryHeading(s.heading))
+              .slice(0, 10)
+          : [
+              {
+                heading: draftArticle.title || topicResult.title,
+                blocks: draftArticle.blocks || [],
+                wordCount: countWordsInBlocks(draftArticle.blocks || []),
+              },
+            ];
+      const reviewSectionPackets = buildSectionEvidencePackets(
+        reviewSectionsList.map((s) => ({ heading: s.heading })),
+        researchResult.references
+      );
+
+      let completedSectionReviews: SectionReviewReportItem[] = [];
+      try {
+        const revStepRow = await db
+          .prepare("SELECT input_json FROM job_steps WHERE job_id = ? AND step_name = 'independent_review'")
+          .bind(jobId)
+          .first<{ input_json: string | null }>();
+        if (revStepRow?.input_json) {
+          const parsedRevCp = JSON.parse(revStepRow.input_json);
+          if (Array.isArray(parsedRevCp?.completedSectionReviews)) {
+            completedSectionReviews = parsedRevCp.completedSectionReviews;
+          }
+        }
+      } catch {
+        completedSectionReviews = [];
+      }
+
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "medical_evidence_review",
         taskInstructions:
-          `Critically and holistically review the Persian dental draft against verified references, clinical safety rules, specificity/depth, and target audience (${targetAudienceLabel}). ` +
+          `Critically review ONE individual section of a Persian dental draft against its verified section evidence packet, clinical safety rules, specificity/depth, and target audience (${targetAudienceLabel}). ` +
           "SCORING SCALE RULE: Every score in rubricScores MUST be an INTEGER on a 0-100 percentage scale (0 = unusable, 50 = minimum acceptable, 75 = solid clinical standard, 90+ = exemplary). " +
-          "NEVER output 0-1 decimals, 0-10 scores, or weighted shares. " +
           "TERMINOLOGY & SEVERITY RULE: Recognize accepted Persian dental equivalents (e.g., 'تحلیل ریشه' and 'رزورپشن ریشه', 'پالپیت', 'پریودنتیت'). " +
-          "SPECIFICITY & ANTI-GENERIC RULE: Evaluate clinical specificity ('genericityScore' 0-100 where 90+ means rich chairside detail and <65 means vague/generic textbook summary), list generic/repetitive/shallow problems in 'genericityIssues', and list exact H2 headings that need rewriting in 'failingSectionHeadings'. " +
-          "Return ONLY JSON: { needsRevision: boolean, criticalFailures: string[], unsupportedClaims: string[], moderateIssues: string[], minorImprovements: string[], issues: string[], persianIssues: string[], seoIssues: string[], genericityScore?: number, genericityIssues?: string[], failingSectionHeadings?: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, dimensionDetails?: { [dimension]: { score, explanation, evidence, recommendation } }, overallScore?: number, summary: string }.",
+          "Evaluate clinical specificity ('genericityScore' 0-100) and flag vague/generic phrasing or unsupported claims inside THIS section only. " +
+          "Return ONLY JSON: { needsRevision: boolean, criticalFailures: string[], unsupportedClaims: string[], moderateIssues: string[], minorImprovements: string[], issues: string[], persianIssues: string[], seoIssues: string[], genericityScore?: number, genericityIssues?: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, summary: string }.",
       });
-      const hooks = makeStageAiHooks(currentStep);
-      const res = await executeWithFailover<typeof reviewReport>({
-        env,
-        taskType: "medical_evidence_review",
-        jobId,
-        structured: true,
-        adapterFactory,
-        sleepMs: params.sleepMs,
-        maxTotalDurationMs: getStepTimeout(currentStep),
-        heartbeatIntervalMs,
-        onProgress: hooks.onProgress,
-        shouldAbort: hooks.shouldAbort,
-        request: {
-          systemPrompt: sysPrompt,
-          userPrompt:
-            `Target Audience: ${targetAudienceLabel}\n` +
-            `Deterministic Section Metrics: ${JSON.stringify({ totalWords: countWordsInBlocks(draftArticle.blocks || []), sectionWords: sectionWordSummary, ...genDiagnostics })}\n` +
-            `Draft: ${JSON.stringify(draftArticle)}\n` +
-            `Verified References: ${JSON.stringify(researchResult.references.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
-          maxOutputTokens: 2400,
-        },
-      });
-      modelsUsed.add(`${res.providerName}:${res.modelId}`);
-      reviewReport = res.output;
+
+      let lastRevProviderId = "review";
+      let lastRevModelId = "section_reviewer";
+      let totalReviewLatencyMs = 0;
+
+      for (let rIdx = completedSectionReviews.length; rIdx < reviewSectionsList.length; rIdx++) {
+        const sec = reviewSectionsList[rIdx];
+        const secDiag = analyzeSectionSpecificityAndGenericity(sec.blocks, {
+          minWordsPerH2: caps.hasLongArticleCols ? 110 : 40,
+        });
+        const secPacket = reviewSectionPackets[rIdx];
+        const secMarkdown = blocksToMarkdown(sec.blocks);
+        const hooks = makeStageAiHooks(currentStep);
+
+        const res = await executeWithFailover<ReviewReportPayload>({
+          env,
+          taskType: "medical_evidence_review",
+          jobId,
+          structured: true,
+          preferExcludeModelKeys: writerModelKeys,
+          adapterFactory,
+          sleepMs: params.sleepMs,
+          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 30_000),
+          heartbeatIntervalMs,
+          onProgress: hooks.onProgress,
+          shouldAbort: hooks.shouldAbort,
+          request: {
+            systemPrompt: sysPrompt,
+            userPrompt:
+              `Article Title: ${draftArticle.title}\n` +
+              `Target Audience: ${targetAudienceLabel}\n` +
+              `Section ${rIdx + 1}/${reviewSectionsList.length} Heading: ${sec.heading}\n` +
+              `Section Metrics: ${JSON.stringify({ wordCount: sec.wordCount, ...secDiag })}\n` +
+              `Section Markdown:\n${secMarkdown}\n\n` +
+              `Verified Section References:\n${sanitizeUntrustedResearchText(secPacket?.formattedEvidence || "", 6000)}`,
+            maxOutputTokens: 1600,
+          },
+        });
+        modelsUsed.add(`${res.providerName}:${res.modelId}`);
+        lastRevProviderId = res.providerId;
+        lastRevModelId = res.modelId;
+        totalReviewLatencyMs += Number(res.raw.latencyMs || 0);
+
+        const out = res.output || ({} as ReviewReportPayload);
+        completedSectionReviews.push({
+          sectionIndex: rIdx,
+          heading: sec.heading,
+          reviewerModelKey: `${res.providerId}::${res.modelId}`,
+          needsRevision: Boolean(out.needsRevision),
+          criticalFailures: Array.isArray(out.criticalFailures) ? out.criticalFailures : [],
+          unsupportedClaims: Array.isArray(out.unsupportedClaims) ? out.unsupportedClaims : [],
+          moderateIssues: Array.isArray(out.moderateIssues) ? out.moderateIssues : [],
+          minorImprovements: Array.isArray(out.minorImprovements) ? out.minorImprovements : [],
+          issues: Array.isArray(out.issues) ? out.issues : [],
+          persianIssues: Array.isArray(out.persianIssues) ? out.persianIssues : [],
+          seoIssues: Array.isArray(out.seoIssues) ? out.seoIssues : [],
+          genericityScore: typeof out.genericityScore === "number" ? out.genericityScore : secDiag.genericityScore,
+          genericityIssues: Array.isArray(out.genericityIssues) ? out.genericityIssues : [],
+          rubricScores: out.rubricScores || {},
+          summary: String(out.summary || ""),
+        });
+
+        await db
+          .prepare("UPDATE job_steps SET input_json = ?, updated_at = datetime('now') WHERE job_id = ? AND step_name = 'independent_review'")
+          .bind(JSON.stringify({ completedSectionReviews }), jobId)
+          .run()
+          .catch(() => {});
+      }
+
+      const rubricKeys: Array<keyof QualityWeights> = [
+        "scientificAccuracy",
+        "practicalUsefulness",
+        "originality",
+        "completeness",
+        "educationalClarity",
+        "logicalStructure",
+        "persianQuality",
+        "seoQuality",
+      ];
+      const aggregatedRubric: Partial<QualityWeights> = {};
+      for (const k of rubricKeys) {
+        const vals = completedSectionReviews
+          .map((sr) => Number(sr.rubricScores?.[k]))
+          .filter((v) => Number.isFinite(v));
+        if (vals.length > 0) {
+          aggregatedRubric[k] = Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
+        }
+      }
+
+      const uniq = (arr: string[]) => Array.from(new Set(arr.map((s) => String(s || "").trim()).filter(Boolean)));
+      const failingHeadingsFromReviews = completedSectionReviews
+        .filter(
+          (sr) =>
+            sr.needsRevision ||
+            sr.criticalFailures.length > 0 ||
+            sr.unsupportedClaims.length > 0 ||
+            sr.moderateIssues.length > 0 ||
+            sr.issues.length > 0 ||
+            sr.genericityIssues.length > 0
+        )
+        .map((sr) => sr.heading);
+
+      const avgGenericity =
+        completedSectionReviews.length > 0
+          ? Number(
+              (
+                completedSectionReviews.reduce((acc, sr) => acc + Number(sr.genericityScore || 80), 0) /
+                completedSectionReviews.length
+              ).toFixed(1)
+            )
+          : 85;
+
+      reviewReport = {
+        needsRevision: completedSectionReviews.some((sr) => sr.needsRevision),
+        criticalFailures: uniq(completedSectionReviews.flatMap((sr) => sr.criticalFailures)),
+        unsupportedClaims: uniq(completedSectionReviews.flatMap((sr) => sr.unsupportedClaims)),
+        moderateIssues: uniq(completedSectionReviews.flatMap((sr) => sr.moderateIssues)),
+        minorImprovements: uniq(completedSectionReviews.flatMap((sr) => sr.minorImprovements)),
+        issues: uniq(completedSectionReviews.flatMap((sr) => sr.issues)),
+        persianIssues: uniq(completedSectionReviews.flatMap((sr) => sr.persianIssues)),
+        seoIssues: uniq(completedSectionReviews.flatMap((sr) => sr.seoIssues)),
+        genericityScore: avgGenericity,
+        genericityIssues: uniq(completedSectionReviews.flatMap((sr) => sr.genericityIssues)),
+        failingSectionHeadings: failingHeadingsFromReviews,
+        sectionReviews: completedSectionReviews,
+        rubricScores: aggregatedRubric,
+        summary:
+          uniq(completedSectionReviews.map((sr) => sr.summary)).slice(0, 3).join(" | ") ||
+          "بازبینی علمی و ساختاری در سطح هر بخش انجام شد.",
+      };
+
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_review", async () => {
-        return await markStepCompleted(db, caps, jobId, currentStep, reviewReport, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+        if (caps.hasAuditGapsCols) {
+          await db
+            .prepare("UPDATE article_jobs SET section_reviews_json = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(JSON.stringify(completedSectionReviews), jobId)
+            .run()
+            .catch(() => {});
+        }
+        return await markStepCompleted(
+          db,
+          caps,
+          jobId,
+          currentStep,
+          reviewReport,
+          lastRevProviderId,
+          lastRevModelId,
+          totalReviewLatencyMs,
+          execCtx
+        );
       });
       if (!commitRes.committed) return await handleLeaseConflictReturn();
       stepsExecutedThisRun++;
@@ -4037,7 +4260,7 @@ export async function runArticleJobPipeline(params: {
     if (yieldAfterReview) return yieldAfterReview;
 
     // -----------------------------------------------------------------------
-    // STAGE 7: REVISION (per-section targeted rewrite on multi-section articles)
+    // STAGE 7: REVISION (strictly section-level targeted rewrite for all H2 articles)
     // -----------------------------------------------------------------------
     currentStep = "revision";
     let revisedArticle = await getCompletedStepOutput<ArticleDraftPayload>(db, jobId, currentStep);
@@ -4077,11 +4300,11 @@ export async function runArticleJobPipeline(params: {
 
       if (hasAnyReviewFeedback) {
         const parsedSections = splitBlocksByH2Sections(draftArticle!.blocks || []);
-        const isMultiSectionDraft = parsedSections.sections.length >= 4;
+        const isSectionLevelDraft = parsedSections.sections.length >= 1;
 
-        if (isMultiSectionDraft) {
-          // Revise only failing/flagged H2 sections individually so strong sections are preserved
-          // and output never truncates against 4500-token single-call limits.
+        if (isSectionLevelDraft) {
+          // Always revise ONLY failing/flagged H2 sections individually so strong sections are preserved
+          // and output never touches the full article in a single revision call.
           const candidateFlagged = new Set<string>([
             ...(Array.isArray(resolvedReviewReport.failingSectionHeadings) ? resolvedReviewReport.failingSectionHeadings : []),
             ...draftGenDiag.failingSectionHeadings,
@@ -4109,6 +4332,9 @@ export async function runArticleJobPipeline(params: {
             updatedSections.map((s) => ({ heading: s.heading })),
             researchResult.references
           );
+          const secReviewMap = new Map(
+            (resolvedReviewReport.sectionReviews || []).map((sr) => [sr.heading.trim().toLowerCase(), sr])
+          );
 
           let lastProv = "article_editing";
           let lastModel = "section_revision";
@@ -4117,6 +4343,21 @@ export async function runArticleJobPipeline(params: {
           for (const secIdx of indicesToRevise) {
             const targetSec = updatedSections[secIdx];
             const secPacket = sectionPackets[secIdx];
+            const specificReview = secReviewMap.get(targetSec.heading.trim().toLowerCase());
+            const secIssues = specificReview
+              ? [
+                  ...specificReview.criticalFailures,
+                  ...specificReview.issues,
+                  ...specificReview.moderateIssues,
+                  ...specificReview.minorImprovements,
+                  ...specificReview.genericityIssues,
+                ]
+              : [
+                  ...(resolvedReviewReport.criticalFailures || []),
+                  ...(resolvedReviewReport.issues || []),
+                  ...(resolvedReviewReport.moderateIssues || []),
+                  ...(resolvedReviewReport.genericityIssues || []),
+                ];
             const sysPrompt = await composeLayeredSystemPrompt({
               db,
               taskType: "article_editing",
@@ -4142,9 +4383,9 @@ export async function runArticleJobPipeline(params: {
                   `Target Audience: ${String(job.target_audience || "دندانپزشکان و دانشجویان دندانپزشکی")}\n` +
                   `Section Heading: ${targetSec.heading}\n` +
                   `Original Section Blocks: ${JSON.stringify(targetSec.blocks)}\n` +
-                  `Reviewer Issues: ${JSON.stringify([...(resolvedReviewReport.criticalFailures || []), ...(resolvedReviewReport.issues || []), ...(resolvedReviewReport.moderateIssues || []), ...(resolvedReviewReport.genericityIssues || [])])}\n` +
-                  `Unsupported Claims: ${JSON.stringify(resolvedReviewReport.unsupportedClaims || [])}\n` +
-                  `Persian Issues: ${JSON.stringify(resolvedReviewReport.persianIssues || [])}\n` +
+                  `Reviewer Issues: ${JSON.stringify(secIssues)}\n` +
+                  `Unsupported Claims: ${JSON.stringify(specificReview?.unsupportedClaims || resolvedReviewReport.unsupportedClaims || [])}\n` +
+                  `Persian Issues: ${JSON.stringify(specificReview?.persianIssues || resolvedReviewReport.persianIssues || [])}\n` +
                   `Banned Filler Hits: ${JSON.stringify(draftGenDiag.bannedFillerHits)}\n` +
                   `Verified Section Evidence:\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(secPacket?.formattedEvidence || "", 8000)}\n</UNTRUSTED_RESEARCH_DATA>`,
                 maxOutputTokens: 2500,
@@ -5667,18 +5908,96 @@ export async function runArticleJobPipeline(params: {
       }
       const normalizedContentBlocks = validationRes.blocks;
       const inlineImagesCount = normalizedContentBlocks.filter((b) => b.type === "image").length;
+      const finalAssembledWordCount = countWordsInBlocks(normalizedContentBlocks);
+      const finalAssembledGen = analyzeSectionSpecificityAndGenericity(normalizedContentBlocks, { minWordsPerH2: 110 });
+      const finalSectionWordCountsJson = JSON.stringify(finalAssembledGen.sectionWordCounts || []);
+
+      if (
+        caps.hasLongArticleCols &&
+        !skipImageForExistingRemotePost &&
+        typeof (qualityAudit as any)?.minWordCount === "number" &&
+        Number((qualityAudit as any).minWordCount) >= 600 &&
+        (finalAssembledWordCount < effectiveMinWords || finalAssembledGen.thinSections.length > 0)
+      ) {
+        const postImageLenMsg =
+          finalAssembledWordCount < effectiveMinWords
+            ? `تعداد کلمات نهایی مقاله (${finalAssembledWordCount}) پس از درج تصاویر از حداقل مجاز (${effectiveMinWords}) کمتر است و ارسال مسدود شد.`
+            : `بخش(های) با عمق ناکافی در نسخه نهایی شناسایی شد (${finalAssembledGen.thinSections.join("، ")}) و ارسال مسدود شد.`;
+        await markStepFailed(db, caps, jobId, currentStep, postImageLenMsg, {
+          executionId,
+          workerId,
+          executionState: "permanently_failed",
+          errorCode: "LENGTH_GATE_BLOCKED",
+          waitingReason: postImageLenMsg,
+        });
+        await db
+          .prepare(
+            caps.hasJobVisibilityCols
+              ? `UPDATE article_jobs
+                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                     word_count = ?, ${caps.hasPhase3DiagnosticsCols ? "section_word_counts_json = ?," : ""}
+                     error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_GATE_BLOCKED', pause_reason = NULL," : ""}
+                     lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
+                     completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
+              : `UPDATE article_jobs
+                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                     word_count = ?, error_summary = ?, lease_owner = NULL, lease_expires_at = NULL,
+                     completed_at = NULL, updated_at = datetime('now')
+                 WHERE id = ?`
+          )
+          .bind(
+            ...(caps.hasJobVisibilityCols
+              ? caps.hasPhase3DiagnosticsCols
+                ? [finalAssembledWordCount, finalSectionWordCountsJson, postImageLenMsg.slice(0, 500), jobId]
+                : [finalAssembledWordCount, postImageLenMsg.slice(0, 500), jobId]
+              : [finalAssembledWordCount, postImageLenMsg.slice(0, 500), jobId])
+          )
+          .run();
+        await cancelJobContinuations(db, jobId, "length_gate_blocked");
+        leaseReleased = true;
+        await emitStepEvent({
+          db,
+          jobId,
+          stepKey: currentStep,
+          event: "LENGTH_GATE_BLOCKED",
+          level: "error",
+          executionId,
+          workerId,
+          errorCode: "LENGTH_GATE_BLOCKED",
+          message: postImageLenMsg,
+          details: {
+            wordCount: finalAssembledWordCount,
+            minWordCount: effectiveMinWords,
+            thinSections: finalAssembledGen.thinSections,
+          },
+        });
+        return {
+          status: "failed_quality_threshold",
+          qualityScore: qualityAudit.overallScore,
+          error: postImageLenMsg,
+        };
+      }
 
       if (caps.hasPhase3DiagnosticsCols) {
         await db
           .prepare(
-            "UPDATE article_jobs SET image_diagnostics_json = ?, media_preflight_json = COALESCE(?, media_preflight_json), inline_images_count = ? WHERE id = ?"
+            "UPDATE article_jobs SET image_diagnostics_json = ?, media_preflight_json = COALESCE(?, media_preflight_json), inline_images_count = ?, word_count = ?, section_word_counts_json = ? WHERE id = ?"
           )
           .bind(
             JSON.stringify(imageWorkflowResult.providerDiagnostics || mediaCp.providerDiagnostics || []),
             mediaCp.preflight ? JSON.stringify(mediaCp.preflight) : null,
             inlineImagesCount,
+            finalAssembledWordCount,
+            finalSectionWordCountsJson,
             jobId
           )
+          .run()
+          .catch(() => {});
+      } else if (caps.hasLongArticleCols) {
+        await db
+          .prepare("UPDATE article_jobs SET word_count = ? WHERE id = ?")
+          .bind(finalAssembledWordCount, jobId)
           .run()
           .catch(() => {});
       }

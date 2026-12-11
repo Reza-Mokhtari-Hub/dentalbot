@@ -542,3 +542,297 @@ export function assertValidDentalfyContent(
   }
   return res.blocks;
 }
+
+function escapeHtmlBasic(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function parsePipeTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(trimmed);
+}
+
+/**
+ * Converts section Markdown (H2/H3/H4 headings, ordered/unordered lists, quotes,
+ * Markdown/HTML tables, fenced code blocks, dividers, and optional [IMAGE_SLOT: ...] markers)
+ * into clean DentalfyBlock objects ready for validation and persistence.
+ */
+export function markdownToDentalfyBlocks(
+  markdown: string,
+  options?: { allowImageSlots?: boolean; maxImageSlots?: number; idPrefix?: string }
+): DentalfyBlock[] {
+  const text = String(markdown || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/^```(?:markdown|md)?\s*\n/i, "")
+    .replace(/\n```\s*$/i, "")
+    .trim();
+  if (!text) return [];
+
+  const prefix = options?.idPrefix || `md-${crypto.randomUUID().slice(0, 6)}`;
+  const allowSlots = Boolean(options?.allowImageSlots);
+  const maxSlots = Math.max(0, options?.maxImageSlots ?? 4);
+  let slotsAdded = 0;
+  let seq = 0;
+  const nextId = (tag: string) => `${prefix}-${tag}-${++seq}`;
+
+  const blocks: DentalfyBlock[] = [];
+  const lines = text.split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // 1. Fenced code blocks
+    const fenceMatch = /^```([a-zA-Z0-9_-]*)\s*$/.exec(trimmed);
+    if (fenceMatch) {
+      const lang = fenceMatch[1] || "text";
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const code = codeLines.join("\n").trim();
+      if (code) {
+        blocks.push({ id: nextId("code"), type: "code", value: { code, language: lang } });
+      }
+      continue;
+    }
+
+    // 2. HTML <table>...</table> block
+    if (/^<table\b/i.test(trimmed)) {
+      const htmlLines: string[] = [rawLine];
+      if (!/<\/table>/i.test(rawLine)) {
+        i++;
+        while (i < lines.length) {
+          htmlLines.push(lines[i]);
+          if (/<\/table>/i.test(lines[i])) {
+            i++;
+            break;
+          }
+          i++;
+        }
+      } else {
+        i++;
+      }
+      const code = htmlLines.join("\n").trim();
+      if (code) {
+        blocks.push({ id: nextId("tbl"), type: "html", value: { code } });
+      }
+      continue;
+    }
+
+    // 3. Explicit [IMAGE_SLOT: query="...", alt="...", caption="..."] or ![alt](IMAGE_SLOT:query | caption)
+    const slotTagMatch = /^\[IMAGE_SLOT:\s*(.+?)\]$/i.exec(trimmed);
+    const mdImgSlotMatch = /^!\[([^\]]*)\]\((?:image_slot|slot):([^)]+)\)$/i.exec(trimmed);
+    if (slotTagMatch || mdImgSlotMatch) {
+      i++;
+      if (allowSlots && slotsAdded < maxSlots) {
+        let query = "";
+        let altFa = "";
+        let captionFa = "";
+        if (slotTagMatch) {
+          const inner = slotTagMatch[1];
+          const qm = /query\s*=\s*["“”']([^"“”']+)["“”']/i.exec(inner);
+          const am = /alt(?:Fa)?\s*=\s*["“”']([^"“”']+)["“”']/i.exec(inner);
+          const cm = /caption(?:Fa)?\s*=\s*["“”']([^"“”']+)["“”']/i.exec(inner);
+          query = (qm?.[1] || inner.split("|")[0] || "").trim();
+          altFa = (am?.[1] || query).trim();
+          captionFa = (cm?.[1] || "").trim();
+        } else if (mdImgSlotMatch) {
+          const parts = mdImgSlotMatch[2].split("|").map((p) => p.trim());
+          query = parts[0] || "";
+          captionFa = parts[1] || "";
+          altFa = mdImgSlotMatch[1].trim() || query;
+        }
+        if (query.length >= 4) {
+          slotsAdded++;
+          blocks.push({
+            id: nextId("slot"),
+            type: "image_slot",
+            value: captionFa ? { query, altFa, captionFa } : { query, altFa },
+          });
+        }
+      }
+      continue;
+    }
+
+    // 4. Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ id: nextId("div"), type: "divider", value: "" });
+      i++;
+      continue;
+    }
+
+    // 5. Headings (# .. ####)
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const hashes = headingMatch[1].length;
+      const level = hashes === 1 ? "h2" : hashes === 2 ? "h2" : hashes === 3 ? "h3" : "h4";
+      const headingText = headingMatch[2].replace(/\*\*/g, "").replace(/#+\s*$/, "").trim();
+      if (headingText) {
+        blocks.push({ id: nextId(level), type: "heading", value: { text: headingText, level } });
+      }
+      i++;
+      continue;
+    }
+
+    // 6. Markdown pipe table -> HTML table block
+    if (trimmed.includes("|") && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
+      const headers = parsePipeTableRow(trimmed);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length) {
+        const rowTrim = lines[i].trim();
+        if (!rowTrim || !rowTrim.includes("|") || /^#{1,4}\s/.test(rowTrim)) break;
+        bodyRows.push(parsePipeTableRow(rowTrim));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${escapeHtmlBasic(h)}</th>`).join("")}</tr></thead>`;
+      const tbody =
+        bodyRows.length > 0
+          ? `<tbody>${bodyRows
+              .map((row) => `<tr>${row.map((cell) => `<td>${escapeHtmlBasic(cell)}</td>`).join("")}</tr>`)
+              .join("")}</tbody>`
+          : "";
+      blocks.push({
+        id: nextId("tbl"),
+        type: "html",
+        value: { code: `<table>${thead}${tbody}</table>` },
+      });
+      continue;
+    }
+
+    // 7. Blockquote (> ...)
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, "").trim());
+        i++;
+      }
+      const qText = quoteLines.join(" ").trim();
+      if (qText) {
+        blocks.push({ id: nextId("quote"), type: "quote", value: { text: qText, author: "" } });
+      }
+      continue;
+    }
+
+    // 8. Unordered or ordered lists (- / * / 1. / ۱.)
+    const unorderedMatch = /^[-*+•]\s+(.+)$/.exec(trimmed);
+    const orderedMatch = /^(?:[0-9]+|[۰-۹]+)[.)]\s+(.+)$/.exec(trimmed);
+    if (unorderedMatch || orderedMatch) {
+      const listType: "ordered" | "unordered" = orderedMatch ? "ordered" : "unordered";
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        const uM = /^[-*+•]\s+(.+)$/.exec(cur);
+        const oM = /^(?:[0-9]+|[۰-۹]+)[.)]\s+(.+)$/.exec(cur);
+        const matched = listType === "ordered" ? oM : uM;
+        if (!matched) break;
+        const itemText = matched[1].trim();
+        if (itemText) items.push(itemText);
+        i++;
+      }
+      if (items.length > 0) {
+        blocks.push({ id: nextId("list"), type: "list", value: { listType, items } });
+      }
+      continue;
+    }
+
+    // 9. Standard paragraph (join wrapped lines until blank line or structural token)
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (
+        !cur ||
+        /^```/.test(cur) ||
+        /^<table\b/i.test(cur) ||
+        /^\[IMAGE_SLOT:/i.test(cur) ||
+        /^!\[[^\]]*\]\((?:image_slot|slot):/i.test(cur) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
+        /^#{1,4}\s+/.test(cur) ||
+        /^>\s?/.test(cur) ||
+        /^[-*+•]\s+/.test(cur) ||
+        /^(?:[0-9]+|[۰-۹]+)[.)]\s+/.test(cur) ||
+        (cur.includes("|") && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(cur);
+      i++;
+    }
+    const paraText = paraLines.join(" ").trim();
+    if (paraText) {
+      blocks.push({ id: nextId("p"), type: "text", value: paraText });
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * Serializes DentalfyBlock[] back into concise readable Markdown for section-level
+ * independent review and targeted editing.
+ */
+export function blocksToMarkdown(blocks: DentalfyBlock[]): string {
+  const parts: string[] = [];
+  for (const b of blocks || []) {
+    if (!b) continue;
+    const v = (b.value && typeof b.value === "object" ? b.value : {}) as Record<string, any>;
+    if (b.type === "heading") {
+      const level = String(v.level || "h2").toLowerCase();
+      const hashes = level === "h4" ? "####" : level === "h3" ? "###" : "##";
+      const txt = String(v.text || (typeof b.value === "string" ? b.value : "")).trim();
+      if (txt) parts.push(`${hashes} ${txt}`);
+    } else if (b.type === "text") {
+      const txt = typeof b.value === "string" ? b.value.trim() : String(v.text || "").trim();
+      if (txt) parts.push(txt);
+    } else if (b.type === "list") {
+      const items = Array.isArray(v.items) ? v.items : [];
+      const ordered = v.listType === "ordered";
+      const lines = items
+        .map((it: any, idx: number) => `${ordered ? `${idx + 1}.` : "-"} ${String(it || "").trim()}`)
+        .filter((l: string) => l.length > 3);
+      if (lines.length > 0) parts.push(lines.join("\n"));
+    } else if (b.type === "quote") {
+      const q = String(v.text || "").trim();
+      if (q) parts.push(`> ${q}`);
+    } else if (b.type === "html") {
+      const code = String(v.code || (typeof b.value === "string" ? b.value : "")).trim();
+      if (code) parts.push(code);
+    } else if (b.type === "code") {
+      const code = String(v.code || "").trim();
+      const lang = String(v.language || "text").trim();
+      if (code) parts.push(`\`\`\`${lang}\n${code}\n\`\`\``);
+    } else if (b.type === "divider") {
+      parts.push("---");
+    } else if (b.type === "image_slot") {
+      const q = String(v.query || "").trim();
+      const alt = String(v.altFa || q).trim();
+      const cap = String(v.captionFa || "").trim();
+      if (q) parts.push(`[IMAGE_SLOT: query="${q}" alt="${alt}"${cap ? ` caption="${cap}"` : ""}]`);
+    }
+  }
+  return parts.join("\n\n");
+}
+

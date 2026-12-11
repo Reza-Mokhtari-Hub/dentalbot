@@ -108,6 +108,8 @@ export async function executeWithFailover<T = string>(params: {
   request: GenerateTextRequest;
   structured?: boolean;
   skipOutputValidation?: boolean;
+  excludeModelKeys?: Set<string> | string[];
+  preferExcludeModelKeys?: Set<string> | string[];
   adapterFactory?: AdapterFactory;
   sleepMs?: (ms: number) => Promise<void>;
   now?: Date;

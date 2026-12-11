@@ -1,3 +1,4 @@
+import { parseDbUtc } from "../ai/health.ts";
 import { recordActivityLog } from "../logging/logger.ts";
 import { decryptSecret, encryptSecret, validateHttpsEndpointUrl } from "../security/crypto.ts";
 import type {
@@ -120,10 +121,11 @@ export function toPublicAuthorConnection(row: AuthorConnectionRow): AuthorConnec
   }
 
   let effectiveStatus: AuthorConnectionStatus = row.connection_status || "disconnected";
+  const expiresMs = parseDbUtc(row.session_expires_at);
   if (
     effectiveStatus === "connected" &&
-    row.session_expires_at &&
-    Date.parse(row.session_expires_at) <= Date.now()
+    expiresMs !== null &&
+    expiresMs <= Date.now()
   ) {
     effectiveStatus = "expired";
   }
@@ -336,8 +338,9 @@ export async function loginAuthorWithDentalfy(
   const row = await getAuthorConnectionRow(env);
   const now = new Date();
 
-  if (row.rate_limited_until && Date.parse(row.rate_limited_until) > now.getTime()) {
-    const waitSec = Math.ceil((Date.parse(row.rate_limited_until) - now.getTime()) / 1000);
+  const rateLimitedMs = parseDbUtc(row.rate_limited_until);
+  if (rateLimitedMs !== null && rateLimitedMs > now.getTime()) {
+    const waitSec = Math.ceil((rateLimitedMs - now.getTime()) / 1000);
     throw new AuthorAuthError(
       `محدودیت نرخ ورود فعال است. لطفاً ${waitSec} ثانیه دیگر تلاش کنید.`,
       429,
@@ -680,8 +683,8 @@ export async function ensureActiveAuthorSession(
   const row = await getAuthorConnectionRow(env);
   if (!forceRefresh) {
     const existing = await decryptStoredAuthorSession(env, row);
-    const notExpiredLocally =
-      !row.session_expires_at || Date.parse(row.session_expires_at) - Date.now() > 5 * 60_000;
+    const expMs = parseDbUtc(row.session_expires_at);
+    const notExpiredLocally = expMs === null || expMs - Date.now() > 5 * 60_000;
 
     if (existing && row.connection_status === "connected" && notExpiredLocally) {
       return { connection: toPublicAuthorConnection(row), session: existing };

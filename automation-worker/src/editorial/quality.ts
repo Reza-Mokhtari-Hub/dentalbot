@@ -2,6 +2,175 @@ import type { DentalfyBlock, QualityWeights, VerifiedReference } from "../types.
 
 export type QualityDimensionKey = keyof QualityWeights;
 
+export type ContentDepthKey = "short" | "standard" | "detailed" | "comprehensive";
+
+export interface DepthProfile {
+  key: ContentDepthKey;
+  labelFa: string;
+  targetWords: number;
+  minWords: number;
+  sectionCount: number;
+  wordsPerSection: number;
+}
+
+export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
+  short: {
+    key: "short",
+    labelFa: "خلاصه کلینیکی",
+    targetWords: 1000,
+    minWords: 800,
+    sectionCount: 4,
+    wordsPerSection: 250,
+  },
+  standard: {
+    key: "standard",
+    labelFa: "استاندارد آکادمیک",
+    targetWords: 2000,
+    minWords: 1600,
+    sectionCount: 6,
+    wordsPerSection: 335,
+  },
+  detailed: {
+    key: "detailed",
+    labelFa: "تفصیلی تخصصی",
+    targetWords: 2800,
+    minWords: 2240,
+    sectionCount: 7,
+    wordsPerSection: 400,
+  },
+  comprehensive: {
+    key: "comprehensive",
+    labelFa: "مرجع جامع",
+    targetWords: 3500,
+    minWords: 2800,
+    sectionCount: 8,
+    wordsPerSection: 440,
+  },
+};
+
+export function getDepthProfile(rawDepth?: string | null): DepthProfile {
+  const normalized = String(rawDepth || "standard").trim().toLowerCase();
+  if (normalized === "short") return DEPTH_PROFILES.short;
+  if (normalized === "detailed" || normalized === "deep") return DEPTH_PROFILES.detailed;
+  if (normalized === "comprehensive") return DEPTH_PROFILES.comprehensive;
+  return DEPTH_PROFILES.standard;
+}
+
+export interface TopicSpecificityInput {
+  title: string;
+  englishQuery?: string;
+  subcategory?: string;
+  angle?: string;
+  educationalObjective?: string;
+  keywords?: string[];
+}
+
+export interface TopicSpecificityResult {
+  score: number;
+  passed: boolean;
+  isGeneric: boolean;
+  reason: string;
+  matchedSignals: string[];
+  genericPatternsHit: string[];
+}
+
+const GENERIC_TOPIC_PATTERNS: Array<{ label: string; rx: RegExp }> = [
+  { label: "تعریف کلی (چیست)", rx: /(?:^|\s)چیست(?:\s|$|[؟?،])/i },
+  { label: "پرسش مزایا/کاربردهای کلی", rx: /و\s+(?:چه\s+)?(?:کاربردی|مزایایی|عوارضی|انواعی)\s+دارد\s*[؟?]?$/i },
+  { label: "مقدمه یا آشنایی کلی", rx: /^(?:آشنایی\s+با|مقدمه(?:‌?ای)?\s+بر|کلیات|مروری\s+کلی\s+بر|همه\s+چیز\s+درباره)/i },
+  { label: "معرفی عمومی", rx: /^(?:معرفی|بررسی\s+کلی|راهنمای\s+کلی)\s+[^\n]{3,35}$/i },
+  { label: "عنوان بیش از حد عمومی انگلیسی", rx: /^(?:what\s+is|introduction\s+to|overview\s+of|all\s+about|guide\s+to)\b/i },
+];
+
+const SPECIFICITY_SIGNAL_GROUPS: Array<{ label: string; points: number; rx: RegExp }> = [
+  {
+    label: "مقایسه یا انتخاب بالینی",
+    points: 16,
+    rx: /(?:مقایسه|در\s+برابر|انتخاب\s+بین|تشخیص\s+افتراقی|\bvs\.?\b|\bcompar(?:ison|ed)\b)/i,
+  },
+  {
+    label: "پروتکل یا مدیریت عوارض",
+    points: 18,
+    rx: /(?:پروتکل|گام‌به‌گام|مدیریت\s+عوارض|پیشگیری\s+از\s+شکست|درمان\s+عوارض|خطاهای\s+رایج|شکست\s+درمان|تصمیم‌گیری\s+بالینی|تنظیم\s+اکلوژن)/i,
+  },
+  {
+    label: "ماده، تکنیک یا اندیکاسیون تخصصی",
+    points: 16,
+    rx: /(?:بیوسرامیک|بایودنتین|سمان\s+رزینی|زیرکونیا|لیتیوم|رابردم|اچینگ|سلف‌اچ|یونیورسال|هیپوکلریت|ایمپلنت\s+فوری|سینوس\s+لیفت|پرفوراسیون|اپن‌اپکس|اپکسیفیکاسیون|پالپوتومی|پری‌ایمپلنتیت|CBCT|\bMTA\b|\bBiodentine\b|\bNaOCl\b|\bEDTA\b)/i,
+  },
+  {
+    label: "پارامتر دقیق یا جمعیت هدف بالینی",
+    points: 12,
+    rx: /(?:مولر|پرمولر|قدامی|خلفی|اطفال|کودکان|دیابت|بارداری|پوسیدگی\s+عمیق|عصب‌کشی‌شده|درمان\s+ریشه‌شده|\d+\s*(?:میلی‌?متر|درصد|ماه|سال|سانتی‌?متر|دقیقه|mm|%))/i,
+  },
+];
+
+/**
+ * Evaluates whether a proposed topic candidate is clinically specific enough
+ * rather than a generic textbook 101 overview ("... چیست" / "آشنایی با ...").
+ */
+export function scoreTopicSpecificity(input: TopicSpecificityInput): TopicSpecificityResult {
+  const title = String(input.title || "").trim();
+  const angle = String(input.angle || "").trim();
+  const objective = String(input.educationalObjective || "").trim();
+  const fullContext = [title, angle, objective, input.subcategory || "", (input.keywords || []).join(" ")].join(" ");
+  const titleWords = title.split(/\s+/).filter(Boolean);
+
+  const genericPatternsHit: string[] = [];
+  for (const pat of GENERIC_TOPIC_PATTERNS) {
+    if (pat.rx.test(title) || pat.rx.test(String(input.englishQuery || "").trim())) {
+      genericPatternsHit.push(pat.label);
+    }
+  }
+
+  const matchedSignals: string[] = [];
+  let score = 48;
+
+  if (titleWords.length >= 6) {
+    score += 12;
+    matchedSignals.push("طول عنوان توصیفی (۶+ کلمه)");
+  } else if (titleWords.length >= 4) {
+    score += 6;
+  } else {
+    score -= 22;
+  }
+
+  for (const sig of SPECIFICITY_SIGNAL_GROUPS) {
+    if (sig.rx.test(fullContext)) {
+      score += sig.points;
+      matchedSignals.push(sig.label);
+    }
+  }
+
+  if (angle.split(/\s+/).filter(Boolean).length >= 3 && !GENERIC_TOPIC_PATTERNS.some((p) => p.rx.test(angle))) {
+    score += 8;
+    matchedSignals.push("زاویه بالینی مشخص");
+  }
+
+  if (genericPatternsHit.length > 0) {
+    score -= 40 * genericPatternsHit.length;
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  const isGeneric = genericPatternsHit.length > 0 || score < 55 || titleWords.length < 3;
+  const passed = !isGeneric && score >= 55;
+
+  const reason = passed
+    ? `موضوع از اختصاصیت بالینی کافی برخوردار است (امتیاز ${score}/100).`
+    : genericPatternsHit.length > 0
+      ? `موضوع بیش از حد کلی/کتاب‌درسی است (${genericPatternsHit.join("، ")})؛ امتیاز اختصاصیت: ${score}/100.`
+      : `موضوع فاقد تمرکز بالینی، مقایسه روش‌ها یا پروتکل دقیق است (امتیاز اختصاصیت ${score}/100 < ۵۵).`;
+
+  return {
+    score,
+    passed,
+    isGeneric,
+    reason,
+    matchedSignals,
+    genericPatternsHit,
+  };
+}
+
 export type IssueSeverity = "minor" | "moderate" | "serious" | "critical";
 
 export type DetectedScoreScale =
@@ -794,16 +963,10 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   }
 
   const effectiveMinWordCount = Math.max(100, Number(input.minWordCount ?? 250) || 250);
-  const depthLower = String(input.contentDepth || "").toLowerCase();
+  const depthProfile = getDepthProfile(input.contentDepth);
   const inferredTargetWords =
     input.targetWordCount ??
-    (effectiveMinWordCount >= 600
-      ? depthLower === "detailed" || depthLower === "comprehensive" || depthLower === "deep"
-        ? 3000
-        : depthLower === "short"
-        ? 1000
-        : 1900
-      : null);
+    (effectiveMinWordCount >= 600 ? depthProfile.targetWords : null);
   const strictAntiGeneric = Boolean(input.strictAntiGenericCheck ?? effectiveMinWordCount >= 600);
   const minWordsPerH2 =
     effectiveMinWordCount >= 1800

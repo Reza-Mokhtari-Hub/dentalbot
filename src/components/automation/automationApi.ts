@@ -173,6 +173,7 @@ export const JOB_STATUS_LABELS: Record<string, { label: string; tone: "indigo" |
   waiting_for_provider: { label: "منتظر مدل/سهمیه", tone: "amber" },
   paused: { label: "متوقف‌شده", tone: "slate" },
   failed: { label: "ناموفق", tone: "rose" },
+  needs_review: { label: "نیازمند بررسی انسانی", tone: "amber" },
   failed_quality_threshold: { label: "مسدودشده توسط گیت کیفیت", tone: "rose" },
   submission_pending_verification: { label: "در انتظار تایید ثبت دنتالفای", tone: "amber" },
   submission_verification_failed: { label: "خطای تایید وجود مقاله در دنتالفای", tone: "rose" },

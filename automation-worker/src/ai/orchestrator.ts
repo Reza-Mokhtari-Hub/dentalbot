@@ -304,6 +304,26 @@ async function persistJobOrchestrationState(params: {
   }
 }
 
+const EDITORIAL_LOW_THINKING_TASKS = new Set<string>([
+  "topic_planning",
+  "article_outline",
+  "article_writing",
+  "article_drafting",
+  "article_expansion",
+  "article_rewriting",
+  "article_editing",
+  "medical_evidence_review",
+  "medical_accuracy_review",
+  "seo_optimization",
+  "faq_generation",
+  "research_synthesis",
+  "reference_verification",
+  "readability_editing",
+  "title_generation",
+  "summary_generation",
+  "category_classification",
+]);
+
 export async function orchestrateAiTask<T = string>(params: {
   env: WorkerEnv;
   taskType: TaskType | string;
@@ -311,6 +331,8 @@ export async function orchestrateAiTask<T = string>(params: {
   request: GenerateTextRequest;
   structured?: boolean;
   skipOutputValidation?: boolean;
+  excludeModelKeys?: Set<string> | string[];
+  preferExcludeModelKeys?: Set<string> | string[];
   adapterFactory?: AdapterFactory;
   sleepMs?: (ms: number) => Promise<void>;
   now?: Date;
@@ -344,10 +366,49 @@ export async function orchestrateAiTask<T = string>(params: {
   const workersAiAvailable = Boolean(
     env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN)
   );
-  const plan = await selectModelCandidatesForTask(db, canonicalTask, {
+  const hardExcludeSet = params.excludeModelKeys
+    ? new Set(Array.from(params.excludeModelKeys))
+    : undefined;
+  const preferExcludeSet = params.preferExcludeModelKeys
+    ? new Set(Array.from(params.preferExcludeModelKeys))
+    : undefined;
+
+  let plan = await selectModelCandidatesForTask(db, canonicalTask, {
     workersAiAvailable,
     now: params.now,
+    excludeKeys: hardExcludeSet,
   });
+
+  if (preferExcludeSet && preferExcludeSet.size > 0 && plan.candidates.length > 1) {
+    const independentCandidates = plan.candidates.filter(
+      (c) => !preferExcludeSet.has(`${c.providerId}::${c.modelId}`)
+    );
+    if (independentCandidates.length > 0) {
+      const mergedExcluded = new Set([...(hardExcludeSet ? Array.from(hardExcludeSet) : []), ...Array.from(preferExcludeSet)]);
+      plan = await selectModelCandidatesForTask(db, canonicalTask, {
+        workersAiAvailable,
+        now: params.now,
+        excludeKeys: mergedExcluded,
+      });
+      if (jobId) {
+        await db
+          .prepare(
+            `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+             VALUES (?, ?, 'info', 'model_selection', ?, ?, 'independent_reviewer_selected', ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId,
+            plan.candidates[0]?.providerId || "none",
+            plan.candidates[0]?.modelId || "none",
+            `مدل‌های نویسنده مقاله (${Array.from(preferExcludeSet).join(", ")}) برای تضمین استقلال بازبینی علمی (${canonicalTask}) کنار گذاشته شدند و مدل مستقل ${plan.candidates[0]?.providerId}/${plan.candidates[0]?.modelId} انتخاب شد.`,
+            JSON.stringify({ excluded_writer_models: Array.from(preferExcludeSet), selected: `${plan.candidates[0]?.providerId}::${plan.candidates[0]?.modelId}` })
+          )
+          .run()
+          .catch(() => {});
+      }
+    }
+  }
 
   const skippedPreferredModels: SkippedPreferredModelInfo[] = plan.rejectedCandidates
     .filter(
@@ -368,12 +429,16 @@ export async function orchestrateAiTask<T = string>(params: {
 
   if (skippedPreferredModels.length > 0) {
     const firstValid = plan.candidates[0] || null;
+    const rank1Skipped = skippedPreferredModels.find((s) => s.preferenceRank === 1) || skippedPreferredModels[0];
     const skipSummary = skippedPreferredModels
       .map(
         (s) =>
-          `${s.providerId}/${s.modelId} (rank #${s.preferenceRank ?? "-"}, ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
+          `مدل ${s.providerId}/${s.modelId} (رتبه #${s.preferenceRank ?? "-"}, ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
       )
       .join(" | ");
+    const persianMsg = firstValid
+      ? `رد شدن مدل ترجیحی ردیف ${rank1Skipped.preferenceRank ?? 1} (${rank1Skipped.providerId}/${rank1Skipped.modelId}) برای ${canonicalTask} به دلیل «${rank1Skipped.reasonDetail}» (${rank1Skipped.reasonCode})؛ استفاده از مدل جایگزین ${firstValid.providerId}/${firstValid.modelId} (رتبه #${firstValid.preferenceRank ?? "خودکار"}). جزئیات: ${skipSummary}`
+      : `رد شدن مدل ترجیحی ردیف ${rank1Skipped.preferenceRank ?? 1} (${rank1Skipped.providerId}/${rank1Skipped.modelId}) برای ${canonicalTask} و نبود هیچ مدل سالم جایگزین: ${skipSummary}`;
     await db
       .prepare(
         `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
@@ -384,13 +449,10 @@ export async function orchestrateAiTask<T = string>(params: {
         jobId || null,
         firstValid?.providerId || skippedPreferredModels[0].providerId,
         firstValid?.modelId || skippedPreferredModels[0].modelId,
-        redactSensitiveString(
-          firstValid
-            ? `Preferred model(s) skipped for ${canonicalTask}; using ${firstValid.providerId}/${firstValid.modelId} (rank #${firstValid.preferenceRank ?? "auto"}, mode=${firstValid.preferenceMode || "auto"}). Skipped: ${skipSummary}`
-            : `Preferred model(s) skipped for ${canonicalTask} and no candidates remain: ${skipSummary}`
-        ).slice(0, 1000),
+        redactSensitiveString(persianMsg).slice(0, 1000),
         JSON.stringify({
           task_key: canonicalTask,
+          rank1_skip_reason_fa: `رد شدن رتبه ۱ (${rank1Skipped.modelId}): ${rank1Skipped.reasonDetail}`,
           skipped_preferred_models: skippedPreferredModels,
           selected_provider_id: firstValid?.providerId || null,
           selected_model_id: firstValid?.modelId || null,
@@ -548,7 +610,8 @@ export async function orchestrateAiTask<T = string>(params: {
       return sRank < cRank || (s.preferenceMode === "preferred" && candidate.preferenceMode === "fallback");
     });
     const skipReasons = outrankingSkipped.map(
-      (s) => `${s.providerId}/${s.modelId} (rank #${s.preferenceRank ?? "-"}, ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
+      (s) =>
+        `رد شدن مدل ترجیحی ردیف ${s.preferenceRank ?? "-"} (${s.providerId}/${s.modelId}، ${s.preferenceMode}): ${s.reasonCode} — ${s.reasonDetail}`
     );
     const runtimeFailReasons = failedModels.map(
       (f) => `${f.providerId}/${f.modelId}: ${f.category} (${f.message.slice(0, 80)})`
@@ -558,11 +621,14 @@ export async function orchestrateAiTask<T = string>(params: {
     const fallbackReasonForCandidate = allFallbackReasons.length > 0 ? allFallbackReasons.join(" | ") : null;
 
     const maxAttempts = Math.max(1, Math.min(3, candidate.maxRetries || 1));
+    const maxLoopAttempts = Math.max(2, maxAttempts + 1);
     let validationCorrectionTried = false;
+    let truncationRetryTried = false;
     let disableJsonMode = false;
     let boostMaxTokens = false;
+    let boostedTokenCap = request.maxOutputTokens || 2048;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= maxLoopAttempts; attempt++) {
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs < 500) {
         budgetExceeded = true;
@@ -620,18 +686,28 @@ export async function orchestrateAiTask<T = string>(params: {
       try {
         let output: T;
         let raw: GenerateTextResponse;
+        const resolvedThinkingBudget =
+          request.thinkingBudget !== undefined
+            ? request.thinkingBudget
+            : EDITORIAL_LOW_THINKING_TASKS.has(canonicalTask)
+            ? 0
+            : undefined;
+        const nextMaxTokens = boostMaxTokens
+          ? boostedTokenCap
+          : request.maxOutputTokens;
         const effectiveRequest: GenerateTextRequest = validationCorrectionTried
           ? {
               ...request,
+              thinkingBudget: resolvedThinkingBudget,
               jsonMode: disableJsonMode ? false : request.jsonMode,
-              maxOutputTokens: boostMaxTokens
-                ? Math.max(request.maxOutputTokens || 1024, 2400)
-                : request.maxOutputTokens,
+              maxOutputTokens: nextMaxTokens,
               userPrompt: `${request.userPrompt}\n\nIMPORTANT: Respond strictly with complete, non-empty valid JSON matching all required keys in Persian where appropriate.`,
               timeoutMs: effectiveTimeoutMs,
             }
           : {
               ...request,
+              thinkingBudget: resolvedThinkingBudget,
+              maxOutputTokens: nextMaxTokens,
               jsonMode: disableJsonMode ? false : request.jsonMode,
               timeoutMs: effectiveTimeoutMs,
             };
@@ -662,6 +738,21 @@ export async function orchestrateAiTask<T = string>(params: {
           );
           output = res.data;
           raw = res.raw;
+          if (
+            raw.truncated ||
+            raw.finishReason === "MAX_TOKENS" ||
+            raw.finishReason === "length" ||
+            raw.finishReason === "max_tokens"
+          ) {
+            throw new ProviderApiError({
+              category: "output_truncated",
+              httpStatus: 200,
+              retryable: !truncationRetryTried,
+              skipModelImmediately: truncationRetryTried,
+              retryAfterSeconds: 0,
+              message: `Structured output truncated (finishReason=${raw.finishReason || "truncated"})`,
+            });
+          }
           if (!params.skipOutputValidation) {
             const valCheck = validateStructuredTaskOutput(canonicalTask, output);
             if (!valCheck.ok) {
@@ -687,6 +778,21 @@ export async function orchestrateAiTask<T = string>(params: {
               skipModelImmediately: false,
               retryAfterSeconds: 1,
               message: "Empty text returned",
+            });
+          }
+          const finishReasonTruncated =
+            Boolean(raw.truncated) ||
+            raw.finishReason === "MAX_TOKENS" ||
+            raw.finishReason === "length" ||
+            raw.finishReason === "max_tokens";
+          if (finishReasonTruncated && (effectiveRequest.maxOutputTokens ?? 1024) >= 64) {
+            throw new ProviderApiError({
+              category: "output_truncated",
+              httpStatus: 200,
+              retryable: !truncationRetryTried,
+              skipModelImmediately: truncationRetryTried,
+              retryAfterSeconds: 0,
+              message: `Text output truncated (finishReason=${raw.finishReason || "truncated"})`,
             });
           }
           output = raw.text as unknown as T;
@@ -860,36 +966,48 @@ export async function orchestrateAiTask<T = string>(params: {
           durationMs,
         });
 
-        // Allow at most 1 controlled correction attempt on malformed JSON / invalid_response / unsupported_parameter
+        // Allow at most 1 controlled correction attempt on truncation / malformed JSON / invalid_response / unsupported_parameter
+        const isTruncationRetry =
+          classified.category === "output_truncated" &&
+          !truncationRetryTried &&
+          attempt < maxLoopAttempts;
+
         const isOutputAdaptable =
           (classified.category === "malformed_json" ||
             classified.category === "invalid_response" ||
             classified.category === "empty_response" ||
             classified.category === "unsupported_parameter") &&
           !validationCorrectionTried &&
-          attempt < maxAttempts;
+          attempt < maxLoopAttempts;
 
         const canShortRetry =
-          (isOutputAdaptable ||
+          (isTruncationRetry ||
+            isOutputAdaptable ||
             (classified.retryable &&
               !classified.skipModelImmediately &&
+              attempt < maxAttempts &&
               (classified.retryAfterSeconds === null || classified.retryAfterSeconds <= 8))) &&
-          attempt < maxAttempts &&
-          Date.now() + (isOutputAdaptable ? 500 : (classified.retryAfterSeconds ?? 2) * 1000 + 500) < deadlineMs;
+          Date.now() + (isTruncationRetry || isOutputAdaptable ? 400 : (classified.retryAfterSeconds ?? 2) * 1000 + 500) < deadlineMs;
 
         if (canShortRetry) {
-          if (isOutputAdaptable) {
+          if (isTruncationRetry) {
+            truncationRetryTried = true;
+            boostMaxTokens = true;
+            const currentCap = Math.max(1024, boostedTokenCap || request.maxOutputTokens || 2000);
+            boostedTokenCap = Math.min(8192, Math.max(currentCap + 1024, Math.round(currentCap * 1.6)));
+          } else if (isOutputAdaptable) {
             validationCorrectionTried = true;
             if (classified.category === "unsupported_parameter") {
               disableJsonMode = true;
             }
             if (classified.category === "empty_response") {
               boostMaxTokens = true;
+              boostedTokenCap = Math.max(request.maxOutputTokens || 1024, 2400);
             }
           }
           const expBackoffSec = Math.min(8, Math.pow(2, attempt - 1));
-          const baseSec = isOutputAdaptable ? 0 : Math.max(0, classified.retryAfterSeconds ?? expBackoffSec);
-          const jitterMs = isOutputAdaptable || baseSec === 0 ? 0 : Math.floor(Math.random() * 600);
+          const baseSec = isTruncationRetry || isOutputAdaptable ? 0 : Math.max(0, classified.retryAfterSeconds ?? expBackoffSec);
+          const jitterMs = isTruncationRetry || isOutputAdaptable || baseSec === 0 ? 0 : Math.floor(Math.random() * 600);
           const maxWaitMs = Math.max(0, deadlineMs - Date.now() - 500);
           const waitMs = Math.min(maxWaitMs, baseSec * 1000 + jitterMs);
           if (waitMs > 0) await sleep(waitMs);

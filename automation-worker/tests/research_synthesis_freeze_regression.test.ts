@@ -263,15 +263,50 @@ function createStandardMockAdapter(
     listModels: async () => [],
     testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
     classifyError: classifyHttpError,
-    generateText: async () => ({
-      text: "ok",
-      promptTokens: 10,
-      completionTokens: 10,
-      totalTokens: 20,
-      latencyMs: 5,
-      estimatedCostUsd: 0,
-      isCostEstimated: true,
-    }),
+    generateText: async (modelId, req) => {
+      if (req.systemPrompt.includes("article_writing")) {
+        if (onStructured) {
+          await onStructured(cfg.id, modelId, req);
+        }
+        const persianParagraph =
+          "شستشوی فعال کانال ریشه با امواج اولتراسونیک غیرفعال یکی از تکنیک‌های اثربخش مبتنی بر شواهد در اندودنتیکس مدرن محسوب می‌شود که پاکسازی ایستموس‌ها و توبول‌های عاجی را بهبود می‌بخشد [1]. " +
+          "در این پروتکل پس از اتمام آماده‌سازی مکانیکی کانال، محلول هیپوکلریت سدیم با فایل غیربرنده در فاصله ایمن از اپکس به مدت بیست ثانیه فعال می‌گردد تا بدون ایجاد پله یا اکستروژن بافتی، دبری‌های باقیمانده خارج شوند [1]. " +
+          "بر اساس یافته‌های مرورهای نظام‌مند، ترکیب شستشوی اولتراسونیک با محلول EDTA به کاهش چشمگیر میکروارگانیسم‌های مقاوم کانال کمک می‌کند و ایمنی بالینی بیمار در تمام مراحل باید با قضاوت دندانپزشک کنترل شود.";
+        const md = [
+          "## مقدمه و اهداف بالینی",
+          "",
+          persianParagraph,
+          "",
+          "## مبانی و پروتکل اجرایی",
+          "",
+          persianParagraph,
+          "",
+          "- تعیین طول کارکرد با اپکس‌لوکیتور",
+          "- استفاده از فایل غیربرنده اولتراسونیک",
+          "- فعال‌سازی در چرخه‌های ۲۰ ثانیه‌ای",
+          "",
+          persianParagraph,
+        ].join("\n");
+        return {
+          text: md,
+          promptTokens: 120,
+          completionTokens: 240,
+          totalTokens: 360,
+          latencyMs: 12,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        };
+      }
+      return {
+        text: "ok",
+        promptTokens: 10,
+        completionTokens: 10,
+        totalTokens: 20,
+        latencyMs: 5,
+        estimatedCostUsd: 0,
+        isCostEstimated: true,
+      };
+    },
     generateStructuredOutput: async <T = Record<string, unknown>>(modelId: string, req: { systemPrompt: string; userPrompt: string }) => {
       const override = onStructured ? await onStructured(cfg.id, modelId, req) : undefined;
       const data = (override ?? defaultStructuredForPrompt(req.systemPrompt)) as T;
