@@ -14,6 +14,7 @@ import {
 import { getAiOrchestrationConfig, hasColumn, hasTable } from "./config.ts";
 import { evaluateModelAttemptGate, sanitizeIncorrectProviderCooldowns } from "./health.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
+import { clearTaskPlanReviewStatus } from "./planHealth.ts";
 import { getTaskLookupKeys, getTaskSpecification, isKnownTaskKey, normalizeTaskKey } from "./tasks.ts";
 
 export type PreferenceMode = "pinned" | "preferred" | "fallback" | "excluded";
@@ -1197,6 +1198,7 @@ export async function applyAutoModelAssignments(
         )
         .bind(task.taskKey, topPick.providerId, topPick.modelId, spec.minQualityThreshold)
         .run();
+      await clearTaskPlanReviewStatus(db, task.taskKey);
     }
 
     if (syncRoutes && task.recommended.length > 0) {
@@ -1387,6 +1389,7 @@ export async function upsertTaskModelPreference(
     }
   }
 
+  await clearTaskPlanReviewStatus(db, canonicalTask);
   const all = await listTaskModelPreferences(db, canonicalTask);
   return all.find((p) => p.provider_id === input.providerId && p.model_id === input.modelId) || null;
 }
@@ -1535,5 +1538,6 @@ export async function deleteTaskModelPreference(
     }
   }
 
+  await clearTaskPlanReviewStatus(db, canonicalTask);
   return { deletedCount, resetConfigsCount };
 }

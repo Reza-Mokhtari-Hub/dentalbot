@@ -1,3 +1,7 @@
+import {
+  DEFAULT_MIN_WORD_COUNT_DEEP,
+  DEFAULT_MIN_WORD_COUNT_STANDARD,
+} from "../editorial/quality.ts";
 import { saveNewMasterPromptVersion } from "../editorial/prompts.ts";
 import type { D1DatabaseLike, D1PreparedResult, D1PreparedStatementLike } from "../types.ts";
 
@@ -139,14 +143,16 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
             id, is_enabled, is_paused, free_only_mode, allow_paid_fallback,
             dentalfy_base_url, default_language, timezone, next_prompt_review_at,
             min_word_count_standard, min_word_count_deep
-          ) VALUES (?, 0, 0, 1, 0, ?, ?, ?, ?, 1600, 2560)`
+          ) VALUES (?, 0, 0, 1, 0, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           "default",
           defaults?.dentalfyBaseUrl || "https://dentalfy.ir",
           defaults?.defaultLanguage || "fa-IR",
           defaults?.defaultTimezone || "Asia/Tehran",
-          nextReview
+          nextReview,
+          DEFAULT_MIN_WORD_COUNT_STANDARD,
+          DEFAULT_MIN_WORD_COUNT_DEEP
         )
         .run();
     } else {

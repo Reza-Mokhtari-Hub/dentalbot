@@ -219,7 +219,7 @@ export function EditorialStrategyModule({
   const [autoPublishEnabled, setAutoPublishEnabled] = React.useState(false);
   const [qualityThreshold, setQualityThreshold] = React.useState(85);
   const [minWordCountStandard, setMinWordCountStandard] = React.useState(1600);
-  const [minWordCountDeep, setMinWordCountDeep] = React.useState(2560);
+  const [minWordCountDeep, setMinWordCountDeep] = React.useState(2800);
   const [maxRevisionAttempts, setMaxRevisionAttempts] = React.useState(2);
   const [dedupeRejectThreshold, setDedupeRejectThreshold] = React.useState(0.82);
   const [promptReviewDays, setPromptReviewDays] = React.useState(14);
@@ -228,6 +228,7 @@ export function EditorialStrategyModule({
   const [imgMinHeight, setImgMinHeight] = React.useState(630);
   const [imgMaxRetries, setImgMaxRetries] = React.useState(2);
   const [imgMaxDownloadMb, setImgMaxDownloadMb] = React.useState(2);
+  const [imgWorkersAiDailyCap, setImgWorkersAiDailyCap] = React.useState(40);
   const [imgIncludeAttrib, setImgIncludeAttrib] = React.useState(false);
   const [imgProviders, setImgProviders] = React.useState({
     openverse: true,
@@ -363,6 +364,7 @@ export function EditorialStrategyModule({
         setImgMinHeight(Number(im.preferredMinHeight || 630));
         setImgMaxRetries(Number(im.maxImageRetries ?? 2));
         setImgMaxDownloadMb(Math.max(1, Math.min(3, Math.round(Number(im.maxDownloadBytes || 2200000) / (1024 * 1024)))));
+        setImgWorkersAiDailyCap(Number(im.maxWorkersAiImagesPerDay ?? 40));
         setImgIncludeAttrib(Boolean(im.includeAttributionNote));
         if (im.providers && typeof im.providers === "object") {
           setImgProviders({
@@ -385,8 +387,10 @@ export function EditorialStrategyModule({
           : "pending"
       );
       setQualityThreshold(Number(settings.quality_threshold || 85));
-      setMinWordCountStandard(Number(settings.minWordCountStandard ?? settings.min_word_count_standard ?? 1600));
-      setMinWordCountDeep(Number(settings.minWordCountDeep ?? settings.min_word_count_deep ?? 2560));
+      const stdDefault = Number(settings.depthProfiles?.standard?.minWords ?? 1600);
+      const deepDefault = Number(settings.depthProfiles?.comprehensive?.minWords ?? 2800);
+      setMinWordCountStandard(Number(settings.minWordCountStandard ?? settings.min_word_count_standard ?? stdDefault));
+      setMinWordCountDeep(Number(settings.minWordCountDeep ?? settings.min_word_count_deep ?? deepDefault));
       setMaxRevisionAttempts(Number(settings.max_revision_attempts || 2));
       setDedupeRejectThreshold(Number(settings.dedupe_reject_threshold || 0.82));
       setPromptReviewDays(Number(settings.prompt_review_interval_days || 14));
@@ -480,6 +484,7 @@ export function EditorialStrategyModule({
                 preferredMinHeight: imgMinHeight,
                 maxImageRetries: imgMaxRetries,
                 maxDownloadBytes: Math.max(1, Math.min(3, imgMaxDownloadMb)) * 1024 * 1024,
+                maxWorkersAiImagesPerDay: Math.max(0, Math.min(500, Number(imgWorkersAiDailyCap ?? 40))),
                 includeAttributionNote: imgIncludeAttrib,
                 providers: imgProviders,
                 ...(unsplashKeyInput.trim() ? { unsplashAccessKey: unsplashKeyInput.trim() } : {}),
@@ -860,6 +865,21 @@ export function EditorialStrategyModule({
                 max={3}
                 value={imgMaxDownloadMb}
                 onChange={(e) => setImgMaxDownloadMb(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="img-workers-ai-cap" className="text-xs font-bold block">
+                سقف روزانه تصویر هوش مصنوعی (Workers AI)
+              </label>
+              <input
+                id="img-workers-ai-cap"
+                type="number"
+                min={0}
+                max={500}
+                value={imgWorkersAiDailyCap}
+                onChange={(e) => setImgWorkersAiDailyCap(Number(e.target.value))}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs tabular-nums"
               />
             </div>

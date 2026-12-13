@@ -11,6 +11,7 @@ import {
   recordModelSuccess,
 } from "./health.ts";
 import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrator.ts";
+import { evaluateStoredTaskPlansHealth } from "./planHealth.ts";
 import { getLevel3TestTasks, getTaskSpecification } from "./tasks.ts";
 
 export interface ModelHealthTestReport {
@@ -434,6 +435,7 @@ export async function runModelHealthTest(
       modelId,
       response: out,
     });
+    await evaluateStoredTaskPlansHealth(env.DB).catch(() => {});
 
     const report: ModelHealthTestReport = {
       id,
@@ -474,6 +476,7 @@ export async function runModelHealthTest(
       message: classified.message,
       retryAfterSeconds: classified.retryAfterSeconds,
     });
+    await evaluateStoredTaskPlansHealth(env.DB).catch(() => {});
 
     const status = mapFailureToTestStatus(classified.category);
     const rec = recommendActionForCategory(classified.category);

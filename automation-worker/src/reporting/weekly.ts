@@ -315,7 +315,13 @@ export async function generateWeeklyReport(
       ? {
           periodStartUtc: opts.periodStartUtc,
           periodEndUtc: opts.periodEndUtc,
-          periodLabel: `${formatDisplayTimestamp(new Date(opts.periodStartUtc), tz)} تا ${formatDisplayTimestamp(new Date(opts.periodEndUtc), tz)} (${tz})`,
+          periodLabel: `${formatDisplayTimestamp(
+            new Date(parseDbUtc(opts.periodStartUtc) ?? Date.now()),
+            tz
+          )} تا ${formatDisplayTimestamp(
+            new Date(parseDbUtc(opts.periodEndUtc) ?? Date.now()),
+            tz
+          )} (${tz})`,
           timezone: tz,
         }
       : computeWeeklyPeriodWindow(now, tz);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { parseDbUtc } from "../src/ai/health.ts";
 import { escalateNeedsReviewJobs, recoverWaitingJobs } from "../src/ai/maintenance.ts";
-import { orchestrateAiTask, type AdapterFactory } from "../src/ai/orchestrator.ts";
+import { executeWithFailover, type AdapterFactory } from "../src/providers/router.ts";
 import { selectModelCandidatesForTask } from "../src/ai/selection.ts";
 import { createLocalNodeD1Database, ensureAutomationSeedData } from "../src/db/d1.ts";
 import { saveNewMasterPromptVersion } from "../src/editorial/prompts.ts";
@@ -67,27 +67,49 @@ function makeMinimalValidPng(width = 1024, height = 768): Uint8Array {
   return bytes;
 }
 
-function makeRichPersianSectionMarkdown(heading: string, repeatParagraphs = 6): string {
-  const uniqueParagraphBank = [
-    `در مرحله نخست ${heading}، معاینه بالینی دقیق همراه با ارزیابی پالپ و رادیوگرافی پری‌اپیکال یا سی‌بی‌سی‌تی برای تعیین حدود درگیری بافتی انجام می‌شود [1]. استفاده از آزمون حرارتی سرد و پالس‌اکسیمتر دندانی به افتراق پالپیت برگشت‌پذیر از نکروز کمک شایانی می‌نماید و از مداخلات غیرضروری پیشگیری می‌کند [2].`,
-    `در گام بعدی ${heading}، ایزولاسیون کامل میدان عمل با رابردم و کلمپ استاندارد پیش‌شرط کنترل رطوبت و آلودگی بزاقی است [1]. در صورت تماس رطوبت یا خون با عاج اچ‌شده، استحکام باند رزینی کاهش محسوسی می‌یابد و احتمال ریزنشت حاشیه‌ای افزایش پیدا می‌کند [2].`,
-    `انتخاب بیومواد مناسب در ${heading} شامل سمان‌های سیلیکات کلسیم مانند بایودنتین یا ام‌تی‌ای در مجاورت پالپ و رزین‌های کامپوزیت نانوهایبرید برای بازسازی تاجی است [1]. لایه‌گذاری افزایشی با ضخامت حداکثر دو میلی‌متر تنش انقباضی پلیمریزاسیون را مهار کرده و تطابق دیواره حفره را ارتقا می‌دهد [2].`,
-    `ارزیابی اکلوژن استاتیک و دینامیک با کاغذ آرتیکولیشن پس از اتمام ${heading} برای پیشگیری از ترومای اکلوزالی و شکستگی زودهنگام حیاتی است [2]. نقاط پیش‌تماس در حرکات لترالی و پروتروژیو باید با فرزهای الماسی ریز حذف و سپس پالیش چندمرحله‌ای انجام شود [1].`,
-    `ثبت مستندات پرونده، آموزش بهداشت بین‌دندانی با نخ دندان و مسواک بین‌دندانی، و برنامه‌ریزی معاینه پیگیری شش‌ماهه بخش جدایی‌ناپذیر ${heading} به شمار می‌آید [2]. پایش رادیوگرافیک دوره‌ای در ویزیت‌های بعدی امکان تشخیص زودهنگام تحلیل لبه یا ضایعه پری‌اپیکال را فراهم می‌سازد [1].`,
-    `پیشگیری از خطاهای رایج بالینی در ${heading} نیازمند توجه به زمان گیرش سمان، رعایت ضخامت کافی ماده پوشاننده و پرهیز از خشک‌کردن بیش از حد عاج است [1]. هنگام بروز خونریزی کنترل‌نشده پس از پنج دقیقه فشار استریل، بازنگری طرح درمان به سمت پالپکتومی کامل ضرورت می‌یابد [2].`,
+function makeRichPersianSectionMarkdown(heading: string, repeatParagraphs = 6, bucketIndex?: number): string {
+  const bank: string[] = [
+    "ارزیابی اولیه با آزمون سرما و تست الکتریکی پالپ (EPT) برای سنجش پاسخ نوروسنسوری عصب A-دلتا در دندان‌های مولر انجام می‌شود [1]. ثبت آستانه تحریک و مقایسه با دندان قرینه سالم خطای تشخیصی ناشی از نکروز نسبی را کاهش می‌دهد [2].",
+    "رادیوگرافی پری‌اپیکال با تکنیک موازی و زوایای تغییریافته کلارک امکان شناسایی انحنای ریشه، تحلیل داخلی و کانال‌های فرعی MB2 را فراهم می‌سازد [1]. در موارد ابهام آناتومیک، تصویربرداری مخروطی سه‌بعدی CBCT با فیلد کوچک دقت ارزیابی ضایعات پری‌رادیکولار را به ۹۴ درصد می‌رساند [2].",
+    "ایزولاسیون سه‌گانه با رابردم ضخیم، کلمپ باله‌دار متناسب با طوق دندان و خمیر آب‌بند اوراسیل از نشت بزاق به داخل حفره دسترسی جلوگیری می‌کند [1]. آلودگی باکتریایی ناشی از نشت بزاق حتی در تماس کوتاه ۳۰ ثانیه‌ای می‌تواند میزان کلونیزاسیون استرپتوکوک را چند برابر نماید [2].",
+    "تعیین طول کارکرد با اپکس‌لوکیتور نسل پنجم در حالت کانال مرطوب تا فاصله ۰.۵ میلی‌متری تنگی اپیکال دقت بالایی دارد [1]. تایید نهایی موقعیت نوک فایل شماره ۱۵ با عکس کنترل رادیوگرافیک از عبور ابزار به بافت پری‌اپیکال پیشگیری می‌کند [2].",
+    "آماده‌سازی مکانیکی کانال با فایل‌های نیکل-تیتانیوم حرارتی (Controlled Memory) خطر ایجاد لِج، ترنسپورتاسیون و شکست ابزار در انحناهای تند را کاهش می‌دهد [1]. حرکت پکینگ آرام به همراه گلایدپث اولیه با فایل دستی ۸ و ۱۰ ضروری است [2].",
+    "پروتکل شستشوی فعال شامل هیپوکلریت سدیم ۲.۵ درصد گرم‌شده به همراه اکتیواسیون التراسونیک پسیو به مدت ۶۰ ثانیه در هر کانال است [1]. برای حذف اسمیر لایر در مرحله نهایی از محلول EDTA ۱۷ درصد به مدت یک دقیقه استفاده می‌شود تا توبول‌های عاجی باز شوند [2].",
+    "مواد سمان سیلیکات کلسیم از جمله Biodentine و MTA سفید فاقد سمیت سلولی بوده و تشکیل پل عاجی همگن را در ناحیه اکسپوژر تحریک می‌کنند [1]. زمان گیرش اولیه بایودنتین حدود ۱۲ دقیقه گزارش شده که انجام ترمیم تاجی در همان جلسه را تسهیل می‌نماید [2].",
+    "اچینگ انتخابی مینا به مدت ۱۵ ثانیه با اسید فسفریک ۳۷ درصد و استفاده از ادهزیو یونیورسال در مد سلف‌اچ روی عاج عمیق، حساسیت پس از درمان را کاهش می‌دهد [1]. تبخیر کامل حلال استون یا اتانول با جریان هوای ملایم پیش از لایت‌کیور به مدت ۵ ثانیه الزامی است [2].",
+    "کامپوزیت‌های بالک‌فیل با قابلیت کیور تا عمق ۴ میلی‌متر و شاخص انقباض پلیمریزاسیون زیر ۱.۸ درصد استرس وارد بر کاسپ‌های باقیمانده را محدود می‌کنند [1]. سنجش خروجی لایت‌کیور ال‌ای‌دی با رادیومتر پیش از شروع کار باید دست‌کم ۱۰۰۰ میلی‌وات بر سانتی‌مترمربع باشد [2].",
+    "پوشش کامل کاسپ با انله سرامیکی لیتیوم دی‌سیلیکات در دندان‌هایی که بیش از یک دیواره مارجینال را از دست داده‌اند بقای ۵ ساله را بالای ۹۲ درصد نگه می‌دارد [1]. ضخامت اکلوزالی حداقل ۱.۵ میلی‌متر در نواحی تحت بار برای جلوگیری از شکست توده سرامیک حیاتی است [2].",
+    "تنظیم دقیق تماس‌های مرکزیک و پیشگیری از تداخلات غیرکاری با کاغذ آرتیکولیشن ۴۰ میکرونی بلافاصله پس از سمان‌گذاری انجام می‌شود [2]. پالیش نهایی سطوح سرامیکی تنظیم‌شده با لاستیک‌های الماسه و خمیر آلومینا زبری سطح را به زیر ۰.۲ میکرومتر می‌رساند [1].",
+    "پایش میکروبی پاکت‌های پریودنتال بالای ۵ میلی‌متر و شاخص خونریزی هنگام پروبینگ (BOP) نشانگر التهاب فعال در بافت اطراف ایمپلنت است [2]. دبریدمان سطح تیتانیوم با کورت‌های فیبر کربنی یا ایرپولیشینگ پودر گلایسین بدون ایجاد خراش میکروسکوپی انجام می‌گردد [1].",
+    "تخریب بیوفیلم باکتریایی در نواحی فورکیشن درجه دو با ترکیب جرم‌گیری التراسونیک نوک باریک و شستشوی موضعی کلرهگزیدین ۰.۱۲ درصد بهبود می‌یابد [1]. ارزیابی مجدد بافت نرم ۶ هفته پس از فاز اول درمان برای تصمیم‌گیری جراحی رجنریتیو صورت می‌گیرد [2].",
+    "پیوند بافت همبند ساب‌اپیتلیال در کیس‌های دارای ضخامت کم لثه کراتینیزه، ثبات حاشیه لثه و زیبایی ناحیه قدامی ماگزیلا را تضمین می‌کند [1]. بخیه‌زنی با نخ مونوفیلامنت ۶-۰ بدون کشش در فلپ کرونالی احتمال نکروز لبه زخم را به حداقل می‌رساند [2].",
+    "در بارگذاری فوری ایمپلنت ناحیه استتیک، دستیابی به گشتاور کاشت حداقل ۳۵ نیوتن‌سانتی‌متر و مقدار ISQ بالای ۷۰ پیش‌شرط مکانیکی اصلی است [1]. رهایی کرون موقت از هرگونه تماس اکلوزالی در حرکات اکسانترک ریسک میکروموشن بالای ۱۵۰ میکرومتر را از بین می‌برد [2].",
+    "انتخاب کارپول بی‌حسی آرتیکائین ۴ درصد همراه اپی‌نفرین ۱:۱۰۰۰۰۰ در بلوک منتال یا انفیلتراسیون باکال مولر فک پایین میزان بی‌حسی پالپی موثرتری فراهم می‌آورد [1]. پرهیز از تزریق سریع زیر ۱۰ ثانیه درد بافتی و افزایش ناگهانی ضربان قلب را به حداقل می‌رساند [2].",
+    "کنترل درد التهابی پس از جراحی دهان با تجویز زمان‌بندی‌شده ایبوپروفن ۴۰۰ تا ۶۰۰ میلی‌گرم یا ترکیب آن با استامینوفن ۵۰۰ میلی‌گرم در بیماران بدون منع مصرف موثر است [1]. آموزش بیمار درباره کمپرس سرد متناوب ۱۵ دقیقه‌ای در ۲۴ ساعت نخست ورم و اکیموز را کم می‌کند [2].",
+    "در ترومای آوولژن دندان دائمی، نگهداری ریشه در محلول نمکی متعادل هنکس (HBSS) یا شیر سرد پاستوریزه حیات سلول‌های رباط پریودنتال (PDL) را حفظ می‌کند [1]. زمان خارج از ساکت زیر ۳۰ دقیقه همراه با آتل انعطاف‌پذیر دو هفته‌ای بهترین پیش‌آگهی التیام پریودنتال را دارد [2].",
+    "کنترل خطاهای رایج در پالپوتومی نسبی شامل پرهیز از کاربرد سولفات فریک در خونریزی غیرقابل مهار با فشار گاز آغشته به نرمال سالین ۵ دقیقه‌ای است [1]. چنانچه هموستاز برقرار نشود، بافت التهابی عمیق‌تر بوده و باید به سمت پالپکتومی تغییر مسیر داد [2].",
+    "آموزش خودمراقبتی خانگی شامل مسواک برقی نرم با تکنیک باس تعدیل‌شده، نخ دندان سوپرفلاس زیر پونتیک و فلورایدتراپی موضعی شبانه است [2]. ویزیت‌های پیگیری ۳، ۶ و ۱۲ ماهه با ثبت رادیوگرافیک استاندارد امکان مداخله زودهنگام در عود پوسیدگی را فراهم می‌کند [1].",
+    "ارزیابی سیستمیک بیمار پیش از مداخلات تهاجمی شامل کنترل هموگلوبین گلیکوزیله زیر ۷.۵ درصد در دیابت، بررسی INR در مصرف‌کنندگان وارفارین و سابقه بیس‌فسفونات‌های وریدی است [1]. هماهنگی با پزشک معالج در تغییر داروهای ضدانعقاد ریسک ترومبوآمبولی و خونریزی شدید را متعادل می‌سازد [2].",
+    "طراحی لبخند دیجیتال و مکاپ مستقیم با رزین بیس‌اکریل در جلسه مشاوره پیش‌نمایش دقیقی از نسبت طول به عرض انسیزورهای سانترال ارائه می‌دهد [2]. زاویه اینترپروگزیمال، خط لبخند و حمایت لب بالا پیش از هرگونه تراش مینایی توسط بیمار و دندانپزشک ارزیابی می‌گردد [1].",
+    "مدیریت پرفوراسیون کف اتاق پالپ در صورت وقوع فوری نیازمند شستشوی ملایم با کلرهگزیدین و مهروموم بی‌درنگ با سمان بیوسرامیک بدون ایجاد فشار اضافی است [1]. تاخیر در ترمیم بیش از ۲۴ ساعت نفوذ اپیتلیال و تشکیل پاکت پریودنتال عمودی غیرقابل برگشت را تسهیل می‌نماید [2].",
+    "ساختار جدول تصمیم‌گیری بالینی در پرونده الکترونیک، شفافیت ارتباط بین متخصص ترمیمی، اندودنتیست و پریودنتیست را افزایش داده و پیگیری گام‌به‌گام درمان را تضمین می‌کند [2]. ثبت کد رنگ سمان، نوع باندینگ و شماره فایل نهایی در گزارش کار مراجعات آینده را تسهیل می‌سازد [1].",
   ];
+  let hash = 0;
+  for (let i = 0; i < heading.length; i++) {
+    hash = (hash * 31 + heading.charCodeAt(i)) >>> 0;
+  }
+  const stride = Math.max(repeatParagraphs, 8);
+  const startOffset = bucketIndex !== undefined ? bucketIndex * stride : (hash % 3) * stride;
   const paras: string[] = [`## ${heading}`, ""];
   for (let i = 0; i < repeatParagraphs; i++) {
-    const p =
-      i < uniqueParagraphBank.length
-        ? uniqueParagraphBank[i]
-        : `نکته تکمیلی شماره ${i + 1} درباره ${heading} شامل پایش شاخص‌های خونریزی، بررسی عمق پاکت پریودنتال و کنترل پلاک میکروبی بیمار است [1].`;
-    paras.push(p, "");
+    const idx = (startOffset + i) % bank.length;
+    paras.push(`در چارچوب «${heading}» (بند ${i + 1}): ${bank[idx]}`, "");
   }
   paras.push(
-    `- گام ۱ در ${heading}: ارزیابی حیات پالپ و وضعیت پریودنتال`,
-    `- گام ۲ در ${heading}: اجرای پروتکل ایزولاسیون استاندارد`,
-    `- گام ۳ در ${heading}: ثبت نتایج پیگیری بالینی در پرونده`,
+    `- گام ۱ در ${heading}: ارزیابی حیات پالپ و وضعیت پریودنتال در ۳ سطح`,
+    `- گام ۲ در ${heading}: اجرای پروتکل ایزولاسیون استاندارد طی ۵ دقیقه`,
+    `- گام ۳ در ${heading}: کنترل ضخامت ماده به میزان ۲ میلی‌متر`,
+    `- گام ۴ در ${heading}: ثبت نتایج پیگیری بالینی ۶ ماهه در پرونده`,
     ""
   );
   return paras.join("\n");
@@ -184,20 +206,21 @@ async function setupSeededEnvWithProviders(providers: Array<{ id: string; slug: 
     DENTALFY_BASE_URL: "https://dentalfy.ir",
     DENTALFY_AUTOMATION_TOKEN: "dfy_live_audit12_token",
     LOCAL_DENTALFY_FETCH: async (reqPath, init) => {
+      const method = String(init?.method || "GET").toUpperCase();
       if (reqPath === "/api/automation/categories" || reqPath === "/api/categories") {
         return new Response(
           JSON.stringify({ categories: [{ _id: "cat-1", name: "اندودنتیکس", slug: "endo" }] }),
           { status: 200 }
         );
       }
-      if (reqPath === "/api/automation/content-index" || reqPath.startsWith("/api/posts")) {
-        return new Response(JSON.stringify({ articles: [], posts: [] }), { status: 200 });
+      if (reqPath === "/api/automation/content-index") {
+        return new Response(JSON.stringify({ articles: Array.from(persistedByKey.values()) }), { status: 200 });
       }
-      if ((reqPath === "/api/automation/media" || reqPath.startsWith("/api/media/list")) && (!init?.method || init.method === "GET")) {
+      if ((reqPath === "/api/automation/media" || reqPath.startsWith("/api/media/list")) && method === "GET") {
         return new Response(JSON.stringify({ items: [], assets: [] }), { status: 200 });
       }
-      if ((reqPath === "/api/media/upload" || reqPath === "/api/automation/media") && init?.method === "POST") {
-        const body = init.body;
+      if ((reqPath === "/api/media/upload" || reqPath === "/api/automation/media") && method === "POST") {
+        const body = init?.body;
         let parsedTitle = "uploaded";
         if (typeof body === "string") {
           try {
@@ -215,16 +238,34 @@ async function setupSeededEnvWithProviders(providers: Array<{ id: string; slug: 
           { status: 201 }
         );
       }
-      if (reqPath.startsWith("/api/automation/posts/status")) {
+      if (reqPath.startsWith("/api/automation/posts/status") && method === "GET") {
         const key = new URLSearchParams(reqPath.split("?")[1] || "").get("idempotencyKey") || "";
         const hit = key ? persistedByKey.get(key) : null;
         return new Response(JSON.stringify(hit ? { exists: true, post: hit } : { exists: false }), { status: 200 });
       }
-      if (reqPath === "/api/automation/posts" && init?.method === "POST") {
-        const payload = JSON.parse(String(init.body || "{}"));
+      if (method === "GET" && (reqPath === "/api/posts" || reqPath.startsWith("/api/posts?") || reqPath === "/api/posts/my" || reqPath === "/api/admin/posts")) {
+        const list = Array.from(persistedByKey.values());
+        return new Response(JSON.stringify({ articles: list, posts: list }), { status: 200 });
+      }
+      if (method === "GET" && reqPath.startsWith("/api/posts/")) {
+        const targetId = decodeURIComponent(reqPath.slice("/api/posts/".length).split("?")[0] || "");
+        const hit = Array.from(persistedByKey.values()).find((p) => p._id === targetId);
+        return hit
+          ? new Response(JSON.stringify({ post: hit }), { status: 200 })
+          : new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+      }
+      if ((reqPath === "/api/automation/posts" || reqPath === "/api/posts/create" || reqPath === "/api/posts") && method === "POST") {
+        const payload = JSON.parse(String(init?.body || "{}"));
         submittedPayloads.push(payload);
-        const post = { _id: `post-${submittedPayloads.length}`, slug: payload.slug, status: payload.status, title: payload.title };
-        if (payload.idempotencyKey) persistedByKey.set(String(payload.idempotencyKey), post);
+        const post = {
+          _id: `post-${submittedPayloads.length}`,
+          slug: payload.slug,
+          status: payload.status || "pending",
+          title: payload.title,
+          automationJobId: payload.automationJobId,
+          idempotencyKey: payload.idempotencyKey,
+        };
+        persistedByKey.set(String(payload.idempotencyKey || post._id), post);
         return new Response(JSON.stringify({ success: true, post }), { status: 201 });
       }
       return new Response("Not found", { status: 404 });
@@ -357,7 +398,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
       .run();
 
     const seenCaps: number[] = [];
-    const seenThinking: Array<number | undefined> = [];
+    const seenThinking: Array<number | null | undefined> = [];
     const af: AdapterFactory = () => ({
       getCapabilities: () => ({ supportsModelDiscovery: false, supportsJsonMode: true, supportsEmbeddings: false, supportsUsageHeaders: false }),
       listModels: async () => [],
@@ -450,7 +491,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
         const h = threeSections[idx].heading;
         calledHeadings.push(h);
         return {
-          text: makeRichPersianSectionMarkdown(h, 6),
+          text: makeRichPersianSectionMarkdown(h, 6, idx),
           promptTokens: 50,
           completionTokens: 250,
           totalTokens: 300,
@@ -686,8 +727,8 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
       </PubmedArticleSet>
     `;
     const parsed = parsePubMedEfetchXml(sampleXml);
-    assert.ok(parsed["39887766"]?.abstractSnippet.includes("METHODS:"));
-    assert.ok(parsed["39887766"]?.abstractSnippet.includes("93.4%"));
+    assert.ok(parsed["39887766"]?.abstractSnippet?.includes("METHODS:"));
+    assert.ok(parsed["39887766"]?.abstractSnippet?.includes("93.4%"));
 
     const packets = buildSectionEvidencePackets(
       [{ heading: "مقایسه Biodentine و MTA در پوشش مستقیم پالپ", keyPoints: ["نرخ بقا"], referenceIndices: [1, 2] }],
@@ -708,7 +749,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
     const jobId = await createArticleJob(db, { triggerType: "manual", categoryName: "اندودنتیکس", contentDepth: "short" });
     const refs = makeTestRefs();
 
-    const strongSecMarkdown = makeRichPersianSectionMarkdown("بخش اول قوی و مستند", 9);
+    const strongSecMarkdown = makeRichPersianSectionMarkdown("بخش اول قوی و مستند", 9, 0);
     const weakSecMarkdown = "## بخش دوم نیازمند اصلاح\n\nدر دنیای امروز پالپوتومی موضوع مهمی است و باید توجه کرد.\n";
     const { markdownToDentalfyBlocks } = await import("../src/dentalfy/content.ts");
     const draftBlocks: DentalfyBlock[] = [
@@ -775,7 +816,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
           return {
             data: {
               title: h,
-              blocks: markdownToDentalfyBlocks(makeRichPersianSectionMarkdown("بخش دوم نیازمند اصلاح", 9), { allowImageSlots: false, idPrefix: "rev" }),
+              blocks: markdownToDentalfyBlocks(makeRichPersianSectionMarkdown("بخش دوم نیازمند اصلاح", 9, 1), { allowImageSlots: false, idPrefix: "rev" }),
             } as any,
             raw: { text: "{}", promptTokens: 10, completionTokens: 80, totalTokens: 90, latencyMs: 5, estimatedCostUsd: 0, isCostEstimated: true },
           };
@@ -790,6 +831,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
     assert.deepEqual(revisedHeadings, ["بخش دوم نیازمند اصلاح"], "Stage 7 must rewrite ONLY flagged section even on 2-section article");
 
     const jobRow = await db.prepare("SELECT section_reviews_json FROM article_jobs WHERE id = ?").bind(jobId).first<{ section_reviews_json: string }>();
+    assert.ok(jobRow);
     const parsedReviews = JSON.parse(jobRow.section_reviews_json);
     assert.equal(parsedReviews.length, 2);
   });
@@ -819,7 +861,11 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
     if (gen1.ok) {
       assert.equal(aiModelCalled, WORKERS_AI_IMAGE_MODEL);
       assert.ok(gen1.caption.includes(AI_GENERATED_IMAGE_CAPTION));
-      assert.ok(uploadedMedia.some((m) => m.title.includes(AI_GENERATED_IMAGE_CAPTION)));
+      assert.ok(
+        uploadedMedia.some(
+          (m) => m.title.includes("تولیدشده با هوش مصنوعی") && m.title.includes("غیرکلینیکی")
+        )
+      );
     }
 
     // 9b. Second call same day hits daily cap cleanly
@@ -836,7 +882,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
     if (!gen2.ok) {
       assert.equal(gen2.code, "WORKERS_AI_DAILY_CAP_REACHED");
     }
-    assert.equal(DEFAULT_MAX_WORKERS_AI_IMAGES_PER_DAY, 10);
+    assert.equal(DEFAULT_MAX_WORKERS_AI_IMAGES_PER_DAY, 40);
 
     // 9c. acquireAndUploadFeaturedImage triggers Workers AI when all stock searches return empty
     const featRes = await acquireAndUploadFeaturedImage({
@@ -895,7 +941,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
       if (url.includes("images.example.org/dental-macro-")) {
         const m = /dental-macro-(\d+)-(\d+)\.png/.exec(url);
         const salt = m ? Number(m[1]) * 10 + Number(m[2]) : 1;
-        return new Response(makeUniquePng(salt), { status: 200, headers: { "Content-Type": "image/png" } });
+        return new Response(makeUniquePng(salt).slice().buffer, { status: 200, headers: { "Content-Type": "image/png" } });
       }
       return new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 });
     };
@@ -935,8 +981,12 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
     searchBatch = 2;
     const todayKey = new Date().toISOString().slice(0, 10);
     await db
-      .prepare("INSERT OR REPLACE INTO bot_kv_settings (key, value) VALUES ('image_vision_daily_usage', ?)")
-      .bind(JSON.stringify({ date: todayKey, count: 30 }))
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('image_vision_daily_usage', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .bind(JSON.stringify({ dateUtc: todayKey, count: 30 }))
       .run();
 
     const prevVisionCalls = visionCalls;

@@ -656,6 +656,7 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
           </p>
           {tasks.map((t) => {
             const active = selectedTaskKey === t.taskKey;
+            const needsReview = t.planStatus === "needs_review";
             return (
               <button
                 key={t.taskKey}
@@ -675,15 +676,50 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                     </span>
                   )}
                 </div>
-                <span className={`text-[10px] shrink-0 whitespace-nowrap ${active ? "text-indigo-200" : "text-slate-400"}`}>
-                  {t.allowAutoSelection ? "خودکار" : "زنجیره"}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {needsReview && (
+                    <span
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md whitespace-nowrap ${
+                        active
+                          ? "bg-amber-400/20 text-amber-100 border border-amber-300/40"
+                          : "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                      }`}
+                    >
+                      نیازمند بررسی
+                    </span>
+                  )}
+                  <span className={`text-[10px] whitespace-nowrap ${active ? "text-indigo-200" : "text-slate-400"}`}>
+                    {t.allowAutoSelection ? "خودکار" : "زنجیره"}
+                  </span>
+                </div>
               </button>
             );
           })}
         </div>
 
         <div className="lg:col-span-8 space-y-5">
+          {selectedTaskMeta?.planStatus === "needs_review" && (
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="space-y-1">
+                <p className="font-black text-amber-900 dark:text-amber-200">
+                  هشدار سلامت پلن ذخیره‌شده: نیازمند بررسی
+                </p>
+                <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+                  {selectedTaskMeta.planReviewReason ||
+                    "مدل رتبه‌ی ۱ این وظیفه در چند بررسی سلامت پیاپی خراب یا منسوخ شده است؛ جایگزین خودکار روی مدل‌های بعدی فعال است."}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy !== ""}
+                onClick={() => handleApplyAutoAssign([selectedTaskKey])}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+              >
+                {busy === `auto-apply-${selectedTaskKey}` ? "در حال بروزرسانی..." : "بروزرسانی خودکار پلن"}
+              </button>
+            </div>
+          )}
+
           {taskDraft && (
             <form
               onSubmit={handleSaveTask}

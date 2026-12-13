@@ -13,12 +13,14 @@ export interface DepthProfile {
   wordsPerSection: number;
 }
 
+export const MIN_WORD_COUNT_RATIO = 0.8;
+
 export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
   short: {
     key: "short",
     labelFa: "خلاصه کلینیکی",
     targetWords: 1000,
-    minWords: 800,
+    minWords: Math.round(1000 * MIN_WORD_COUNT_RATIO), // 800
     sectionCount: 4,
     wordsPerSection: 250,
   },
@@ -26,7 +28,7 @@ export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
     key: "standard",
     labelFa: "استاندارد آکادمیک",
     targetWords: 2000,
-    minWords: 1600,
+    minWords: Math.round(2000 * MIN_WORD_COUNT_RATIO), // 1600
     sectionCount: 6,
     wordsPerSection: 335,
   },
@@ -34,7 +36,7 @@ export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
     key: "detailed",
     labelFa: "تفصیلی تخصصی",
     targetWords: 2800,
-    minWords: 2240,
+    minWords: Math.round(2800 * MIN_WORD_COUNT_RATIO), // 2240
     sectionCount: 7,
     wordsPerSection: 400,
   },
@@ -42,11 +44,14 @@ export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
     key: "comprehensive",
     labelFa: "مرجع جامع",
     targetWords: 3500,
-    minWords: 2800,
+    minWords: Math.round(3500 * MIN_WORD_COUNT_RATIO), // 2800
     sectionCount: 8,
     wordsPerSection: 440,
   },
 };
+
+export const DEFAULT_MIN_WORD_COUNT_STANDARD = DEPTH_PROFILES.standard.minWords; // 1600
+export const DEFAULT_MIN_WORD_COUNT_DEEP = DEPTH_PROFILES.comprehensive.minWords; // 2800
 
 export function getDepthProfile(rawDepth?: string | null): DepthProfile {
   const normalized = String(rawDepth || "standard").trim().toLowerCase();

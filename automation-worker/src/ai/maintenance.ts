@@ -9,15 +9,20 @@ import { getAiOrchestrationConfig, hasTable } from "./config.ts";
 import { discoverAllProviders } from "./discovery.ts";
 import { parseDbUtc } from "./health.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
+import { evaluateStoredTaskPlansHealth, PLAN_REVIEW_CONSECUTIVE_FAILURES_THRESHOLD } from "./planHealth.ts";
 import { selectModelCandidatesForTask } from "./selection.ts";
 import { runModelHealthTest } from "./testing.ts";
 import { isKnownTaskKey } from "./tasks.ts";
+
+export { evaluateStoredTaskPlansHealth, PLAN_REVIEW_CONSECUTIVE_FAILURES_THRESHOLD };
 
 export interface MaintenanceSummary {
   discoveryRan: boolean;
   discoveredProviders: number;
   probedModelsCount: number;
   recoveredHealthyCount: number;
+  plansFlaggedNeedsReview?: number;
+  flaggedPlanTaskKeys?: string[];
   waitingJobsChecked: number;
   waitingJobsResumed: number;
   resumedJobIds: string[];
@@ -85,7 +90,19 @@ export async function runScheduledAiMaintenance(
     const unknownCutoff = new Date(now.getTime() - config.maintenance.unknownRecheckMinutes * 60_000).toISOString();
     const healthyCutoff = new Date(now.getTime() - config.maintenance.healthyRecheckHours * 3600_000).toISOString();
 
+    const hasPrefs = await hasTable(db, "task_model_preferences");
+    const prefOrderExpr = hasPrefs
+      ? `CASE WHEN EXISTS (
+             SELECT 1 FROM task_model_preferences tmp
+             WHERE tmp.provider_id = mh.provider_id
+               AND tmp.model_id = mh.model_id
+               AND tmp.is_enabled = 1
+               AND tmp.preference_mode IN ('pinned', 'preferred', 'fallback')
+           ) THEN 0 ELSE 1 END ASC,`
+      : "";
+
     // Tiered bounded checks (max 4 probes per cron tick to protect free quotas):
+    // Stored preferred models are prioritized first so rank-1 degradation is detected promptly.
     // Priority 1: Expired cooldown / quota reset pending
     // Priority 2: Unknown models never tested
     // Priority 3: Stale healthy models
@@ -110,6 +127,7 @@ export async function runScheduledAiMaintenance(
              OR (mh.health_status = 'healthy' AND mh.last_tested_at IS NOT NULL AND mh.last_tested_at <= ?)
            )
          ORDER BY
+           ${prefOrderExpr}
            CASE
              WHEN mh.circuit_state = 'open' THEN 1
              WHEN mh.quota_state = 'QUOTA_EXHAUSTED' THEN 2
@@ -133,11 +151,20 @@ export async function runScheduledAiMaintenance(
     }
   }
 
+  const planHealth = await evaluateStoredTaskPlansHealth(db, { now }).catch(() => ({
+    evaluatedCount: 0,
+    flaggedTaskKeys: [] as string[],
+    newlyFlaggedTaskKeys: [] as string[],
+    clearedTaskKeys: [] as string[],
+  }));
+
   return {
     discoveryRan,
     discoveredProviders,
     probedModelsCount,
     recoveredHealthyCount,
+    plansFlaggedNeedsReview: planHealth.flaggedTaskKeys.length,
+    flaggedPlanTaskKeys: planHealth.flaggedTaskKeys,
   };
 }
 

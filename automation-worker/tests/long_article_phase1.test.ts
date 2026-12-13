@@ -974,7 +974,7 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
     assert.equal(getRes.status, 200);
     const getData = (await getRes.json()) as any;
     assert.equal(getData.settings.minWordCountStandard, 1600);
-    assert.equal(getData.settings.minWordCountDeep, 2560);
+    assert.equal(getData.settings.minWordCountDeep, 2800);
 
     const putRes = await handleWorkerRequest(
       new Request("https://worker.local/api/v1/settings", {

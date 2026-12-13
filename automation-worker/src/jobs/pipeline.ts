@@ -30,6 +30,9 @@ import {
 } from "../editorial/dedupe.ts";
 import { composeLayeredSystemPrompt } from "../editorial/prompts.ts";
 import {
+  DEFAULT_MIN_WORD_COUNT_DEEP,
+  DEFAULT_MIN_WORD_COUNT_STANDARD,
+  MIN_WORD_COUNT_RATIO,
   analyzeSectionSpecificityAndGenericity,
   evaluateArticleQuality,
   getDepthProfile,
@@ -179,7 +182,24 @@ const PIPELINE_STEPS: StepDefinition[] = Object.values(STEP_METADATA).sort((a, b
 
 export const DEFAULT_LEASE_DURATION_MS = 90_000;
 export const DEFAULT_STALE_HEARTBEAT_MS = 120_000;
-export const MAX_CONTINUATION_HOPS = 24;
+
+export function computeMaxContinuationHops(options?: {
+  sectionCount?: number;
+  imageCount?: number;
+  extraBuffer?: number;
+}): number {
+  const sections = Math.max(1, Math.min(24, Math.round(options?.sectionCount ?? 10)));
+  const images = Math.max(0, Math.min(12, Math.round(options?.imageCount ?? 4)));
+  const buffer = Math.max(4, Math.min(40, Math.round(options?.extraBuffer ?? 16)));
+  // 11 pipeline stages + (sections - 1) intra-drafting hops + (1 featured + inline images + submission hop) + review/revision/retry buffer
+  return PIPELINE_STEPS.length + (sections - 1) + (images + 2) + buffer;
+}
+
+export const MAX_CONTINUATION_HOPS = computeMaxContinuationHops({
+  sectionCount: 10,
+  imageCount: 4,
+  extraBuffer: 16,
+});
 
 export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   topic_selection: 10_000,
@@ -398,18 +418,21 @@ export function resolveTargetAndMinWords(
     };
   }
 
-  const settingsMinStd = Math.max(300, Number(settings?.min_word_count_standard ?? 1600));
-  const settingsMinDeep = Math.max(600, Number(settings?.min_word_count_deep ?? 2560));
+  const settingsMinStd = Math.max(300, Number(settings?.min_word_count_standard ?? DEFAULT_MIN_WORD_COUNT_STANDARD));
+  const settingsMinDeep = Math.max(600, Number(settings?.min_word_count_deep ?? DEFAULT_MIN_WORD_COUNT_DEEP));
 
   let effectiveMinWords: number;
   if (explicitTarget > 0) {
-    effectiveMinWords = Math.max(300, Math.round(explicitTarget * 0.8));
+    effectiveMinWords = Math.max(300, Math.round(explicitTarget * MIN_WORD_COUNT_RATIO));
   } else if (profile.key === "short") {
-    effectiveMinWords = Math.min(profile.minWords, Math.max(800, settingsMinStd));
+    effectiveMinWords = Math.min(profile.minWords, Math.max(profile.minWords, settingsMinStd));
   } else if (profile.key === "comprehensive") {
     effectiveMinWords = Math.max(profile.minWords, settingsMinDeep);
   } else if (profile.key === "detailed") {
-    effectiveMinWords = settingsMinDeep === 2560 ? profile.minWords : Math.max(profile.minWords, settingsMinDeep);
+    effectiveMinWords =
+      settingsMinDeep === DEFAULT_MIN_WORD_COUNT_DEEP
+        ? profile.minWords
+        : Math.max(profile.minWords, settingsMinDeep);
   } else {
     effectiveMinWords = settingsMinStd;
   }
@@ -2567,10 +2590,31 @@ export async function runArticleJobPipeline(params: {
     return { status: "paused" };
   }
 
+  let knownSectionCount = (() => {
+    try {
+      const parsedOut = job.outline_json ? JSON.parse(job.outline_json) : null;
+      if (parsedOut && Array.isArray(parsedOut.sections) && parsedOut.sections.length > 0) {
+        return parsedOut.sections.length;
+      }
+    } catch {}
+    return getDepthProfile(job.content_depth).sectionCount;
+  })();
+  let knownImageCount = job.enable_images ? 4 : 0;
+  const getEffectiveMaxContinuationHops = () =>
+    Math.max(
+      MAX_CONTINUATION_HOPS,
+      computeMaxContinuationHops({
+        sectionCount: knownSectionCount,
+        imageCount: knownImageCount,
+        extraBuffer: 16,
+      })
+    );
+
   const currentHop = Math.max(caps.hasJobContinuationCols ? Number(job.continuation_hop || 0) : 0, params.continuationHop ?? 0);
-  if (currentHop > MAX_CONTINUATION_HOPS) {
+  const preRunMaxHops = getEffectiveMaxContinuationHops();
+  if (currentHop > preRunMaxHops) {
     const stepName = String(job.current_stage || "topic_selection");
-    const hopErr = `Maximum continuation hops (${MAX_CONTINUATION_HOPS}) exceeded before stage ${stepName}`;
+    const hopErr = `Maximum continuation hops (${preRunMaxHops}) exceeded before stage ${stepName}`;
     await markStepFailed(db, caps, jobId, stepName, hopErr, {
       executionId,
       workerId,
@@ -2764,8 +2808,9 @@ export async function runArticleJobPipeline(params: {
       return null;
     }
 
-    if (currentHop >= MAX_CONTINUATION_HOPS) {
-      const hopErr = `Maximum continuation hops (${MAX_CONTINUATION_HOPS}) exceeded before stage ${nextStepName}`;
+    const yieldMaxHops = getEffectiveMaxContinuationHops();
+    if (currentHop >= yieldMaxHops) {
+      const hopErr = `Maximum continuation hops (${yieldMaxHops}) exceeded before stage ${nextStepName}`;
       await markStepFailed(db, caps, jobId, nextStepName, hopErr, {
         executionId,
         workerId,
@@ -3576,6 +3621,7 @@ export async function runArticleJobPipeline(params: {
                 targetWordCount: effectiveTargetWords,
               },
             ];
+      knownSectionCount = Math.max(knownSectionCount, outlineSections.length);
 
       const sectionPackets =
         Array.isArray(resolvedOutline.sectionEvidencePackets) && resolvedOutline.sectionEvidencePackets.length === outlineSections.length
@@ -5585,6 +5631,7 @@ export async function runArticleJobPipeline(params: {
             mediaCp.usedUrls ||= [];
             mediaCp.providerDiagnostics ||= [];
           }
+          knownImageCount = Math.max(knownImageCount, mediaCp.slotQueue.length);
 
           let processedImageInThisInvocation = false;
 
@@ -5625,7 +5672,7 @@ export async function runArticleJobPipeline(params: {
               featuredRes.enabled &&
               (featuredRes.errorCode === "CF_SUBREQUEST_LIMIT_HIT" ||
                 /too many subrequests/i.test(featuredRes.errorMessage || "")) &&
-              currentHop < MAX_CONTINUATION_HOPS
+              currentHop < getEffectiveMaxContinuationHops()
             ) {
               await saveMediaCheckpoint();
               const subreqErr = Object.assign(new Error(featuredRes.errorMessage || "CF_SUBREQUEST_LIMIT_HIT"), {
@@ -5689,7 +5736,7 @@ export async function runArticleJobPipeline(params: {
             if (
               enforceOneImagePerHop &&
               (mediaCp.slotQueue?.length || 0) > (mediaCp.nextSlotCursor || 0) &&
-              currentHop < MAX_CONTINUATION_HOPS
+              currentHop < getEffectiveMaxContinuationHops()
             ) {
               return await yieldStage11ImageHop("Featured image stage finished; yielding for inline section image #1");
             }
@@ -5697,7 +5744,7 @@ export async function runArticleJobPipeline(params: {
 
           // 4) Hop B..N: Resolve inline section image_slots (one per hop when multi-hop enabled)
           while ((mediaCp.nextSlotCursor || 0) < (mediaCp.slotQueue?.length || 0)) {
-            if (enforceOneImagePerHop && processedImageInThisInvocation && currentHop < MAX_CONTINUATION_HOPS) {
+            if (enforceOneImagePerHop && processedImageInThisInvocation && currentHop < getEffectiveMaxContinuationHops()) {
               return await yieldStage11ImageHop(
                 `Yielding before inline image slot ${(mediaCp.nextSlotCursor || 0) + 1}/${mediaCp.slotQueue.length}`
               );
@@ -5737,7 +5784,7 @@ export async function runArticleJobPipeline(params: {
             if (
               !slotRes.resolved &&
               slotRes.imageWorkflow.errorCode === "CF_SUBREQUEST_LIMIT_HIT" &&
-              currentHop < MAX_CONTINUATION_HOPS
+              currentHop < getEffectiveMaxContinuationHops()
             ) {
               mediaCp.nextSlotCursor = cursor;
               await saveMediaCheckpoint();
@@ -5799,7 +5846,7 @@ export async function runArticleJobPipeline(params: {
             if (
               enforceOneImagePerHop &&
               mediaCp.nextSlotCursor < mediaCp.slotQueue.length &&
-              currentHop < MAX_CONTINUATION_HOPS
+              currentHop < getEffectiveMaxContinuationHops()
             ) {
               return await yieldStage11ImageHop(
                 `Resolved inline image ${mediaCp.nextSlotCursor}/${mediaCp.slotQueue.length}; yielding to fresh hop`
@@ -6710,7 +6757,7 @@ export async function runArticleJobPipeline(params: {
       currentStep === "dentalfy_submission" &&
       (err?.code === "CF_SUBREQUEST_LIMIT_HIT" || /too many subrequests/i.test(msg)) &&
       !job.dentalfy_post_id &&
-      currentHop < MAX_CONTINUATION_HOPS
+      currentHop < getEffectiveMaxContinuationHops()
     ) {
       const nextHop = currentHop + 1;
       const queueId = await markStepQueued(db, caps, jobId, "dentalfy_submission", executionId, workerId, {

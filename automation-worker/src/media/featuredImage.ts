@@ -28,6 +28,7 @@ export interface ImageWorkflowSettings {
   maxCandidatesToEvaluate: number;
   maxSearchQueries: number;
   maxImageRetries: number;
+  maxWorkersAiImagesPerDay: number;
   failurePolicy: ImageFailurePolicy;
   includeAttributionNote: boolean;
 }
@@ -152,6 +153,7 @@ export const DEFAULT_IMAGE_SETTINGS: ImageWorkflowSettings = {
   maxCandidatesToEvaluate: 8,
   maxSearchQueries: 4,
   maxImageRetries: 2,
+  maxWorkersAiImagesPerDay: 40,
   failurePolicy: "continue_without_image",
   includeAttributionNote: false,
 };
@@ -163,9 +165,9 @@ const IMAGE_VISION_DAILY_USAGE_KV_KEY = "image_vision_daily_usage";
 const WORKERS_AI_IMAGE_DAILY_USAGE_KV_KEY = "workers_ai_image_daily_usage";
 export const MAX_VISION_CHECKS_PER_SEARCH = 2;
 export const DEFAULT_MAX_VISION_CHECKS_PER_DAY = 30;
-export const DEFAULT_MAX_WORKERS_AI_IMAGES_PER_DAY = 10;
+export const DEFAULT_MAX_WORKERS_AI_IMAGES_PER_DAY = 40;
 export const WORKERS_AI_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
-export const AI_GENERATED_IMAGE_CAPTION = "تولیدشده با هوش مصنوعی";
+export const AI_GENERATED_IMAGE_CAPTION = "تولیدشده با هوش مصنوعی (غیرکلینیکی)";
 const MAX_IMAGE_HISTORY_ITEMS = 2000;
 const MAX_REDIRECT_HOPS = 2;
 const MAX_EXTERNAL_IMAGE_FETCHES = 10;
@@ -336,6 +338,12 @@ export function normalizeImageSettings(raw: unknown): ImageWorkflowSettings {
     maxCandidatesToEvaluate: clampNum(input.maxCandidatesToEvaluate, DEFAULT_IMAGE_SETTINGS.maxCandidatesToEvaluate, 3, 20),
     maxSearchQueries: clampNum(input.maxSearchQueries, DEFAULT_IMAGE_SETTINGS.maxSearchQueries, 1, 6),
     maxImageRetries: clampNum(input.maxImageRetries, DEFAULT_IMAGE_SETTINGS.maxImageRetries, 0, 4),
+    maxWorkersAiImagesPerDay: clampNum(
+      input.maxWorkersAiImagesPerDay,
+      DEFAULT_IMAGE_SETTINGS.maxWorkersAiImagesPerDay,
+      0,
+      500
+    ),
     failurePolicy,
     includeAttributionNote: input.includeAttributionNote === true,
   };
@@ -3274,7 +3282,7 @@ export async function acquireAndUploadFeaturedImage(params: {
       queries,
       hardMinWidth: settings.hardMinWidth,
       hardMinHeight: settings.hardMinHeight,
-      maxDailyImages: params.maxWorkersAiImagesPerDay,
+      maxDailyImages: params.maxWorkersAiImagesPerDay ?? settings.maxWorkersAiImagesPerDay,
       now: params.now,
       externalFetchFn: externalFetch,
       onHeartbeat: params.onHeartbeat,
@@ -3831,7 +3839,7 @@ export async function resolveSingleInlineImageSlot(params: {
       queries,
       hardMinWidth: inlineHardMinW,
       hardMinHeight: inlineHardMinH,
-      maxDailyImages: params.maxWorkersAiImagesPerDay,
+      maxDailyImages: params.maxWorkersAiImagesPerDay ?? settings.maxWorkersAiImagesPerDay,
       now: params.now,
       externalFetchFn: externalFetch,
       altFa: params.slot.altFa,

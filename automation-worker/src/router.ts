@@ -23,6 +23,7 @@ import {
   upsertTaskModelPreference,
 } from "./ai/autoAssign.ts";
 import { listAllModelBenchmarks } from "./ai/benchmarks.ts";
+import { clearTaskPlanReviewStatus } from "./ai/planHealth.ts";
 import { selectModelCandidatesForTask } from "./ai/selection.ts";
 import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
 import {
@@ -66,6 +67,11 @@ import {
 import { ensureAutomationSeedData } from "./db/d1.ts";
 import { computeCategoryBalance } from "./editorial/balancing.ts";
 import { evaluateDuplicateContent } from "./editorial/dedupe.ts";
+import {
+  DEFAULT_MIN_WORD_COUNT_DEEP,
+  DEFAULT_MIN_WORD_COUNT_STANDARD,
+  DEPTH_PROFILES,
+} from "./editorial/quality.ts";
 import {
   approveOrRestorePromptVersion,
   composeLayeredSystemPrompt,
@@ -1704,8 +1710,9 @@ export async function handleWorkerRequest(
         success: true,
         settings: {
           ...settings,
-          minWordCountStandard: Number(settings?.min_word_count_standard ?? 1600),
-          minWordCountDeep: Number(settings?.min_word_count_deep ?? 2560),
+          minWordCountStandard: Number(settings?.min_word_count_standard ?? DEFAULT_MIN_WORD_COUNT_STANDARD),
+          minWordCountDeep: Number(settings?.min_word_count_deep ?? DEFAULT_MIN_WORD_COUNT_DEEP),
+          depthProfiles: DEPTH_PROFILES,
           upcomingRuns,
           autoPublishEnabled: Boolean(settings?.auto_publish_enabled),
           encryptionKeyConfigured: Boolean(env.ENCRYPTION_MASTER_KEY && env.ENCRYPTION_MASTER_KEY.trim().length >= 16),
@@ -1884,11 +1891,19 @@ export async function handleWorkerRequest(
       const hasMinWordCountCols = await hasColumn(db, "automation_settings", "min_word_count_standard");
       const nextMinWordsStandard = Math.max(
         250,
-        Math.min(5000, Number(body.minWordCountStandard ?? current.min_word_count_standard ?? 1600) || 1600)
+        Math.min(
+          5000,
+          Number(body.minWordCountStandard ?? current.min_word_count_standard ?? DEFAULT_MIN_WORD_COUNT_STANDARD) ||
+            DEFAULT_MIN_WORD_COUNT_STANDARD
+        )
       );
       const nextMinWordsDeep = Math.max(
         nextMinWordsStandard,
-        Math.min(8000, Number(body.minWordCountDeep ?? current.min_word_count_deep ?? 2560) || 2560)
+        Math.min(
+          8000,
+          Number(body.minWordCountDeep ?? current.min_word_count_deep ?? DEFAULT_MIN_WORD_COUNT_DEEP) ||
+            DEFAULT_MIN_WORD_COUNT_DEEP
+        )
       );
 
       const nextRunAt = merged.is_enabled
@@ -3400,6 +3415,9 @@ export async function handleWorkerRequest(
           maxRetries: Number(cfg?.max_retries ?? 2),
           allowAutoSelection: cfg ? Boolean(cfg.allow_auto_selection) : true,
           isEnabled: cfg ? Boolean(cfg.is_enabled) : true,
+          planStatus: cfg?.plan_status || "active",
+          planReviewReason: cfg?.plan_review_reason || null,
+          planReviewAt: cfg?.plan_review_at || null,
           preferences: taskPrefs,
         };
       });
@@ -3635,6 +3653,7 @@ export async function handleWorkerRequest(
           body.isEnabled === false ? 0 : 1
         )
         .run();
+      await clearTaskPlanReviewStatus(db, canonical);
       await auditEvent(env, actorName, "ai_task_policy_updated", canonical);
       return respond({ success: true, taskKey: canonical });
     }
