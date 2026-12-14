@@ -8,6 +8,9 @@ import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrato
 
 export type BenchmarkStatus = "PASSED" | "PARTIAL" | "FAILED" | "ERROR" | "NOT_RUN";
 
+export const LONG_OUTPUT_BENCHMARK_TARGET_WORDS = 600;
+export const LONG_OUTPUT_RANK1_MIN_RATIO = 0.7;
+
 export interface ModelBenchmarkRecord {
   providerId: string;
   modelId: string;
@@ -16,6 +19,8 @@ export interface ModelBenchmarkRecord {
   persianPassed: boolean;
   longOutputOk: boolean;
   longOutputWords: number;
+  longOutputRequestedWords: number;
+  longOutputLengthRatio: number | null;
   longOutputMaxWords: number;
   longOutputMaxTokens: number;
   longOutputJsonValid: boolean;
@@ -80,6 +85,12 @@ export function extractTextFromJsonOutput(data: unknown): { validJsonObject: boo
 }
 
 function mapBenchmarkRow(row: Record<string, any>, fromCache = true): ModelBenchmarkRecord {
+  const status = (String(row.benchmark_status || "NOT_RUN") as BenchmarkStatus) || "NOT_RUN";
+  const longOutputWords = Number(row.long_output_words || 0);
+  const longOutputLengthRatio =
+    status !== "NOT_RUN" && status !== "ERROR"
+      ? Number((longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
+      : null;
   return {
     providerId: String(row.provider_id),
     modelId: String(row.model_id),
@@ -88,11 +99,13 @@ function mapBenchmarkRow(row: Record<string, any>, fromCache = true): ModelBench
     persianSampleWords: Number(row.persian_sample_words || 0),
     persianPassed: Boolean(row.persian_passed),
     longOutputOk: Boolean(row.long_output_ok),
-    longOutputWords: Number(row.long_output_words || 0),
+    longOutputWords,
+    longOutputRequestedWords: LONG_OUTPUT_BENCHMARK_TARGET_WORDS,
+    longOutputLengthRatio,
     longOutputMaxWords: Number(row.long_output_max_words || 0),
     longOutputMaxTokens: Number(row.long_output_max_tokens || 0),
     longOutputJsonValid: Boolean(row.long_output_json_valid),
-    benchmarkStatus: (String(row.benchmark_status || "NOT_RUN") as BenchmarkStatus) || "NOT_RUN",
+    benchmarkStatus: status,
     errorSummary: String(row.error_summary || ""),
     benchmarkedAt: String(row.benchmarked_at || ""),
     expiresAt: String(row.expires_at || ""),
@@ -343,6 +356,11 @@ export async function benchmarkSingleModel(
       ? now.getTime() + 15 * 60 * 1000
       : now.getTime() + ttlHours * 3600 * 1000;
 
+  const longOutputLengthRatio =
+    benchmarkStatus !== "ERROR"
+      ? Number((longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
+      : null;
+
   const record: ModelBenchmarkRecord = {
     providerId: target.providerId,
     modelId: target.modelId,
@@ -351,6 +369,8 @@ export async function benchmarkSingleModel(
     persianPassed,
     longOutputOk,
     longOutputWords,
+    longOutputRequestedWords: LONG_OUTPUT_BENCHMARK_TARGET_WORDS,
+    longOutputLengthRatio,
     longOutputMaxWords,
     longOutputMaxTokens,
     longOutputJsonValid,

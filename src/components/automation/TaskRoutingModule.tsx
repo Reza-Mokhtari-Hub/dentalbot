@@ -541,7 +541,7 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                     <th className="py-2.5 px-3 font-bold">وظیفه و رده توانمندی</th>
                     <th className="py-2.5 px-3 font-bold">مدل فعلی</th>
                     <th className="py-2.5 px-3 font-bold">پیشنهاد اصلی و پشتیبان‌ها</th>
-                    <th className="py-2.5 px-3 font-bold">بنچمارک فارسی / خروجی بلند</th>
+                    <th className="py-2.5 px-3 font-bold">بنچمارک فارسی / نسبت طول به هدف</th>
                     <th className="py-2.5 px-3 font-bold text-left tabular-nums">امتیاز تناسب</th>
                     <th className="py-2.5 px-3 font-bold">دلیل انتخاب</th>
                     <th className="py-2.5 px-3 font-bold text-left">اقدام</th>
@@ -598,21 +598,30 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 min-w-[180px] text-[11px] tabular-nums">
-                          {hasBm ? (
-                            <div className="space-y-0.5">
-                              <div className={top.persianPassed ? "text-emerald-700 dark:text-emerald-400 font-semibold" : "text-amber-700 dark:text-amber-400 font-semibold"}>
-                                فارسی:{" "}
-                                {persianPct !== null ? `${persianPct.toLocaleString("fa-IR")}٪` : "—"}
-                                {top.persianSampleWords ? ` (${Number(top.persianSampleWords).toLocaleString("fa-IR")} کلمه)` : ""}
+                        <td className="py-2.5 px-3 min-w-[200px] text-[11px] tabular-nums">
+                          {hasBm ? (() => {
+                            const reqWords = Number(top.longOutputRequestedWords || 600);
+                            const rawRatio =
+                              top.longOutputLengthRatio !== null && top.longOutputLengthRatio !== undefined
+                                ? Number(top.longOutputLengthRatio)
+                                : Number(top.longOutputWords || 0) / Math.max(1, reqWords);
+                            const ratioPct = Math.round(rawRatio * 100);
+                            const ratioCompliant = Boolean(top.longOutputJsonValid) && ratioPct >= 70;
+                            return (
+                              <div className="space-y-0.5">
+                                <div className={top.persianPassed ? "text-emerald-700 dark:text-emerald-400 font-semibold" : "text-amber-700 dark:text-amber-400 font-semibold"}>
+                                  فارسی:{" "}
+                                  {persianPct !== null ? `${persianPct.toLocaleString("fa-IR")}٪` : "—"}
+                                  {top.persianSampleWords ? ` (${Number(top.persianSampleWords).toLocaleString("fa-IR")} کلمه)` : ""}
+                                </div>
+                                <div className={ratioCompliant ? "text-emerald-700 dark:text-emerald-400 font-semibold" : "text-rose-600 dark:text-rose-400 font-semibold"}>
+                                  {top.longOutputJsonValid
+                                    ? `نسبت طول به هدف: ${ratioPct.toLocaleString("fa-IR")}٪ (${Number(top.longOutputWords || 0).toLocaleString("fa-IR")}/${reqWords.toLocaleString("fa-IR")})`
+                                    : "نسبت طول به هدف: ۰٪ (JSON نامعتبر)"}
+                                </div>
                               </div>
-                              <div className={top.longOutputOk ? "text-emerald-700 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}>
-                                {top.longOutputJsonValid
-                                  ? `خروجی بلند: ${Number(top.longOutputMaxWords || top.longOutputWords || 0).toLocaleString("fa-IR")} کلمه JSON`
-                                  : "خروجی بلند JSON نامعتبر"}
-                              </div>
-                            </div>
-                          ) : (
+                            );
+                          })() : (
                             <span className="text-slate-400">سنجش‌نشده</span>
                           )}
                         </td>

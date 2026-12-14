@@ -289,9 +289,47 @@ export interface ProviderImageDiagnostics {
 
 export interface SectionWordCountItem {
   heading: string;
+  targetWords?: number;
   wordCount: number;
   minRecommendedWords: number;
   isThin: boolean;
+  writerModel?: string;
+  expansionCount?: number;
+  finishReason?: string | null;
+  acceptedShortAfterExpansions?: boolean;
+  isReserveSection?: boolean;
+}
+
+export interface QuickWriterTestResult {
+  success: boolean;
+  error?: string;
+  modelName: string;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  requestedWords: number;
+  minAcceptableWords?: number;
+  generatedWords: number;
+  lengthRatio: number;
+  meetsThreshold80: boolean;
+  durationMs: number;
+  finishReason: string | null;
+  outputText: string;
+  candidateIndex: number;
+  totalCandidates: number;
+  hasNextCandidate: boolean;
+}
+
+export async function runQuickWriterTest(payload?: {
+  candidateIndex?: number;
+  providerId?: string;
+  modelId?: string;
+  topic?: string;
+}) {
+  return autoApi<QuickWriterTestResult>("/ai/quick-writer-test", {
+    method: "POST",
+    body: payload || {},
+  });
 }
 
 export async function fetchMediaPreflight() {

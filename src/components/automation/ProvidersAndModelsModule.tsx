@@ -32,7 +32,9 @@ import {
   TASK_TYPE_LABELS,
   TEST_STATUS_META,
   autoApi,
+  runQuickWriterTest,
   type AutomationSubTab,
+  type QuickWriterTestResult,
 } from "./automationApi";
 
 export interface ProvidersAndModelsModuleProps {
@@ -93,6 +95,23 @@ export function ProvidersAndModelsModule({
     Array<{ providerId: string; modelId: string; isEnabled: boolean; maxRetries: number; timeoutMs: number }>
   >([]);
   const [addModelComposite, setAddModelComposite] = React.useState("");
+
+  // Quick Writer Test state (Phase 6)
+  const [quickWriterLoading, setQuickWriterLoading] = React.useState(false);
+  const [quickWriterResult, setQuickWriterResult] = React.useState<QuickWriterTestResult | null>(null);
+  const [quickWriterError, setQuickWriterError] = React.useState("");
+
+  const handleRunQuickWriterTest = async (candidateIndex = 0) => {
+    setQuickWriterLoading(true);
+    setQuickWriterError("");
+    const res = await runQuickWriterTest({ candidateIndex });
+    setQuickWriterLoading(false);
+    if (!res.ok || !res.data) {
+      setQuickWriterError(res.error || "اجرای تست سریع نویسنده با خطا مواجه شد.");
+      return;
+    }
+    setQuickWriterResult(res.data);
+  };
 
   const loadData = React.useCallback(async () => {
     setLoading(true);
@@ -985,6 +1004,105 @@ export function ProvidersAndModelsModule({
             </button>
           </div>
         </div>
+
+        {/* Phase 6: Quick Writer Test Card */}
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                تست سریع نویسنده (بررسی طول واقعی خروجی مقاله)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                مدل فعال <span dir="ltr" className="font-mono">article_drafting</span> را با یک بخش ۳۵۰ کلمه‌ای بالینی به فارسی آزمایش می‌کند تا از کوتاه‌نویسی یا قطع خروجی مطمئن شوید (حداقل قابل قبول: ۲۸۰ کلمه معادل ۸۰٪).
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={quickWriterLoading}
+              onClick={() => void handleRunQuickWriterTest(0)}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${quickWriterLoading ? "animate-spin" : ""}`} />
+              {quickWriterLoading ? "در حال تولید نمونه..." : "تست سریع نویسنده"}
+            </button>
+          </div>
+
+          {quickWriterError && (
+            <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200">
+              {quickWriterError}
+            </div>
+          )}
+
+          {quickWriterResult && (() => {
+            const isShortFail = !quickWriterResult.meetsThreshold80 || Number(quickWriterResult.generatedWords || 0) < 280;
+            const ratioPct = Math.round(Number(quickWriterResult.lengthRatio || 0) * 100);
+            return (
+              <div
+                className={`p-4 rounded-xl border space-y-3 text-xs ${
+                  isShortFail
+                    ? "bg-rose-50/80 border-rose-300 text-rose-950 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-100"
+                    : "bg-emerald-50/60 border-emerald-200 text-slate-900 dark:bg-emerald-950/20 dark:border-emerald-800 dark:text-slate-100"
+                }`}
+              >
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-black">
+                      {isShortFail ? "طول خروجی کمتر از ۸۰٪ هدف است (رد شده)" : "خروجی استاندارد و قابل قبول"}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span dir="ltr" className="font-mono font-bold">
+                      {quickWriterResult.modelId}
+                    </span>
+                    <span className="text-[11px] opacity-80">({quickWriterResult.providerName})</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 tabular-nums text-[11px] font-bold">
+                    <span>
+                      نامزد {(quickWriterResult.candidateIndex + 1).toLocaleString("fa-IR")} از{" "}
+                      {quickWriterResult.totalCandidates.toLocaleString("fa-IR")}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span>
+                      تولیدشده: {Number(quickWriterResult.generatedWords || 0).toLocaleString("fa-IR")} از{" "}
+                      {Number(quickWriterResult.requestedWords || 350).toLocaleString("fa-IR")} کلمه ({ratioPct.toLocaleString("fa-IR")}٪)
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span>زمان: {Number(quickWriterResult.durationMs || 0).toLocaleString("fa-IR")}ms</span>
+                    <span className="text-slate-400">·</span>
+                    <span>
+                      پایان: <code dir="ltr" className="font-mono">{quickWriterResult.finishReason || "—"}</code>
+                    </span>
+                  </div>
+                </div>
+
+                {quickWriterResult.error && (
+                  <p className="text-[11px] text-rose-700 dark:text-rose-300 font-bold">
+                    خطای مدل: {quickWriterResult.error}
+                  </p>
+                )}
+
+                {quickWriterResult.outputText && (
+                  <div className="p-3 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 max-h-60 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-slate-800 dark:text-slate-200">
+                    {quickWriterResult.outputText}
+                  </div>
+                )}
+
+                {isShortFail && quickWriterResult.hasNextCandidate && (
+                  <div className="flex items-center justify-end">
+                    <button
+                      type="button"
+                      disabled={quickWriterLoading}
+                      onClick={() => void handleRunQuickWriterTest(quickWriterResult.candidateIndex + 1)}
+                      className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      {quickWriterLoading ? "در حال آزمایش مدل بعدی..." : "مدل بعدی را امتحان کن"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </section>
 
         {/* 11-Task Priority Fallback Builder */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

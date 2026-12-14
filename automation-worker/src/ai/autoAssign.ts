@@ -7,6 +7,8 @@ import {
 } from "../types.ts";
 import {
   getCachedBenchmarksMap,
+  LONG_OUTPUT_BENCHMARK_TARGET_WORDS,
+  LONG_OUTPUT_RANK1_MIN_RATIO,
   runModelBenchmarksBatch,
   type BenchmarkTargetModel,
   type ModelBenchmarkRecord,
@@ -64,6 +66,8 @@ export interface AutoAssignRecommendedModel {
   persianPassed?: boolean | null;
   longOutputOk?: boolean | null;
   longOutputWords?: number | null;
+  longOutputRequestedWords?: number | null;
+  longOutputLengthRatio?: number | null;
   longOutputMaxWords?: number | null;
   longOutputJsonValid?: boolean | null;
   benchmarkStatus?: string | null;
@@ -126,6 +130,27 @@ const LONG_PERSIAN_WRITING_TASKS = new Set<CanonicalTaskType>([
   "article_expansion",
   "article_rewriting",
 ]);
+
+const LONG_OUTPUT_RANK1_TASKS = new Set<CanonicalTaskType>([
+  "article_drafting",
+  "article_expansion",
+]);
+
+export function isModelDisqualifiedFromRank1ByLength(
+  taskKey: CanonicalTaskType,
+  bm?: ModelBenchmarkRecord | null
+): boolean {
+  if (!LONG_OUTPUT_RANK1_TASKS.has(taskKey)) return false;
+  if (!bm || bm.benchmarkStatus === "NOT_RUN" || bm.benchmarkStatus === "ERROR") {
+    return false;
+  }
+  if (!bm.longOutputJsonValid) return true;
+  const ratio =
+    bm.longOutputLengthRatio !== null && bm.longOutputLengthRatio !== undefined
+      ? bm.longOutputLengthRatio
+      : bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS;
+  return ratio < LONG_OUTPUT_RANK1_MIN_RATIO;
+}
 
 const HEAVY_CLINICAL_TASKS = new Set<CanonicalTaskType>([
   "article_drafting",
@@ -318,10 +343,14 @@ function buildRationaleFa(params: {
       parts.push(`فارسی ${Math.round(params.benchmark.persianRatio * 100)}٪`);
     }
     if (params.benchmark.longOutputJsonValid) {
+      const pct = Math.round(
+        (params.benchmark.longOutputLengthRatio ??
+          params.benchmark.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS) * 100
+      );
       parts.push(
         params.benchmark.longOutputOk
-          ? `خروجی بلند ${params.benchmark.longOutputMaxWords} کلمه JSON`
-          : `خروجی JSON محدود (${params.benchmark.longOutputMaxWords} کلمه)`
+          ? `خروجی بلند ${params.benchmark.longOutputMaxWords} کلمه (${pct}٪ هدف)`
+          : `خروجی JSON محدود (${params.benchmark.longOutputWords}/${LONG_OUTPUT_BENCHMARK_TARGET_WORDS} کلمه، ${pct}٪ هدف)`
       );
     } else {
       parts.push("خروجی بلند JSON نامعتبر");
@@ -363,12 +392,18 @@ function computeLongWritingBenchmarkAdjustment(bm: ModelBenchmarkRecord | undefi
 }
 
 function buildBenchmarkFields(bm: ModelBenchmarkRecord | undefined) {
+  const ratio =
+    bm && bm.benchmarkStatus !== "NOT_RUN" && bm.benchmarkStatus !== "ERROR"
+      ? bm.longOutputLengthRatio ?? Number((bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
+      : null;
   return {
     persianQualityRatio: bm?.persianRatio ?? null,
     persianSampleWords: bm ? bm.persianSampleWords : null,
     persianPassed: bm ? bm.persianPassed : null,
     longOutputOk: bm ? bm.longOutputOk : null,
     longOutputWords: bm ? bm.longOutputWords : null,
+    longOutputRequestedWords: bm ? bm.longOutputRequestedWords ?? LONG_OUTPUT_BENCHMARK_TARGET_WORDS : null,
+    longOutputLengthRatio: ratio,
     longOutputMaxWords: bm ? bm.longOutputMaxWords : null,
     longOutputJsonValid: bm ? bm.longOutputJsonValid : null,
     benchmarkStatus: bm?.benchmarkStatus ?? null,
@@ -933,9 +968,28 @@ export async function analyzeAutoModelAssignments(
     }
 
     // Select top maxPerTask with manual pin preserved + soft provider diversity on fallback picks
+    // Phase 6: models that scored < 70% of the benchmark length target cannot hold Rank 1 for drafting/expansion
     const chosen: AutoAssignRecommendedModel[] = [];
     const remaining = [...scored];
     const usedProviders = new Set<string>();
+    let rank1DisqualifiedNotice = false;
+
+    for (const item of remaining) {
+      if (isModelDisqualifiedFromRank1ByLength(taskKey, item.benchmark)) {
+        const pct = item.benchmark?.longOutputJsonValid
+          ? Math.round(
+              ((item.benchmark?.longOutputWords ?? 0) / LONG_OUTPUT_BENCHMARK_TARGET_WORDS) * 100
+            )
+          : 0;
+        skipped.push({
+          providerId: item.providerId,
+          providerName: item.providerName,
+          modelId: item.modelId,
+          reasonCode: "BENCHMARK_LENGTH_BELOW_70_PERCENT",
+          reasonFa: `طول خروجی بنچمارک (${pct}٪ هدف) کمتر از ۷۰٪ است و مجاز به رتبه ۱ نیست`,
+        });
+      }
+    }
 
     if (manualPinnedPref) {
       const pinnedIdx = remaining.findIndex(
@@ -943,7 +997,7 @@ export async function analyzeAutoModelAssignments(
           c.providerId === manualPinnedPref.provider_id &&
           c.modelId === manualPinnedPref.model_id
       );
-      if (pinnedIdx >= 0) {
+      if (pinnedIdx >= 0 && !isModelDisqualifiedFromRank1ByLength(taskKey, remaining[pinnedIdx].benchmark)) {
         const [item] = remaining.splice(pinnedIdx, 1);
         usedProviders.add(item.providerId);
         chosen.push({
@@ -981,6 +1035,7 @@ export async function analyzeAutoModelAssignments(
       }
     }
 
+    let nextAssignedRank = chosen.length + 1;
     while (chosen.length < maxPerTask && remaining.length > 0) {
       remaining.sort((a, b) => {
         const aDiv = chosen.length > 0 && !usedProviders.has(a.providerId) ? 6 : 0;
@@ -994,8 +1049,23 @@ export async function analyzeAutoModelAssignments(
         return a.modelId.localeCompare(b.modelId);
       });
 
-      const next = remaining.shift()!;
-      const rank = chosen.length + 1;
+      let pickIdx = 0;
+      if (nextAssignedRank === 1) {
+        const eligibleRank1Idx = remaining.findIndex(
+          (candidate) => !isModelDisqualifiedFromRank1ByLength(taskKey, candidate.benchmark)
+        );
+        if (eligibleRank1Idx >= 0) {
+          pickIdx = eligibleRank1Idx;
+        } else {
+          // No compliant model for Rank 1 — demote remaining candidates to fallback (rank >= 2)
+          nextAssignedRank = 2;
+          rank1DisqualifiedNotice = true;
+        }
+      }
+
+      const [next] = remaining.splice(pickIdx, 1);
+      const rank = nextAssignedRank;
+      nextAssignedRank += 1;
       const diverseProvider = chosen.length > 0 && !usedProviders.has(next.providerId);
       usedProviders.add(next.providerId);
 
@@ -1035,13 +1105,12 @@ export async function analyzeAutoModelAssignments(
 
     const currentPrefProv = taskCfg?.preferred_provider_id ? String(taskCfg.preferred_provider_id) : null;
     const currentPrefModel = taskCfg?.preferred_model_id ? String(taskCfg.preferred_model_id) : null;
-    const topPick = chosen[0] || null;
+    const topPick = chosen.find((c) => c.rank === 1) || null;
     const activeNonExcludedCount = existingPrefs.filter((p) => p.preference_mode !== "excluded").length;
 
     const wouldChange =
-      Boolean(topPick) &&
-      (currentPrefProv !== topPick.providerId ||
-        currentPrefModel !== topPick.modelId ||
+      chosen.length > 0 &&
+      ((topPick ? currentPrefProv !== topPick.providerId || currentPrefModel !== topPick.modelId : currentPrefModel !== null) ||
         activeNonExcludedCount !== chosen.length ||
         !chosen.every((rec) => {
           const prev = prefByModelKey.get(`${rec.providerId}::${rec.modelId}`);
@@ -1055,9 +1124,11 @@ export async function analyzeAutoModelAssignments(
     const summaryFa =
       chosen.length === 0
         ? `هیچ مدل سالم و سازگاری برای وظیفه «${spec.labelFa}» یافت نشد (${skipped.length} مدل رد شدند).`
-        : manualPinnedPref && chosen[0]?.assignedBy === "manual"
-          ? `مدل تثبیت‌شده دستی (${chosen[0].modelId}) حفظ شد و ${Math.max(0, chosen.length - 1)} مدل پشتیبان انتخاب گردید.`
-          : `پیشنهاد اصلی: ${chosen[0].modelId} (${chosen[0].providerName}) با امتیاز ${chosen[0].suitabilityScore} و ${Math.max(0, chosen.length - 1)} پشتیبان.`;
+        : rank1DisqualifiedNotice || !topPick
+          ? `هیچ مدلی شرط طول ≥ ۷۰٪ بنچمارک را برای رتبه ۱ احراز نکرد؛ ${chosen.length} مدل فقط به‌عنوان پشتیبان انتخاب شدند.`
+          : manualPinnedPref && topPick.assignedBy === "manual"
+            ? `مدل تثبیت‌شده دستی (${topPick.modelId}) حفظ شد و ${Math.max(0, chosen.length - 1)} مدل پشتیبان انتخاب گردید.`
+            : `پیشنهاد اصلی: ${topPick.modelId} (${topPick.providerName}) با امتیاز ${topPick.suitabilityScore} و ${Math.max(0, chosen.length - 1)} پشتیبان.`;
 
     taskAnalyses.push({
       taskKey,
@@ -1181,8 +1252,8 @@ export async function applyAutoModelAssignments(
       }
     }
 
-    const topPick = task.recommended[0];
-    if (hasTaskCfg && topPick) {
+    const topPick = task.recommended.find((c) => c.rank === 1) || null;
+    if (hasTaskCfg) {
       const spec = getTaskSpecification(task.taskKey);
       await db
         .prepare(
@@ -1196,7 +1267,12 @@ export async function applyAutoModelAssignments(
              allow_auto_selection = 1,
              updated_at = datetime('now')`
         )
-        .bind(task.taskKey, topPick.providerId, topPick.modelId, spec.minQualityThreshold)
+        .bind(
+          task.taskKey,
+          topPick ? topPick.providerId : null,
+          topPick ? topPick.modelId : null,
+          spec.minQualityThreshold
+        )
         .run();
       await clearTaskPlanReviewStatus(db, task.taskKey);
     }

@@ -22,7 +22,7 @@ import {
   listTaskModelPreferences,
   upsertTaskModelPreference,
 } from "./ai/autoAssign.ts";
-import { listAllModelBenchmarks } from "./ai/benchmarks.ts";
+import { countBenchmarkWords, listAllModelBenchmarks } from "./ai/benchmarks.ts";
 import { clearTaskPlanReviewStatus } from "./ai/planHealth.ts";
 import { selectModelCandidatesForTask } from "./ai/selection.ts";
 import { getTaskSpecification, isKnownTaskKey, normalizeTaskKey, TASK_REGISTRY } from "./ai/tasks.ts";
@@ -3689,6 +3689,155 @@ export async function handleWorkerRequest(
         rejectedCandidates: plan.rejectedCandidates,
         earliestRetryAt: plan.earliestRetryAt,
       });
+    }
+
+    if (path === "/api/v1/ai/quick-writer-test" && method === "POST") {
+      const requestedWords = 350;
+      const minAcceptableWords = Math.round(requestedWords * 0.8); // 280 words
+      const candidateIndex = Math.max(0, Number(body.candidateIndex ?? 0) || 0);
+      const workersAiAvailable = Boolean(env.AI || (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN));
+      const plan = await selectModelCandidatesForTask(db, "article_drafting", { workersAiAvailable });
+
+      const requestedProviderId = body.providerId ? String(body.providerId).trim() : "";
+      const requestedModelId = body.modelId ? String(body.modelId).trim() : "";
+
+      let selectedCandidate =
+        requestedProviderId && requestedModelId
+          ? plan.candidates.find(
+              (c) => c.providerId === requestedProviderId && c.modelId === requestedModelId
+            )
+          : plan.candidates[candidateIndex];
+
+      if (!selectedCandidate && !requestedProviderId && candidateIndex > 0 && plan.candidates.length > 0) {
+        return respond(
+          {
+            success: false,
+            error: "مدل جایگزین دیگری در صف نامزدهای فعلی برای نگارش مقاله باقی نمانده است.",
+            totalCandidates: plan.candidates.length,
+            candidateIndex,
+            hasNextCandidate: false,
+          },
+          404
+        );
+      }
+
+      if (!selectedCandidate) {
+        return respond(
+          {
+            success: false,
+            error: "هیچ مدل آماده و سالمی برای وظیفه نگارش مقاله (article_drafting) یافت نشد.",
+            totalCandidates: plan.candidates.length,
+            candidateIndex,
+            hasNextCandidate: false,
+          },
+          404
+        );
+      }
+
+      let apiKey = "";
+      if (selectedCandidate.encryptedApiKey && selectedCandidate.keyIv) {
+        try {
+          apiKey = await decryptSecret(
+            selectedCandidate.encryptedApiKey,
+            selectedCandidate.keyIv,
+            env.ENCRYPTION_MASTER_KEY || ""
+          );
+        } catch {
+          apiKey = "";
+        }
+      }
+      if (
+        !apiKey &&
+        selectedCandidate.protocol === "cloudflare_ai" &&
+        env.CLOUDFLARE_ACCOUNT_ID &&
+        env.CLOUDFLARE_API_TOKEN
+      ) {
+        apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+      }
+
+      const adapter = (options?.adapterFactory || createProviderAdapter)({
+        id: selectedCandidate.providerId,
+        slug: selectedCandidate.providerSlug,
+        name: selectedCandidate.providerName,
+        protocol: selectedCandidate.protocol,
+        baseUrl: selectedCandidate.baseUrl,
+        apiKey,
+        billingTier: selectedCandidate.billingTier,
+        workersAiBinding: env.AI,
+      });
+
+      const testTopic =
+        typeof body.topic === "string" && body.topic.trim().length > 4
+          ? body.topic.trim()
+          : "مدیریت پوسیدگی عمیق عاج و تکنیک مرحله‌ای حفاظت از پالپ زنده با MTA و بایودنتین در دندان‌های دائمی";
+      const startedAt = Date.now();
+      const matchedIdx = plan.candidates.findIndex(
+        (c) =>
+          c.providerId === selectedCandidate!.providerId &&
+          c.modelId === selectedCandidate!.modelId
+      );
+      const effectiveIndex = matchedIdx >= 0 ? matchedIdx : candidateIndex;
+      const hasNextCandidate = effectiveIndex + 1 < plan.candidates.length;
+
+      try {
+        const genRes = await adapter.generateText(selectedCandidate.modelId, {
+          systemPrompt:
+            "شما متخصص و مدرس برجسته دندانپزشکی ترمیمی هستید. فقط به زبان فارسی علمی، روان و کاربردی بنویسید و از زیاده‌گویی یا تولید آمار جعلی خودداری کنید.",
+          userPrompt: `درباره موضوع بالینی زیر یک بخش آموزشی کامل حدود ${requestedWords} کلمه در ۳ تا ۴ پاراگراف منسجم به زبان فارسی بنویسید. فقط متن فارسی بخش را بدون توضیحات اضافه ارائه دهید.\nموضوع: ${testTopic}`,
+          maxOutputTokens: 1600,
+          temperature: 0.4,
+          jsonMode: false,
+          timeoutMs: 30_000,
+          thinkingBudget: 0,
+        });
+
+        const durationMs = Math.max(1, Date.now() - startedAt);
+        const outputText = String(genRes.text || "").trim();
+        const generatedWords = countBenchmarkWords(outputText);
+        const lengthRatio = Number((generatedWords / requestedWords).toFixed(2));
+        const meetsThreshold80 = generatedWords >= minAcceptableWords;
+        const finishReason = genRes.finishReason ?? null;
+
+        return respond({
+          success: true,
+          modelName: selectedCandidate.displayName || selectedCandidate.modelId,
+          providerId: selectedCandidate.providerId,
+          providerName: selectedCandidate.providerName,
+          modelId: selectedCandidate.modelId,
+          requestedWords,
+          minAcceptableWords,
+          generatedWords,
+          lengthRatio,
+          meetsThreshold80,
+          durationMs,
+          finishReason,
+          outputText,
+          candidateIndex: effectiveIndex,
+          totalCandidates: plan.candidates.length,
+          hasNextCandidate,
+        });
+      } catch (err: any) {
+        const durationMs = Math.max(1, Date.now() - startedAt);
+        return respond({
+          success: false,
+          error: redactSensitiveString(String(err?.message || "خطا در اجرای تست سریع نویسنده")),
+          modelName: selectedCandidate.displayName || selectedCandidate.modelId,
+          providerId: selectedCandidate.providerId,
+          providerName: selectedCandidate.providerName,
+          modelId: selectedCandidate.modelId,
+          requestedWords,
+          minAcceptableWords,
+          generatedWords: 0,
+          lengthRatio: 0,
+          meetsThreshold80: false,
+          durationMs,
+          finishReason: "error",
+          outputText: "",
+          candidateIndex: effectiveIndex,
+          totalCandidates: plan.candidates.length,
+          hasNextCandidate,
+        });
+      }
     }
 
     // -----------------------------------------------------------------------

@@ -140,12 +140,34 @@ export function validateStructuredTaskOutput(
   const obj = output as Record<string, unknown>;
   const spec = getTaskSpecification(canonicalTask);
   if (spec.requiredJsonKeys && spec.requiredJsonKeys.length > 0) {
-    for (const key of spec.requiredJsonKeys) {
-      if (!(key in obj) || obj[key] === undefined || obj[key] === null) {
-        return { ok: false, reason: `Missing required JSON key "${key}" for task "${canonicalTask}"` };
+    const isMultiTopicCandidates =
+      (canonicalTask === "topic_planning" || canonicalTask === "topic_selection") &&
+      Array.isArray(obj.candidates) &&
+      obj.candidates.length > 0;
+    if (isMultiTopicCandidates) {
+      const validCand = (obj.candidates as unknown[]).some(
+        (cand) =>
+          cand &&
+          typeof cand === "object" &&
+          !Array.isArray(cand) &&
+          spec.requiredJsonKeys!.every(
+            (key) => key in (cand as Record<string, unknown>) && (cand as Record<string, unknown>)[key] !== undefined && (cand as Record<string, unknown>)[key] !== null
+          )
+      );
+      if (!validCand) {
+        return {
+          ok: false,
+          reason: `Candidates array missing required keys (${spec.requiredJsonKeys.join(", ")}) for task "${canonicalTask}"`,
+        };
       }
-      if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length === 0 && (key === "blocks" || key === "sections" || key === "establishedFacts")) {
-        return { ok: false, reason: `Required array "${key}" cannot be empty for task "${canonicalTask}"` };
+    } else {
+      for (const key of spec.requiredJsonKeys) {
+        if (!(key in obj) || obj[key] === undefined || obj[key] === null) {
+          return { ok: false, reason: `Missing required JSON key "${key}" for task "${canonicalTask}"` };
+        }
+        if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length === 0 && (key === "blocks" || key === "sections" || key === "establishedFacts")) {
+          return { ok: false, reason: `Required array "${key}" cannot be empty for task "${canonicalTask}"` };
+        }
       }
     }
   }
@@ -331,6 +353,7 @@ export async function orchestrateAiTask<T = string>(params: {
   request: GenerateTextRequest;
   structured?: boolean;
   skipOutputValidation?: boolean;
+  skipFailureHealthRecordingOnOutputError?: boolean;
   excludeModelKeys?: Set<string> | string[];
   preferExcludeModelKeys?: Set<string> | string[];
   adapterFactory?: AdapterFactory;
@@ -1014,17 +1037,25 @@ export async function orchestrateAiTask<T = string>(params: {
           continue;
         }
 
-        // Update model_health & provider_health circuit breakers
-        const failureInfo = await recordModelFailure({
-          db,
-          providerId: candidate.providerId,
-          modelId: candidate.modelId,
-          category: classified.category,
-          httpStatus: classified.httpStatus,
-          message: classified.message,
-          retryAfterSeconds: classified.retryAfterSeconds,
-          quotaScope: classified.quotaScope,
-        });
+        // Update model_health & provider_health circuit breakers unless suppressed for best-effort output validation
+        const isOutputOnlyFailure =
+          classified.category === "invalid_response" ||
+          classified.category === "malformed_json" ||
+          classified.category === "empty_response" ||
+          classified.category === "output_truncated";
+        const failureInfo =
+          params.skipFailureHealthRecordingOnOutputError && isOutputOnlyFailure
+            ? { nextRetryAt: null as string | null }
+            : await recordModelFailure({
+                db,
+                providerId: candidate.providerId,
+                modelId: candidate.modelId,
+                category: classified.category,
+                httpStatus: classified.httpStatus,
+                message: classified.message,
+                retryAfterSeconds: classified.retryAfterSeconds,
+                quotaScope: classified.quotaScope,
+              });
 
         const shouldSkipRestOfProvider =
           classified.category === "auth_invalid" ||

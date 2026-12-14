@@ -283,9 +283,15 @@ export interface SectionDepthReport {
 
 export interface SectionWordCountItem {
   heading: string;
+  targetWords?: number;
   wordCount: number;
   minRecommendedWords: number;
   isThin: boolean;
+  writerModel?: string;
+  expansionCount?: number;
+  finishReason?: string | null;
+  acceptedShortAfterExpansions?: boolean;
+  isReserveSection?: boolean;
 }
 
 export interface GenericityDiagnostics {

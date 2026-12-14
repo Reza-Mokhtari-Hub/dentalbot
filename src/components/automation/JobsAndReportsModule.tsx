@@ -2087,10 +2087,10 @@ export function JobsAndReportsModule({
                   : [];
                 if (secCounts.length === 0) return null;
                 return (
-                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-black text-slate-800 dark:text-slate-100">
-                        تعداد کلمات هر بخش مقاله (H2)
+                        گزارش طول و عملکرد بخش‌های مقاله (H2)
                       </span>
                       {selectedJobDetail.job?.word_count && (
                         <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
@@ -2098,22 +2098,64 @@ export function JobsAndReportsModule({
                         </span>
                       )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
-                      {secCounts.map((sec: any, idx: number) => (
-                        <div
-                          key={idx}
-                          className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
-                            sec.isThin
-                              ? "bg-amber-50/70 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200"
-                              : "bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-300"
-                          }`}
-                        >
-                          <span className="truncate font-bold">{sec.heading}</span>
-                          <span className="tabular-nums shrink-0">
-                            {Number(sec.wordCount || 0).toLocaleString("fa-IR")} / {Number(sec.minRecommendedWords || 0).toLocaleString("fa-IR")} کلمه
-                          </span>
-                        </div>
-                      ))}
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-right text-[11px] border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
+                            <th className="py-2 px-2 font-bold">تیتر بخش</th>
+                            <th className="py-2 px-2 font-bold tabular-nums">هدف (کلمه)</th>
+                            <th className="py-2 px-2 font-bold tabular-nums">واقعی (کلمه)</th>
+                            <th className="py-2 px-2 font-bold">مدل نویسنده</th>
+                            <th className="py-2 px-2 font-bold tabular-nums">تعداد بسط</th>
+                            <th className="py-2 px-2 font-bold">دلیل پایان (Finish Reason)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                          {secCounts.map((sec: any, idx: number) => {
+                            const targetNum = Number(sec.targetWords || sec.minRecommendedWords || 0);
+                            const actualNum = Number(sec.wordCount || 0);
+                            return (
+                              <tr
+                                key={idx}
+                                className={
+                                  sec.isThin
+                                    ? "bg-amber-50/70 text-amber-950 dark:bg-amber-950/30 dark:text-amber-200"
+                                    : "bg-white/60 text-slate-800 dark:bg-slate-900/50 dark:text-slate-200"
+                                }
+                              >
+                                <td className="py-2 px-2 font-bold min-w-[160px]">
+                                  <span>{sec.heading}</span>
+                                  {sec.isReserveSection && (
+                                    <span className="mr-1.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                      بخش ذخیره
+                                    </span>
+                                  )}
+                                  {sec.acceptedShortAfterExpansions && (
+                                    <span className="mr-1.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">
+                                      کوتاه پس از ۲ بسط
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2 tabular-nums">
+                                  {targetNum > 0 ? targetNum.toLocaleString("fa-IR") : "—"}
+                                </td>
+                                <td className={`py-2 px-2 tabular-nums font-bold ${sec.isThin ? "text-rose-600 dark:text-rose-400" : ""}`}>
+                                  {actualNum.toLocaleString("fa-IR")}
+                                </td>
+                                <td dir="ltr" className="py-2 px-2 font-mono text-[10px] text-left">
+                                  {sec.writerModel || "—"}
+                                </td>
+                                <td className="py-2 px-2 tabular-nums">
+                                  {Number(sec.expansionCount || 0).toLocaleString("fa-IR")}
+                                </td>
+                                <td dir="ltr" className="py-2 px-2 font-mono text-[10px] text-left">
+                                  {sec.finishReason || "—"}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
                 );
