@@ -15,6 +15,7 @@ import {
 } from "./benchmarks.ts";
 import { getAiOrchestrationConfig, hasColumn, hasTable } from "./config.ts";
 import { evaluateModelAttemptGate, sanitizeIncorrectProviderCooldowns } from "./health.ts";
+import { getProviderKeyPoolAvailabilityMap } from "./keyPool.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
 import { clearTaskPlanReviewStatus } from "./planHealth.ts";
 import { getTaskLookupKeys, getTaskSpecification, isKnownTaskKey, normalizeTaskKey } from "./tasks.ts";
@@ -434,7 +435,7 @@ export async function analyzeAutoModelAssignments(
 
   await sanitizeIncorrectProviderCooldowns(db);
 
-  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol, benchmarkMap] =
+  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol, benchmarkMap, keyPoolAvailability] =
     await Promise.all([
       db
         .prepare("SELECT free_only_mode, allow_paid_fallback FROM automation_settings WHERE id = 'default'")
@@ -446,6 +447,7 @@ export async function analyzeAutoModelAssignments(
       hasTable(db, "task_model_preferences"),
       hasColumn(db, "provider_models", "supports_text_output"),
       getCachedBenchmarksMap(db, now),
+      getProviderKeyPoolAvailabilityMap(db, nowIso),
     ]);
 
   const freeOnlyMode = settings ? Boolean(settings.free_only_mode) : true;
@@ -553,11 +555,12 @@ export async function analyzeAutoModelAssignments(
       const modelKey = `${row.providerId}::${row.modelId}`;
       const mh = healthMap.get(modelKey);
       const protocol = String(row.protocol || "openai_compatible") as ProviderProtocol;
+      const poolAvail = keyPoolAvailability.get(String(row.providerId));
       if (protocol === "cloudflare_ai") {
         const hasWorkersAiConfig =
           Boolean(options?.workersAiAvailable) || Boolean(row.encryptedApiKey && row.keyIv);
         if (!hasWorkersAiConfig || row.providerHealthStatus === "configuration_missing") continue;
-      } else if (!row.encryptedApiKey || !row.keyIv) {
+      } else if (!poolAvail ? (!row.encryptedApiKey || !row.keyIv) : !poolAvail.hasAnyConfiguredKey) {
         continue;
       }
       if (isAudioOrNonEditorialModel(row.modelId, row.supportsTextOutput, row.supportsEmbeddings)) continue;
@@ -691,6 +694,7 @@ export async function analyzeAutoModelAssignments(
         continue;
       }
 
+      const poolAvail = keyPoolAvailability.get(String(row.providerId));
       if (protocol === "cloudflare_ai") {
         const hasWorkersAiConfig =
           Boolean(options?.workersAiAvailable) || Boolean(row.encryptedApiKey && row.keyIv);
@@ -704,13 +708,22 @@ export async function analyzeAutoModelAssignments(
           });
           continue;
         }
-      } else if (!row.encryptedApiKey || !row.keyIv) {
+      } else if (!poolAvail ? (!row.encryptedApiKey || !row.keyIv) : !poolAvail.hasAnyConfiguredKey) {
         skipped.push({
           providerId: String(row.providerId),
           providerName: String(row.providerName),
           modelId: String(row.modelId),
           reasonCode: "MISSING_KEY",
           reasonFa: "کلید API ارائه‌دهنده ثبت نشده است",
+        });
+        continue;
+      } else if (poolAvail && poolAvail.hasPoolRows && poolAvail.enabledKeysCount === 0) {
+        skipped.push({
+          providerId: String(row.providerId),
+          providerName: String(row.providerName),
+          modelId: String(row.modelId),
+          reasonCode: "ALL_KEYS_DISABLED",
+          reasonFa: "تمام کلیدهای API این ارائه‌دهنده غیرفعال شده‌اند",
         });
         continue;
       }

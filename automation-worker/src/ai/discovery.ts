@@ -8,6 +8,12 @@ import {
   mapFailureToModelHealthStatus,
   mapFailureToProviderHealthStatus,
 } from "./health.ts";
+import {
+  recordKeyFailure,
+  recordKeySuccess,
+  resolveOrderedKeysForExecution,
+  shouldRotateApiKeyOnError,
+} from "./keyPool.ts";
 import type { AdapterFactory } from "./orchestrator.ts";
 
 export interface ProviderDiscoveryReport {
@@ -81,70 +87,84 @@ export async function discoverProviderModels(
     };
   }
 
-  let apiKey = "";
-  if (p.protocol === "cloudflare_ai") {
-    if (p.encrypted_api_key && p.key_iv) {
-      try {
-        apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
-      } catch {
-        apiKey = "";
-      }
-    }
-    if (!apiKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
-      apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
-    }
-  } else {
-    if (!p.encrypted_api_key || !p.key_iv) {
-      return {
-        providerId,
-        providerName: p.name,
-        providerSlug: p.slug,
-        ok: false,
-        discoveredCount: 0,
-        addedCount: 0,
-        updatedCount: 0,
-        deprecatedCount: 0,
-        duplicateCount: 0,
-        errorCategory: "auth_invalid",
-        httpStatus: 401,
-        errorMessage: "کلید API ثبت نشده است",
-        models: [],
-      };
-    }
+  const resolvedKeys = await resolveOrderedKeysForExecution(db, env, {
+    providerId,
+    protocol: p.protocol,
+    fallbackEncryptedApiKey: p.encrypted_api_key,
+    fallbackKeyIv: p.key_iv,
+    fallbackKeyMask: p.key_mask,
+    includeCooling: false,
+  });
+
+  if (resolvedKeys.keys.length === 0) {
+    return {
+      providerId,
+      providerName: p.name,
+      providerSlug: p.slug,
+      ok: false,
+      discoveredCount: 0,
+      addedCount: 0,
+      updatedCount: 0,
+      deprecatedCount: 0,
+      duplicateCount: 0,
+      errorCategory: "auth_invalid",
+      httpStatus: resolvedKeys.decryptErrors.length > 0 ? null : 401,
+      errorMessage:
+        resolvedKeys.decryptErrors.length > 0
+          ? `خطا در رمزگشایی کلید API: ${resolvedKeys.decryptErrors[0]}`
+          : resolvedKeys.totalEnabledKeys === 0
+            ? "کلید API ثبت نشده است"
+            : "هیچ کلید API آماده‌ای برای کشف مدل در دسترس نیست",
+      models: [],
+    };
+  }
+
+  let discovered: NormalizedModelInfo[] = [];
+  let lastClassifiedError: any = null;
+  let succeededKeyId: string | null = null;
+
+  for (let idx = 0; idx < resolvedKeys.keys.length; idx++) {
+    const k = resolvedKeys.keys[idx];
+    const adapter = factory({
+      id: p.id,
+      slug: p.slug,
+      name: p.name,
+      protocol: p.protocol,
+      baseUrl: p.base_url,
+      apiKey: k.apiKey,
+      billingTier: p.billing_tier,
+      workersAiBinding: env.AI,
+    });
     try {
-      apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
+      discovered = adapter.discoverModels ? await adapter.discoverModels() : await adapter.listModels();
+      succeededKeyId = k.keyId;
+      lastClassifiedError = null;
+      await recordKeySuccess(db, k.keyId);
+      break;
     } catch (err: any) {
-      return {
-        providerId,
-        providerName: p.name,
-        providerSlug: p.slug,
-        ok: false,
-        discoveredCount: 0,
-        addedCount: 0,
-        updatedCount: 0,
-        deprecatedCount: 0,
-        duplicateCount: 0,
-        errorCategory: "auth_invalid",
-        httpStatus: null,
-        errorMessage: `خطا در رمزگشایی کلید API: ${redactSensitiveString(String(err?.message || ""))}`,
-        models: [],
-      };
+      const classified =
+        err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || "Discovery failed"));
+      lastClassifiedError = classified;
+      if (k.keyId && shouldRotateApiKeyOnError(classified.category)) {
+        await recordKeyFailure(db, {
+          keyId: k.keyId,
+          category: classified.category,
+          httpStatus: classified.httpStatus,
+          message: classified.message,
+          retryAfterSeconds: classified.retryAfterSeconds,
+        });
+        if (idx + 1 < resolvedKeys.keys.length) {
+          continue;
+        }
+      }
+      break;
     }
   }
 
-  const adapter = factory({
-    id: p.id,
-    slug: p.slug,
-    name: p.name,
-    protocol: p.protocol,
-    baseUrl: p.base_url,
-    apiKey,
-    billingTier: p.billing_tier,
-    workersAiBinding: env.AI,
-  });
-
   try {
-    const discovered = adapter.discoverModels ? await adapter.discoverModels() : await adapter.listModels();
+    if (lastClassifiedError) {
+      throw new ProviderApiError(lastClassifiedError);
+    }
 
     const existingRows = await db
       .prepare("SELECT id, model_id, is_enabled FROM provider_models WHERE provider_id = ?")
@@ -370,8 +390,19 @@ export async function discoverProviderModels(
       models: discovered,
     };
   } catch (err: any) {
+    const fallbackAdapter = factory({
+      id: p.id,
+      slug: p.slug,
+      name: p.name,
+      protocol: p.protocol,
+      baseUrl: p.base_url,
+      apiKey: resolvedKeys.keys[0]?.apiKey || "",
+      billingTier: p.billing_tier,
+      workersAiBinding: env.AI,
+    });
     const classified =
-      err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || "Discovery failed"));
+      err instanceof ProviderApiError ? err.classified : fallbackAdapter.classifyError(null, String(err?.message || "Discovery failed"));
+    void succeededKeyId;
 
     const provStatus = mapFailureToProviderHealthStatus(classified.category);
 

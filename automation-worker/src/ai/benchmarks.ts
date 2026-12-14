@@ -4,6 +4,7 @@ import { decryptSecret } from "../security/crypto.ts";
 import type { D1DatabaseLike, ProviderProtocol, WorkerEnv } from "../types.ts";
 import { hasTable } from "./config.ts";
 import { isTimestampAfter } from "./health.ts";
+import { resolveOrderedKeysForExecution } from "./keyPool.ts";
 import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrator.ts";
 
 export type BenchmarkStatus = "PASSED" | "PARTIAL" | "FAILED" | "ERROR" | "NOT_RUN";
@@ -150,24 +151,22 @@ async function resolveTargetApiKey(
   env: WorkerEnv,
   target: BenchmarkTargetModel
 ): Promise<string> {
+  const resolved = await resolveOrderedKeysForExecution(env.DB, env, {
+    providerId: target.providerId,
+    protocol: target.protocol,
+    fallbackEncryptedApiKey: target.encryptedApiKey,
+    fallbackKeyIv: target.keyIv,
+    includeCooling: false,
+  });
   if (target.protocol === "cloudflare_ai") {
-    let apiKey = "";
-    if (target.encryptedApiKey && target.keyIv) {
-      try {
-        apiKey = await decryptSecret(target.encryptedApiKey, target.keyIv, env.ENCRYPTION_MASTER_KEY || "");
-      } catch {
-        apiKey = "";
-      }
-    }
-    if (!apiKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
-      apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
-    }
-    return apiKey;
+    return resolved.keys[0]?.apiKey || "";
   }
-  if (!target.encryptedApiKey || !target.keyIv) {
-    throw new Error(`Missing encrypted API key for provider ${target.providerId}`);
+  if (resolved.keys.length === 0) {
+    throw new Error(
+      resolved.decryptErrors[0] || `Missing ready API key for provider ${target.providerId}`
+    );
   }
-  return decryptSecret(target.encryptedApiKey, target.keyIv, env.ENCRYPTION_MASTER_KEY || "");
+  return resolved.keys[0].apiKey;
 }
 
 async function persistBenchmarkRecord(db: D1DatabaseLike, rec: ModelBenchmarkRecord): Promise<void> {

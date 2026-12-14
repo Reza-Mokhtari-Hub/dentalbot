@@ -10,6 +10,7 @@ import {
   recordModelFailure,
   recordModelSuccess,
 } from "./health.ts";
+import { resolveOrderedKeysForExecution } from "./keyPool.ts";
 import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrator.ts";
 import { evaluateStoredTaskPlansHealth } from "./planHealth.ts";
 import { getLevel3TestTasks, getTaskSpecification } from "./tasks.ts";
@@ -105,36 +106,35 @@ function recommendActionForCategory(category?: string | null): string {
 async function resolveAdapterForProvider(
   env: WorkerEnv,
   providerId: string,
-  adapterFactory?: AdapterFactory
+  adapterFactory?: AdapterFactory,
+  specificKeyId?: string | null
 ) {
   const p = await env.DB.prepare("SELECT * FROM providers WHERE id = ?").bind(providerId).first<Record<string, any>>();
   if (!p) throw new Error(`Provider ${providerId} not found`);
 
-  let apiKey = "";
-  if (p.protocol === "cloudflare_ai") {
-    if (p.encrypted_api_key && p.key_iv) {
-      try {
-        apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
-      } catch {
-        apiKey = "";
-      }
-    }
-    if (!apiKey && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
-      apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
-    }
-  } else {
-    if (!p.encrypted_api_key || !p.key_iv) {
-      throw new ProviderApiError({
-        category: "auth_invalid",
-        httpStatus: 401,
-        retryable: false,
-        skipModelImmediately: true,
-        retryAfterSeconds: null,
-        message: "API key is missing",
-      });
-    }
-    apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
+  const resolved = await resolveOrderedKeysForExecution(env.DB, env, {
+    providerId,
+    protocol: p.protocol,
+    fallbackEncryptedApiKey: p.encrypted_api_key,
+    fallbackKeyIv: p.key_iv,
+    fallbackKeyMask: p.key_mask,
+    specificKeyId,
+    includeCooling: true,
+  });
+
+  if (resolved.keys.length === 0 && p.protocol !== "cloudflare_ai") {
+    throw new ProviderApiError({
+      category: "auth_invalid",
+      httpStatus: 401,
+      retryable: false,
+      skipModelImmediately: true,
+      retryAfterSeconds: null,
+      message: resolved.decryptErrors[0] || "API key is missing",
+    });
   }
+
+  const chosenKey = resolved.keys[0];
+  const apiKey = chosenKey?.apiKey || "";
 
   const factory = adapterFactory || createProviderAdapter;
   const adapter = factory({
@@ -148,7 +148,7 @@ async function resolveAdapterForProvider(
     workersAiBinding: env.AI,
   });
 
-  return { provider: p, adapter };
+  return { provider: p, adapter, activeKey: chosenKey || null };
 }
 
 async function persistTestRun(

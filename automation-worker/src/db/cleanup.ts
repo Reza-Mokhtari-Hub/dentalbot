@@ -222,6 +222,7 @@ export const PROTECTED_SYSTEM_POLICY_ITEMS: Array<{
     titleFa: "ارائه‌دهندگان AI، مدل‌های فعال، مسیریابی، پرامپت‌ها و تنظیمات تحریریه",
     tables: [
       "providers",
+      "provider_api_keys",
       "provider_models",
       "task_model_routes",
       "provider_health",
@@ -432,6 +433,13 @@ const KNOWN_TABLE_BYTE_EXPRS: Array<{
     group: "ai",
     protectedAlways: true,
     expr: "COALESCE(LENGTH(id),0)+COALESCE(LENGTH(name),0)+COALESCE(LENGTH(encrypted_api_key),0)+128",
+  },
+  {
+    table: "provider_api_keys",
+    labelFa: "استخر کلیدهای API ارائه‌دهندگان (provider_api_keys — محافظت‌شده)",
+    group: "ai",
+    protectedAlways: true,
+    expr: "COALESCE(LENGTH(id),0)+COALESCE(LENGTH(label),0)+COALESCE(LENGTH(encrypted_api_key),0)+COALESCE(LENGTH(last_error_message),0)+128",
   },
   {
     table: "provider_models",

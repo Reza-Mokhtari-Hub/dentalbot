@@ -1,6 +1,7 @@
 import type { CanonicalTaskType, D1DatabaseLike, ProviderHealthStatus, ProviderProtocol } from "../types.ts";
 import { getAiOrchestrationConfig, hasTable, hasColumn, type AiScoringWeights } from "./config.ts";
 import { evaluateModelAttemptGate, isTimestampAfter, parseUtcMs, sanitizeIncorrectProviderCooldowns } from "./health.ts";
+import { getProviderKeyPoolAvailabilityMap } from "./keyPool.ts";
 import { getTaskLookupKeys, getTaskSpecification } from "./tasks.ts";
 
 export interface ScoredModelCandidate {
@@ -118,7 +119,7 @@ export async function selectModelCandidatesForTask(
   // Safely auto-heal any provider mistakenly placed in cooldown by a model-specific failure
   await sanitizeIncorrectProviderCooldowns(db);
 
-  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol] = await Promise.all([
+  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol, keyPoolAvailability] = await Promise.all([
     db.prepare("SELECT free_only_mode, allow_paid_fallback FROM automation_settings WHERE id = 'default'").first<{
       free_only_mode: number;
       allow_paid_fallback: number;
@@ -129,6 +130,7 @@ export async function selectModelCandidatesForTask(
     hasTable(db, "ai_task_configs"),
     hasTable(db, "task_model_preferences"),
     hasColumn(db, "provider_models", "supports_text_output"),
+    getProviderKeyPoolAvailabilityMap(db, nowIso),
   ]);
 
   const freeOnlyMode = settings ? Boolean(settings.free_only_mode) : true;
@@ -421,7 +423,8 @@ export async function selectModelCandidatesForTask(
       continue;
     }
 
-    // Credentials & Workers AI binding check
+    // Credentials & Workers AI binding / Multi-Key Pool check
+    const poolAvail = keyPoolAvailability.get(String(r.providerId));
     if (r.protocol === "cloudflare_ai") {
       const hasWorkersAiConfig =
         Boolean(options?.workersAiAvailable) || Boolean(r.encryptedApiKey && r.keyIv);
@@ -439,7 +442,7 @@ export async function selectModelCandidatesForTask(
         });
         continue;
       }
-    } else if (!r.encryptedApiKey || !r.keyIv) {
+    } else if (!poolAvail ? (!r.encryptedApiKey || !r.keyIv) : !poolAvail.hasAnyConfiguredKey) {
       pushRejected({
         providerId: String(r.providerId),
         providerName: String(r.providerName),
@@ -450,6 +453,28 @@ export async function selectModelCandidatesForTask(
         rejectionScope: "provider",
         originalErrorCategory: "auth_invalid",
         isPermanent: true,
+      });
+      continue;
+    } else if (poolAvail && !poolAvail.hasReadyKey) {
+      if (poolAvail.earliestRetryAt) retryTimes.push(poolAvail.earliestRetryAt);
+      pushRejected({
+        providerId: String(r.providerId),
+        providerName: String(r.providerName),
+        modelId: String(r.modelId),
+        reasonCode: poolAvail.blockingReasonCode || "ALL_KEYS_UNAVAILABLE",
+        reasonDetail: poolAvail.blockingReasonDetail || "هیچ کلید API آماده‌ای برای این ارائه‌دهنده در دسترس نیست",
+        nextRetryAt: poolAvail.earliestRetryAt,
+        rejectionScope: "provider",
+        originalErrorCategory:
+          poolAvail.blockingReasonCode === "ALL_KEYS_AUTH_FAILED"
+            ? "auth_invalid"
+            : poolAvail.blockingReasonCode === "ALL_KEYS_QUOTA_EXHAUSTED"
+              ? "quota_exhausted"
+              : "rate_limit",
+        cooldownExpiry: poolAvail.earliestRetryAt,
+        isPermanent:
+          poolAvail.blockingReasonCode === "ALL_KEYS_DISABLED" ||
+          poolAvail.blockingReasonCode === "ALL_KEYS_AUTH_FAILED",
       });
       continue;
     }
@@ -613,12 +638,21 @@ export async function selectModelCandidatesForTask(
     }
 
     // Health, Circuit Breaker, Quota & Audit gate
+    const bypassProviderCooldownDueToPool = Boolean(
+      poolAvail &&
+        poolAvail.hasPoolRows &&
+        poolAvail.hasReadyKey &&
+        (poolAvail.totalKeysCount > 1 || poolAvail.hasKeyFailureTelemetry) &&
+        r.providerHealthStatus !== "configuration_missing"
+    );
     const gate = evaluateModelAttemptGate({
       nowIso,
       providerEnabled: r.providerEnabled,
       modelEnabled: r.modelEnabled,
-      providerHealthStatus: r.providerHealthStatus,
-      providerCooldownUntil: r.providerCooldownUntil,
+      providerHealthStatus: bypassProviderCooldownDueToPool
+        ? (r.providerHealthStatus === "healthy" ? "healthy" : "unknown")
+        : r.providerHealthStatus,
+      providerCooldownUntil: bypassProviderCooldownDueToPool ? null : r.providerCooldownUntil,
       providerHealthUpdatedAt: r.providerHealthUpdatedAt,
       providerLastError: r.providerLastError,
       modelHealthStatus: mh?.health_status,

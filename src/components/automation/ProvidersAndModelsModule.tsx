@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Archive,
   CheckCircle2,
+  Clock,
   Cpu,
   ExternalLink,
   GitBranch,
@@ -28,12 +29,14 @@ import { EmptyState } from "../ui/UiPrimitives";
 import {
   AUDIT_CLASSIFICATION_META,
   HEALTH_STATUS_META,
+  KEY_HEALTH_STATUS_META,
   QUOTA_STATE_META,
   TASK_TYPE_LABELS,
   TEST_STATUS_META,
   autoApi,
   runQuickWriterTest,
   type AutomationSubTab,
+  type ProviderApiKeyItem,
   type QuickWriterTestResult,
 } from "./automationApi";
 
@@ -72,9 +75,13 @@ export function ProvidersAndModelsModule({
   const [formBillingTier, setFormBillingTier] = React.useState("free_tier");
   const [formApiKey, setFormApiKey] = React.useState("");
 
-  // Key rotation state
+  // Key rotation & Multi-Key Pool state
   const [rotateTargetId, setRotateTargetId] = React.useState("");
   const [rotateKeyInput, setRotateKeyInput] = React.useState("");
+  const [expandedKeyPoolProviderId, setExpandedKeyPoolProviderId] = React.useState("");
+  const [newPoolKeyProviderId, setNewPoolKeyProviderId] = React.useState("");
+  const [newPoolKeyLabel, setNewPoolKeyLabel] = React.useState("");
+  const [newPoolKeyValue, setNewPoolKeyValue] = React.useState("");
 
   // Dentalfy restricted token & verification state (Section 4)
   const [dentalfyBaseUrlInput, setDentalfyBaseUrlInput] = React.useState("https://dentalfy.ir");
@@ -193,10 +200,24 @@ export function ProvidersAndModelsModule({
           : `ارائه‌دهنده ${formName} با رمزنگاری AES-256-GCM ذخیره شد.`,
         "success"
       );
+      const newProviderId = res.data?.id as string | undefined;
       setShowAddForm(false);
       setFormApiKey("");
+      if (newProviderId) {
+        await autoApi(`/providers/${encodeURIComponent(newProviderId)}/models/refresh`, { method: "POST", body: {} }).catch(() => null);
+      }
       await loadData();
       await onRefreshOverview();
+    } else if (res.data?.code === "PROVIDER_ALREADY_CONNECTED" && res.data?.existingProviderId) {
+      showToast(
+        res.error || "این ارائه‌دهنده قبلاً متصل شده است؛ کلید جدید را به استخر کلیدهای آن اضافه کنید.",
+        "info"
+      );
+      setShowAddForm(false);
+      setExpandedKeyPoolProviderId(res.data.existingProviderId);
+      setNewPoolKeyProviderId(res.data.existingProviderId);
+      setNewPoolKeyValue(formApiKey);
+      setNewPoolKeyLabel("");
     } else {
       showToast(res.error || "خطا در ثبت ارائه‌دهنده", "error");
     }
@@ -205,6 +226,9 @@ export function ProvidersAndModelsModule({
   const handleTestProvider = async (p: any) => {
     setBusyId(`test-${p.id}`);
     const res = await autoApi(`/providers/${encodeURIComponent(p.id)}/test`, { method: "POST", body: {} });
+    if (Number(p.modelsCount || 0) === 0 && res.data?.category !== "auth_invalid") {
+      await autoApi(`/providers/${encodeURIComponent(p.id)}/models/refresh`, { method: "POST", body: {} }).catch(() => null);
+    }
     setBusyId("");
     showToast(res.data?.message || res.error || "تست انجام شد", res.ok && res.data?.ok ? "success" : "error");
     await loadData();
@@ -265,6 +289,342 @@ export function ProvidersAndModelsModule({
     await autoApi(`/providers/${encodeURIComponent(id)}/health/reset`, { method: "POST" });
     showToast("وضعیت سلامت و دوره انتظار بازنشانی شد.", "success");
     await loadData();
+  };
+
+  const handleAddPoolKey = async (provider: any, e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const rawKey = (newPoolKeyProviderId === provider.id ? newPoolKeyValue : "").trim();
+    if (!rawKey) {
+      showToast("لطفاً کلید API جدید را وارد کنید.", "error");
+      return;
+    }
+    setBusyId(`add-key-${provider.id}`);
+    const res = await autoApi(`/providers/${encodeURIComponent(provider.id)}/keys`, {
+      method: "POST",
+      body: {
+        apiKey: rawKey,
+        label: (newPoolKeyProviderId === provider.id ? newPoolKeyLabel : "").trim() || undefined,
+      },
+    });
+    setBusyId("");
+    if (res.ok) {
+      showToast(`کلید جدید (${res.data?.key?.keyMask || "ثبت‌شده"}) به استخر ${provider.name} اضافه شد.`, "success");
+      setNewPoolKeyValue("");
+      setNewPoolKeyLabel("");
+      await loadData();
+      await onRefreshOverview();
+    } else {
+      showToast(res.error || "خطا در افزودن کلید جدید", "error");
+    }
+  };
+
+  const handleTestPoolKey = async (providerId: string, keyItem: ProviderApiKeyItem) => {
+    setBusyId(`test-key-${keyItem.id}`);
+    const res = await autoApi(
+      `/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyItem.id)}/test`,
+      { method: "POST", body: {} }
+    );
+    setBusyId("");
+    showToast(
+      res.data?.message || res.error || (res.ok ? "کلید سالم و فعال است." : "خطا در تست کلید"),
+      res.ok && res.data?.ok ? "success" : "error"
+    );
+    await loadData();
+    await onRefreshOverview();
+  };
+
+  const handleResetPoolKey = async (providerId: string, keyItem: ProviderApiKeyItem) => {
+    setBusyId(`reset-key-${keyItem.id}`);
+    const res = await autoApi(
+      `/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyItem.id)}/reset`,
+      { method: "POST", body: {} }
+    );
+    setBusyId("");
+    if (res.ok) {
+      showToast(`دوره انتظار کلید «${keyItem.label || keyItem.keyMask}» بازنشانی شد.`, "success");
+      await loadData();
+    } else {
+      showToast(res.error || "خطا در بازنشانی کلید", "error");
+    }
+  };
+
+  const handleTogglePoolKey = async (providerId: string, keyItem: ProviderApiKeyItem) => {
+    setBusyId(`toggle-key-${keyItem.id}`);
+    const res = await autoApi(
+      `/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyItem.id)}`,
+      {
+        method: "PUT",
+        body: { isEnabled: !keyItem.isEnabled },
+      }
+    );
+    setBusyId("");
+    if (res.ok) {
+      showToast(
+        !keyItem.isEnabled
+          ? `کلید «${keyItem.label || keyItem.keyMask}» فعال شد.`
+          : `کلید «${keyItem.label || keyItem.keyMask}» غیرفعال شد.`,
+        "info"
+      );
+      await loadData();
+      await onRefreshOverview();
+    } else {
+      showToast(res.error || "خطا در تغییر وضعیت کلید", "error");
+    }
+  };
+
+  const handleMovePoolKey = async (
+    providerId: string,
+    keys: ProviderApiKeyItem[],
+    idx: number,
+    dir: -1 | 1
+  ) => {
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= keys.length) return;
+    const current = keys[idx];
+    const neighbor = keys[targetIdx];
+    const currentPrio = current.priorityOrder;
+    const neighborPrio = neighbor.priorityOrder === currentPrio ? currentPrio + dir : neighbor.priorityOrder;
+    setBusyId(`move-key-${current.id}`);
+    await Promise.all([
+      autoApi(`/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(current.id)}`, {
+        method: "PUT",
+        body: { priorityOrder: Math.max(1, neighborPrio) },
+      }),
+      autoApi(`/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(neighbor.id)}`, {
+        method: "PUT",
+        body: { priorityOrder: Math.max(1, currentPrio) },
+      }),
+    ]);
+    setBusyId("");
+    await loadData();
+  };
+
+  const handleDeletePoolKey = async (providerId: string, keyItem: ProviderApiKeyItem) => {
+    setBusyId(`del-key-${keyItem.id}`);
+    const res = await autoApi(
+      `/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyItem.id)}`,
+      { method: "DELETE" }
+    );
+    setBusyId("");
+    if (res.ok) {
+      showToast(`کلید «${keyItem.label || keyItem.keyMask}» حذف شد.`, "info");
+      await loadData();
+      await onRefreshOverview();
+    } else {
+      showToast(res.error || "خطا در حذف کلید", "error");
+    }
+  };
+
+  const renderProviderKeyPoolPanel = (p: any) => {
+    const keys: ProviderApiKeyItem[] = Array.isArray(p.apiKeys) ? p.apiKeys : [];
+    const isThisFormActive = newPoolKeyProviderId === p.id;
+    return (
+      <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-extrabold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+            <Key className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>استخر کلیدهای API و چرخش خودکار ({p.name})</span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            کلیدها به ترتیب اولویت مصرف می‌شوند؛ در صورت اتمام سهمیه (429 / Quota) یا خطای کلید، سیستم خودکار سراغ کلید بعدی می‌رود.
+          </p>
+        </div>
+
+        {keys.length === 0 ? (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            هنوز کلید فعالی برای این ارائه‌دهنده ثبت نشده است. از فرم زیر یک کلید اضافه کنید.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            {keys.map((k, idx) => {
+              const statusMeta = KEY_HEALTH_STATUS_META[k.healthStatus] || KEY_HEALTH_STATUS_META.unknown;
+              const toneClass =
+                statusMeta.tone === "emerald"
+                  ? "text-emerald-700 dark:text-emerald-400"
+                  : statusMeta.tone === "amber"
+                  ? "text-amber-700 dark:text-amber-400"
+                  : statusMeta.tone === "rose"
+                  ? "text-rose-600 dark:text-rose-400"
+                  : "text-slate-600 dark:text-slate-300";
+              return (
+                <div
+                  key={k.id}
+                  className={`px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs ${
+                    !k.isEnabled ? "opacity-60 bg-slate-50/70 dark:bg-slate-800/30" : ""
+                  }`}
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        #{(idx + 1).toLocaleString("fa-IR")}
+                      </span>
+                      <span className="font-black text-slate-900 dark:text-white">
+                        {k.label || `کلید ${idx + 1}`}
+                      </span>
+                      <span dir="ltr" className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        {k.keyMask || "—"}
+                      </span>
+                      <span className={`inline-flex items-center gap-1 text-[11px] font-bold ${toneClass}`}>
+                        {statusMeta.tone === "emerald" ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : statusMeta.tone === "amber" ? (
+                          <Clock className="w-3.5 h-3.5" />
+                        ) : statusMeta.tone === "rose" ? (
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                        ) : (
+                          <Key className="w-3.5 h-3.5" />
+                        )}
+                        {statusMeta.label}
+                      </span>
+                      {!k.isEnabled && (
+                        <span className="text-[11px] font-bold text-slate-500">(غیرفعال)</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>موفق: {k.successCount.toLocaleString("fa-IR")}</span>
+                      <span>خطا: {k.failureCount.toLocaleString("fa-IR")}</span>
+                      {k.cooldownUntil && (
+                        <span className="text-amber-700 dark:text-amber-400">
+                          انتظار تا: <span dir="ltr" className="font-mono">{k.cooldownUntil}</span>
+                        </span>
+                      )}
+                      {k.lastErrorMessage && (
+                        <span className="text-rose-600 dark:text-rose-400 truncate max-w-md">
+                          {k.lastErrorMessage}
+                        </span>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {keys.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={idx === 0 || busyId === `move-key-${k.id}`}
+                          onClick={() => handleMovePoolKey(p.id, keys, idx, -1)}
+                          aria-label={`افزایش اولویت ${k.label || k.keyMask}`}
+                          className="p-1.5 border border-slate-200 dark:border-slate-700 rounded-lg disabled:opacity-35 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === keys.length - 1 || busyId === `move-key-${k.id}`}
+                          onClick={() => handleMovePoolKey(p.id, keys, idx, 1)}
+                          aria-label={`کاهش اولویت ${k.label || k.keyMask}`}
+                          className="p-1.5 border border-slate-200 dark:border-slate-700 rounded-lg disabled:opacity-35 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === `test-key-${k.id}`}
+                      onClick={() => handleTestPoolKey(p.id, k)}
+                      className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      {busyId === `test-key-${k.id}` ? "در حال تست..." : "تست کلید"}
+                    </button>
+                    {(k.cooldownUntil || (k.healthStatus !== "healthy" && k.healthStatus !== "unknown")) && (
+                      <button
+                        type="button"
+                        disabled={busyId === `reset-key-${k.id}`}
+                        onClick={() => handleResetPoolKey(p.id, k)}
+                        className="px-2.5 py-1 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                      >
+                        رفع انتظار
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === `toggle-key-${k.id}`}
+                      onClick={() => handleTogglePoolKey(p.id, k)}
+                      className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      {k.isEnabled ? "غیرفعال" : "فعال"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === `del-key-${k.id}`}
+                      onClick={() => handleDeletePoolKey(p.id, k)}
+                      aria-label={`حذف کلید ${k.label || k.keyMask}`}
+                      className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <form
+          onSubmit={(e) => handleAddPoolKey(p, e)}
+          className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end pt-1"
+        >
+          <div className="sm:col-span-3 space-y-1">
+            <label htmlFor={`pool-label-${p.id}`} className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">
+              عنوان حساب / اکانت
+            </label>
+            <input
+              id={`pool-label-${p.id}`}
+              type="text"
+              value={isThisFormActive ? newPoolKeyLabel : ""}
+              onFocus={() => {
+                if (newPoolKeyProviderId !== p.id) {
+                  setNewPoolKeyProviderId(p.id);
+                  setNewPoolKeyValue("");
+                  setNewPoolKeyLabel("");
+                }
+              }}
+              onChange={(e) => {
+                setNewPoolKeyProviderId(p.id);
+                setNewPoolKeyLabel(e.target.value);
+              }}
+              placeholder="مثلاً اکانت جمینای ۲"
+              className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs"
+            />
+          </div>
+          <div className="sm:col-span-6 space-y-1">
+            <label htmlFor={`pool-key-${p.id}`} className="text-[11px] font-bold text-slate-600 dark:text-slate-300 block">
+              کلید API حساب جدید ({p.name})
+            </label>
+            <input
+              id={`pool-key-${p.id}`}
+              type="password"
+              dir="ltr"
+              value={isThisFormActive ? newPoolKeyValue : ""}
+              onFocus={() => {
+                if (newPoolKeyProviderId !== p.id) {
+                  setNewPoolKeyProviderId(p.id);
+                  setNewPoolKeyValue("");
+                  setNewPoolKeyLabel("");
+                }
+              }}
+              onChange={(e) => {
+                setNewPoolKeyProviderId(p.id);
+                setNewPoolKeyValue(e.target.value);
+              }}
+              placeholder="AIza... / gsk_... / sk-..."
+              className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono"
+            />
+          </div>
+          <div className="sm:col-span-3">
+            <button
+              type="submit"
+              disabled={busyId === `add-key-${p.id}` || !isThisFormActive || !newPoolKeyValue.trim()}
+              className="w-full px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {busyId === `add-key-${p.id}` ? "در حال ثبت..." : "افزودن کلید جدید"}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
   };
 
   const handleSaveDentalfyToken = async (e: React.FormEvent) => {
@@ -699,157 +1059,180 @@ export function ProvidersAndModelsModule({
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {providers.map((p) => (
-                <div
-                  key={p.id}
-                  className="py-4 first:pt-1 last:pb-1 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-black text-slate-900 dark:text-white">{p.name}</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${
-                          p.healthStatus === "healthy"
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                            : p.healthStatus === "rate_limited" ||
-                              p.healthStatus === "cooldown" ||
-                              p.healthStatus === "configuration_missing"
-                            ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
-                            : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
-                            ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
-                            : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                        }`}
-                      >
-                        {HEALTH_STATUS_META[p.healthStatus]?.label || p.healthStatus}
-                      </span>
-                      {!p.isEnabled && (
-                        <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[11px] font-bold">
-                          غیرفعال
+                <div key={p.id} className="py-4 first:pt-1 last:pb-1">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-black text-slate-900 dark:text-white">{p.name}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                            p.healthStatus === "healthy"
+                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              : p.healthStatus === "rate_limited" ||
+                                p.healthStatus === "cooldown" ||
+                                p.healthStatus === "configuration_missing"
+                              ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                              : p.healthStatus === "unavailable" || p.healthStatus === "quota_exhausted" || p.healthStatus === "auth_failed"
+                              ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                          }`}
+                        >
+                          {HEALTH_STATUS_META[p.healthStatus]?.label || p.healthStatus}
                         </span>
+                        {!p.isEnabled && (
+                          <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[11px] font-bold">
+                            غیرفعال
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        <span dir="ltr" className="font-mono">{p.baseUrl}</span>
+                        {" · "}
+                        <span>پروتکل: {p.protocol}</span>
+                        {" · "}
+                        <span dir="ltr" className="font-mono">
+                          {p.protocol === "cloudflare_ai"
+                            ? p.authMethod === "binding"
+                              ? "Workers AI Binding (env.AI)"
+                              : p.authMethod === "rest"
+                              ? p.keyMask || "Workers AI REST Secret"
+                              : "Workers AI (پیکربندی‌نشده)"
+                            : `کلید اصلی: ${p.keyMask || "—"}`}
+                        </span>
+                        {p.protocol !== "cloudflare_ai" && (
+                          <>
+                            {" · "}
+                            <span className="tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
+                              استخر کلیدها: {(p.readyApiKeysCount ?? (p.keyMask ? 1 : 0)).toLocaleString("fa-IR")} آماده از{" "}
+                              {(p.apiKeysCount ?? (p.keyMask ? 1 : 0)).toLocaleString("fa-IR")}
+                            </span>
+                          </>
+                        )}
+                        {" · "}
+                        <span className="tabular-nums">
+                          مدل‌ها: {p.enabledModels || 0}/{p.totalModels || 0}
+                          {typeof p.compatibleModels === "number" ? ` (متنی سازگار: ${p.compatibleModels})` : ""}
+                        </span>
+                      </p>
+                      {(p.lastSuccessAt || p.lastCheckedAt || p.cooldownUntil) && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                          {p.lastSuccessAt && (
+                            <span>
+                              آخرین موفقیت:{" "}
+                              <span dir="ltr" className="font-mono">
+                                {p.lastSuccessAt}
+                                {p.lastSuccessModelId ? ` (${p.lastSuccessModelId})` : ""}
+                              </span>
+                            </span>
+                          )}
+                          {p.lastCheckedAt && (
+                            <span>
+                              آخرین بررسی: <span dir="ltr" className="font-mono">{p.lastCheckedAt}</span>
+                            </span>
+                          )}
+                          {p.cooldownUntil && (
+                            <span className="text-amber-700 dark:text-amber-400">
+                              پایان انتظار: <span dir="ltr" className="font-mono">{p.cooldownUntil}</span>
+                            </span>
+                          )}
+                        </p>
+                      )}
+                      {p.lastErrorMessage && (
+                        <p
+                          className={`text-[11px] ${
+                            p.healthStatus === "configuration_missing"
+                              ? "text-amber-700 dark:text-amber-400"
+                              : "text-rose-600 dark:text-rose-400"
+                          }`}
+                        >
+                          {p.healthStatus === "configuration_missing" ? "وضعیت: " : "آخرین خطا: "}
+                          {p.lastErrorMessage}
+                        </p>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      <span dir="ltr" className="font-mono">{p.baseUrl}</span>
-                      {" · "}
-                      <span>پروتکل: {p.protocol}</span>
-                      {" · "}
-                      <span dir="ltr" className="font-mono">
-                        {p.protocol === "cloudflare_ai"
-                          ? p.authMethod === "binding"
-                            ? "Workers AI Binding (env.AI)"
-                            : p.authMethod === "rest"
-                            ? p.keyMask || "Workers AI REST Secret"
-                            : "Workers AI (پیکربندی‌نشده)"
-                          : `کلید: ${p.keyMask || "—"}`}
-                      </span>
-                      {" · "}
-                      <span className="tabular-nums">
-                        مدل‌ها: {p.enabledModels || 0}/{p.totalModels || 0}
-                        {typeof p.compatibleModels === "number" ? ` (متنی سازگار: ${p.compatibleModels})` : ""}
-                      </span>
-                    </p>
-                    {(p.lastSuccessAt || p.lastCheckedAt || p.cooldownUntil) && (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
-                        {p.lastSuccessAt && (
-                          <span>
-                            آخرین موفقیت:{" "}
-                            <span dir="ltr" className="font-mono">
-                              {p.lastSuccessAt}
-                              {p.lastSuccessModelId ? ` (${p.lastSuccessModelId})` : ""}
-                            </span>
-                          </span>
-                        )}
-                        {p.lastCheckedAt && (
-                          <span>
-                            آخرین بررسی: <span dir="ltr" className="font-mono">{p.lastCheckedAt}</span>
-                          </span>
-                        )}
-                        {p.cooldownUntil && (
-                          <span className="text-amber-700 dark:text-amber-400">
-                            پایان انتظار: <span dir="ltr" className="font-mono">{p.cooldownUntil}</span>
-                          </span>
-                        )}
-                      </p>
-                    )}
-                    {p.lastErrorMessage && (
-                      <p
-                        className={`text-[11px] ${
-                          p.healthStatus === "configuration_missing"
-                            ? "text-amber-700 dark:text-amber-400"
-                            : "text-rose-600 dark:text-rose-400"
-                        }`}
-                      >
-                        {p.healthStatus === "configuration_missing" ? "وضعیت: " : "آخرین خطا: "}
-                        {p.lastErrorMessage}
-                      </p>
-                    )}
-                  </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={busyId === `test-${p.id}`}
-                      onClick={() => handleTestProvider(p)}
-                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      {busyId === `test-${p.id}` ? "در حال تست..." : "تست اتصال"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === `refresh-${p.id}`}
-                      onClick={() => handleRefreshModels(p)}
-                      className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${busyId === `refresh-${p.id}` ? "animate-spin" : ""}`} />
-                      کشف مدل‌ها
-                    </button>
-                    {p.protocol !== "cloudflare_ai" && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
-                          setRotateTargetId(rotateTargetId === p.id ? "" : p.id);
-                          setRotateKeyInput("");
-                        }}
+                        disabled={busyId === `test-${p.id}`}
+                        onClick={() => handleTestProvider(p)}
+                        className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {busyId === `test-${p.id}` ? "در حال تست..." : "تست اتصال"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === `refresh-${p.id}`}
+                        onClick={() => handleRefreshModels(p)}
+                        className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busyId === `refresh-${p.id}` ? "animate-spin" : ""}`} />
+                        کشف مدل‌ها
+                      </button>
+                      {p.protocol !== "cloudflare_ai" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextOpen = expandedKeyPoolProviderId === p.id ? "" : p.id;
+                            setExpandedKeyPoolProviderId(nextOpen);
+                            if (nextOpen) {
+                              setNewPoolKeyProviderId(p.id);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+                        >
+                          <Key className="w-3.5 h-3.5 inline ml-1" />
+                          استخر کلیدها ({(p.apiKeysCount ?? (p.keyMask ? 1 : 0)).toLocaleString("fa-IR")})
+                        </button>
+                      )}
+                      {p.protocol !== "cloudflare_ai" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRotateTargetId(rotateTargetId === p.id ? "" : p.id);
+                            setRotateKeyInput("");
+                          }}
+                          className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          جایگزینی سریع کلید
+                        </button>
+                      )}
+                      {p.healthStatus !== "healthy" && p.healthStatus !== "unknown" && (
+                        <button
+                          type="button"
+                          onClick={() => handleResetHealth(p.id)}
+                          className="px-2.5 py-1.5 border border-amber-200 text-amber-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 inline ml-1" />
+                          رفع دوره انتظار
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleProvider(p)}
                         className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        <Key className="w-3.5 h-3.5 inline ml-1" />
-                        چرخش کلید
+                        {p.isEnabled ? "غیرفعال‌سازی" : "فعال‌سازی"}
                       </button>
-                    )}
-                    {p.healthStatus !== "healthy" && p.healthStatus !== "unknown" && (
                       <button
                         type="button"
-                        onClick={() => handleResetHealth(p.id)}
-                        className="px-2.5 py-1.5 border border-amber-200 text-amber-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                        onClick={() => handleDeleteProvider(p)}
+                        aria-label={`حذف ارائه‌دهنده ${p.name}`}
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer shrink-0"
                       >
-                        <RotateCcw className="w-3.5 h-3.5 inline ml-1" />
-                        رفع دوره انتظار
+                        <Trash2 className="w-4 h-4" />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleToggleProvider(p)}
-                      className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      {p.isEnabled ? "غیرفعال‌سازی" : "فعال‌سازی"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteProvider(p)}
-                      aria-label={`حذف ارائه‌دهنده ${p.name}`}
-                      className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    </div>
                   </div>
 
                   {rotateTargetId === p.id && (
-                    <div className="w-full lg:w-auto flex items-center gap-2 pt-2 border-t lg:border-t-0 border-slate-100 dark:border-slate-800">
+                    <div className="mt-2 flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                       <input
                         type="password"
                         dir="ltr"
                         value={rotateKeyInput}
                         onChange={(e) => setRotateKeyInput(e.target.value)}
-                        placeholder="کلید API جدید..."
+                        placeholder="کلید API جدید برای جایگزینی کلید اول..."
                         aria-label={`کلید جدید برای ${p.name}`}
                         className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono"
                       />
@@ -862,6 +1245,8 @@ export function ProvidersAndModelsModule({
                       </button>
                     </div>
                   )}
+
+                  {expandedKeyPoolProviderId === p.id && p.protocol !== "cloudflare_ai" && renderProviderKeyPoolPanel(p)}
                 </div>
               ))}
             </div>
@@ -943,13 +1328,33 @@ export function ProvidersAndModelsModule({
                       تعرفه <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handlePrefillCatalog(item)}
-                    className="w-full py-1.5 bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
-                  >
-                    اتصال به {item.name}
-                  </button>
+                  {(() => {
+                    const existingConnected = providers.find((pr) => pr.slug === item.slug);
+                    if (existingConnected && item.protocol !== "cloudflare_ai") {
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedKeyPoolProviderId(existingConnected.id);
+                            setNewPoolKeyProviderId(existingConnected.id);
+                            window.scrollTo({ top: 0, behavior: "smooth" });
+                          }}
+                          className="w-full py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-lg text-[11px] font-bold cursor-pointer"
+                        >
+                          افزودن کلید حساب دیگر به {item.name} ({(existingConnected.apiKeysCount ?? 1).toLocaleString("fa-IR")} کلید)
+                        </button>
+                      );
+                    }
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => handlePrefillCatalog(item)}
+                        className="w-full py-1.5 bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                      >
+                        اتصال به {item.name}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             ))}
@@ -1824,10 +2229,15 @@ export function ProvidersAndModelsModule({
         )}
       </section>
 
-      {/* AI Provider Key Masks & Rotation */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-black">کلیدهای API ارائه‌دهندگان هوش مصنوعی ({providers.length.toLocaleString("fa-IR")})</h3>
+      {/* AI Provider Multi-Key Pools & Rotation */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
+        <div className="space-y-1">
+          <h3 className="text-sm font-black">
+            استخر کلیدهای API ارائه‌دهندگان هوش مصنوعی ({providers.length.toLocaleString("fa-IR")} ارائه‌دهنده)
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            می‌توانید برای هر ارائه‌دهنده (مانند Google Gemini یا Groq) چند کلید API از حساب‌های مختلف اضافه کنید؛ با اتمام سهمیه هر کلید، سیستم خودکار سراغ کلید بعدی می‌رود.
+          </p>
         </div>
         {providers.length === 0 ? (
           <EmptyState
@@ -1836,67 +2246,50 @@ export function ProvidersAndModelsModule({
             description="برای افزودن کلید Gemini، Groq، OpenRouter یا OpenAI به بخش «ارائه‌دهندگان AI» بروید."
           />
         ) : (
-          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
             {providers.map((p) => (
-              <div key={p.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="space-y-0.5">
-                  <p className="font-black text-slate-900 dark:text-white">{p.name}</p>
-                  <p className="text-[11px] text-slate-500">
-                    <span dir="ltr" className="font-mono">
-                      {p.protocol === "cloudflare_ai"
-                        ? p.authMethod === "binding"
-                          ? "Workers AI Binding (env.AI)"
-                          : p.authMethod === "rest"
-                          ? p.keyMask || "Workers AI REST Secret"
-                          : "پیکربندی‌نشده"
-                        : p.keyMask || "—"}
-                    </span>
-                    {" · "}
-                    <span className="tabular-nums">نسخه کلید: v{p.keyVersion || 1}</span>
-                  </p>
-                </div>
-                {p.protocol === "cloudflare_ai" ? (
-                  <span
-                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold ${
-                      p.workersAiConfigured
-                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-                        : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
-                    }`}
-                  >
-                    {p.workersAiConfigured
-                      ? "متصل از طریق محیط اجرایی Worker (بدون نیاز به توکن داشبورد)"
-                      : "پیکربندی‌نشده (سایر ارائه‌دهندگان فعال هستند)"}
-                  </span>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="password"
-                      dir="ltr"
-                      aria-label={`کلید جدید برای ${p.name}`}
-                      value={rotateTargetId === p.id ? rotateKeyInput : ""}
-                      onFocus={() => {
-                        if (rotateTargetId !== p.id) {
-                          setRotateTargetId(p.id);
-                          setRotateKeyInput("");
-                        }
-                      }}
-                      onChange={(e) => {
-                        setRotateTargetId(p.id);
-                        setRotateKeyInput(e.target.value);
-                      }}
-                      placeholder="کلید جدید جهت چرخش..."
-                      className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono"
-                    />
-                    <button
-                      type="button"
-                      disabled={rotateTargetId !== p.id || !rotateKeyInput.trim() || busyId === `rot-${p.id}`}
-                      onClick={() => handleRotateKey(p.id)}
-                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
-                    >
-                      بروزرسانی کلید
-                    </button>
+              <div key={p.id} className="py-5 first:pt-1 last:pb-1 space-y-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="font-black text-sm text-slate-900 dark:text-white">{p.name}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {p.protocol === "cloudflare_ai" ? (
+                        <span dir="ltr" className="font-mono">
+                          {p.authMethod === "binding"
+                            ? "Workers AI Binding (env.AI)"
+                            : p.authMethod === "rest"
+                            ? p.keyMask || "Workers AI REST Secret"
+                            : "پیکربندی‌نشده"}
+                        </span>
+                      ) : (
+                        <>
+                          <span>
+                            تعداد کلیدها: {(p.apiKeysCount ?? (p.keyMask ? 1 : 0)).toLocaleString("fa-IR")} (
+                            {(p.readyApiKeysCount ?? (p.keyMask ? 1 : 0)).toLocaleString("fa-IR")} آماده)
+                          </span>
+                          {" · "}
+                          <span>کلید اصلی: </span>
+                          <span dir="ltr" className="font-mono">{p.keyMask || "—"}</span>
+                        </>
+                      )}
+                    </p>
                   </div>
-                )}
+                  {p.protocol === "cloudflare_ai" && (
+                    <span
+                      className={`px-3 py-1.5 rounded-xl text-[11px] font-bold ${
+                        p.workersAiConfigured
+                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                      }`}
+                    >
+                      {p.workersAiConfigured
+                        ? "متصل از طریق محیط اجرایی Worker (بدون نیاز به توکن داشبورد)"
+                        : "پیکربندی‌نشده (سایر ارائه‌دهندگان فعال هستند)"}
+                    </span>
+                  )}
+                </div>
+
+                {p.protocol !== "cloudflare_ai" && renderProviderKeyPoolPanel(p)}
               </div>
             ))}
           </div>

@@ -145,6 +145,49 @@ export const HEALTH_STATUS_META: Record<string, { label: string; tone: BadgeTone
   unknown: { label: "تست‌نشده", tone: "slate" },
 };
 
+export interface ProviderApiKeyItem {
+  id: string;
+  providerId: string;
+  label: string;
+  keyMask: string;
+  keyVersion: number;
+  priorityOrder: number;
+  isEnabled: boolean;
+  healthStatus:
+    | "unknown"
+    | "healthy"
+    | "rate_limited"
+    | "quota_exhausted"
+    | "credits_exhausted"
+    | "auth_failed"
+    | "temporarily_unavailable";
+  cooldownUntil: string | null;
+  consecutiveFailures: number;
+  dailyFailures: number;
+  rateLimitEvents: number;
+  successCount: number;
+  failureCount: number;
+  lastUsedAt: string | null;
+  lastSuccessAt: string | null;
+  lastTestedAt: string | null;
+  lastErrorCode: number | null;
+  lastErrorCategory: string | null;
+  lastErrorMessage: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  isVirtualLegacy?: boolean;
+}
+
+export const KEY_HEALTH_STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
+  healthy: { label: "سالم و آماده", tone: "emerald" },
+  unknown: { label: "آماده (تست‌نشده)", tone: "slate" },
+  rate_limited: { label: "محدودیت نرخ (در انتظار)", tone: "amber" },
+  quota_exhausted: { label: "اتمام سهمیه", tone: "rose" },
+  credits_exhausted: { label: "اتمام اعتبار", tone: "rose" },
+  auth_failed: { label: "خطای احراز هویت کلید", tone: "rose" },
+  temporarily_unavailable: { label: "اختلال موقت", tone: "amber" },
+};
+
 export const QUOTA_STATE_META: Record<string, { label: string; tone: BadgeTone }> = {
   AVAILABLE: { label: "آماده", tone: "emerald" },
   RATE_LIMITED: { label: "محدودیت نرخ", tone: "amber" },

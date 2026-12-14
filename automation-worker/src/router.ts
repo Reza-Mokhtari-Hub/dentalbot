@@ -9,11 +9,27 @@ import {
 import { getAiOrchestrationConfig, hasColumn, hasTable, saveAiOrchestrationConfig } from "./ai/config.ts";
 import { discoverAllProviders, discoverProviderModels } from "./ai/discovery.ts";
 import {
+  isTimestampAfter,
   mapFailureToProviderHealthStatus,
   parseDbUtc,
   resetProviderAndModelHealth,
   sanitizeIncorrectProviderCooldowns,
 } from "./ai/health.ts";
+import {
+  addProviderKey,
+  clearProviderKeyRelatedBlocks,
+  deleteProviderKey,
+  ensureProviderKeysBackfilled,
+  listAllProviderKeysGrouped,
+  listProviderKeys,
+  recordKeyFailure,
+  recordKeySuccess,
+  resetProviderKeysHealth,
+  resolveOrderedKeysForExecution,
+  shouldRotateApiKeyOnError,
+  syncProviderPrimaryKeySnapshot,
+  updateProviderKey,
+} from "./ai/keyPool.ts";
 import { recoverWaitingJobs, runScheduledAiMaintenance } from "./ai/maintenance.ts";
 import {
   analyzeAutoModelAssignments,
@@ -103,7 +119,7 @@ import {
   recordActivityLog,
   redactSensitiveString,
 } from "./logging/logger.ts";
-import { createProviderAdapter } from "./providers/adapters.ts";
+import { createProviderAdapter, ProviderApiError } from "./providers/adapters.ts";
 import { OFFICIAL_PROVIDER_CATALOG, PROVIDER_ONBOARDING_STEPS } from "./providers/catalog.ts";
 import { executeWithFailover, type AdapterFactory } from "./providers/router.ts";
 import {
@@ -884,7 +900,8 @@ export async function handleWorkerRequest(
                   (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id) as totalModels,
                   (SELECT COUNT(*) FROM provider_models pm WHERE pm.provider_id = p.id AND pm.is_enabled = 1) as enabledModels,
                   ${compatibleExpr} as compatibleModels,
-                  ${unavailableExpr} as unavailableModels
+                  ${unavailableExpr} as unavailableModels,
+                  (p.encrypted_api_key IS NOT NULL AND p.key_iv IS NOT NULL) as hasEncryptedKey
            FROM providers p
            LEFT JOIN provider_health ph ON ph.provider_id = p.id
            ORDER BY p.created_at DESC`
@@ -918,11 +935,38 @@ export async function handleWorkerRequest(
         }
       }
 
+      const rawRows = (rows.results || []) as Array<Record<string, any>>;
+      const keysByProvider = await listAllProviderKeysGrouped(
+        db,
+        rawRows.map((r) => ({
+          id: String(r.id),
+          keyMask: r.keyMask,
+          keyVersion: r.keyVersion,
+          hasEncryptedKey: Boolean(r.hasEncryptedKey),
+          healthStatus: r.healthStatus,
+          lastTestedAt: r.lastTestedAt,
+          createdAt: r.createdAt,
+        }))
+      );
+      const nowIso = new Date().toISOString();
+
       const workersAiRuntime = getWorkersAiRuntimeStatus(env);
-      const enrichedProviders = (rows.results || []).map((row: Record<string, any>) => {
+      const enrichedProviders = rawRows.map((row: Record<string, any>) => {
         const lastSuccess = lastSuccessMap.get(String(row.id));
+        const apiKeys = keysByProvider.get(String(row.id)) || [];
+        const enabledApiKeys = apiKeys.filter((k) => k.isEnabled);
+        const readyApiKeys = enabledApiKeys.filter(
+          (k) =>
+            k.healthStatus !== "auth_failed" &&
+            (!k.cooldownUntil || !isTimestampAfter(k.cooldownUntil, nowIso))
+        );
+        const { hasEncryptedKey: _dropFlag, ...cleanRow } = row;
         const baseDiagnostics = {
-          ...row,
+          ...cleanRow,
+          apiKeys,
+          apiKeysCount: apiKeys.length,
+          enabledApiKeysCount: enabledApiKeys.length,
+          readyApiKeysCount: readyApiKeys.length,
           lastSuccessAt: lastSuccess?.lastSuccessAt || null,
           lastSuccessModelId: lastSuccess?.lastSuccessModelId || null,
           lastErrorAt: row.lastErrorMessage ? (row.healthUpdatedAt || row.lastCheckedAt || null) : null,
@@ -989,6 +1033,25 @@ export async function handleWorkerRequest(
       const id = `prov-${slug || "custom"}-${Date.now()}`;
       const finalSlug = slug || `custom-${Date.now()}`;
 
+      if (slug) {
+        const existingSameSlug = await db
+          .prepare("SELECT id, name FROM providers WHERE slug = ?")
+          .bind(finalSlug)
+          .first<{ id: string; name: string }>();
+        if (existingSameSlug) {
+          return respond(
+            {
+              success: false,
+              code: "PROVIDER_ALREADY_CONNECTED",
+              existingProviderId: existingSameSlug.id,
+              existingProviderName: existingSameSlug.name,
+              error: `ارائه‌دهنده ${existingSameSlug.name} قبلاً متصل شده است. برای افزودن حساب دیگر از بخش «مدیریت کلیدهای API» همین ارائه‌دهنده کلید جدید اضافه کنید.`,
+            },
+            409
+          );
+        }
+      }
+
       await db
         .prepare(
           `INSERT INTO providers (
@@ -1021,6 +1084,19 @@ export async function handleWorkerRequest(
         )
         .run();
 
+      if (encryptedApiKey && keyIv && (await hasTable(db, "provider_api_keys"))) {
+        const keyLabel = String(body.keyLabel || "").trim() || "کلید ۱ (اصلی)";
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO provider_api_keys (
+               id, provider_id, label, encrypted_api_key, key_iv, key_version, key_mask,
+               priority_order, is_enabled, health_status
+             ) VALUES (?, ?, ?, ?, ?, 1, ?, 1, 1, 'unknown')`
+          )
+          .bind(`pak-${id}-1`, id, keyLabel, encryptedApiKey, keyIv, keyMask)
+          .run();
+      }
+
       await db
         .prepare("INSERT OR IGNORE INTO provider_health (provider_id, status) VALUES (?, 'unknown')")
         .bind(id)
@@ -1045,11 +1121,34 @@ export async function handleWorkerRequest(
       let keyVersion = Number(existing.key_version || 1);
 
       if (typeof body.apiKey === "string" && body.apiKey.trim()) {
-        const enc = await encryptSecret(body.apiKey.trim(), env.ENCRYPTION_MASTER_KEY || "");
+        const rawRotated = body.apiKey.trim();
+        const enc = await encryptSecret(rawRotated, env.ENCRYPTION_MASTER_KEY || "");
         encryptedApiKey = enc.ciphertext;
         keyIv = enc.iv;
-        keyMask = maskApiKey(body.apiKey.trim());
+        keyMask = maskApiKey(rawRotated);
         keyVersion += 1;
+
+        if (await hasTable(db, "provider_api_keys")) {
+          await ensureProviderKeysBackfilled(db, id);
+          const primaryKey = await db
+            .prepare("SELECT id FROM provider_api_keys WHERE provider_id = ? ORDER BY priority_order ASC, created_at ASC LIMIT 1")
+            .bind(id)
+            .first<{ id: string }>();
+          if (primaryKey) {
+            await updateProviderKey(db, env, {
+              providerId: id,
+              keyId: primaryKey.id,
+              apiKey: rawRotated,
+            });
+          } else {
+            await addProviderKey(db, env, {
+              providerId: id,
+              apiKey: rawRotated,
+              label: "کلید ۱ (اصلی)",
+              priorityOrder: 1,
+            });
+          }
+        }
       }
 
       await db
@@ -1085,35 +1184,263 @@ export async function handleWorkerRequest(
       return respond({ success: true });
     }
 
-    const provTestMatch = /^\/api\/v1\/providers\/([^/]+)\/test$/.exec(path);
-    if (provTestMatch && method === "POST") {
-      const id = provTestMatch[1];
+    const provKeysCollectionMatch = /^\/api\/v1\/providers\/([^/]+)\/keys$/.exec(path);
+    if (provKeysCollectionMatch && method === "GET") {
+      const id = decodeURIComponent(provKeysCollectionMatch[1]);
+      const p = await db.prepare("SELECT id FROM providers WHERE id = ?").bind(id).first<{ id: string }>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+      const keys = await listProviderKeys(db, id);
+      return respond({ success: true, providerId: id, keys });
+    }
+
+    if (provKeysCollectionMatch && method === "POST") {
+      const id = decodeURIComponent(provKeysCollectionMatch[1]);
+      const p = await db.prepare("SELECT id, name, protocol FROM providers WHERE id = ?").bind(id).first<{ id: string; name: string; protocol: string }>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+      if (p.protocol === "cloudflare_ai") {
+        return respond({ success: false, error: "Cloudflare Workers AI از Binding محیط اجرایی استفاده می‌کند و نیازی به استخر کلید ندارد." }, 400);
+      }
+      const rawApiKey = String(body.apiKey || "").trim();
+      if (!rawApiKey) {
+        return respond({ success: false, error: "کلید API جدید الزامی است." }, 400);
+      }
+      try {
+        const created = await addProviderKey(db, env, {
+          providerId: id,
+          apiKey: rawApiKey,
+          label: typeof body.label === "string" ? body.label : undefined,
+          priorityOrder: typeof body.priorityOrder === "number" ? body.priorityOrder : undefined,
+          isEnabled: typeof body.isEnabled === "boolean" ? body.isEnabled : true,
+        });
+        await auditEvent(env, actorName, "provider_key_added", p.name, `${created.label} (${created.keyMask})`);
+        const keys = await listProviderKeys(db, id);
+        return respond({ success: true, key: created, keys }, 201);
+      } catch (err: any) {
+        return respond(
+          { success: false, error: redactSensitiveString(String(err?.message || "خطا در ذخیره کلید API")) },
+          400
+        );
+      }
+    }
+
+    const provKeyTestMatch = /^\/api\/v1\/providers\/([^/]+)\/keys\/([^/]+)\/test$/.exec(path);
+    if (provKeyTestMatch && method === "POST") {
+      const id = decodeURIComponent(provKeyTestMatch[1]);
+      const rawKeyId = decodeURIComponent(provKeyTestMatch[2]);
       const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
       if (!p) return respond({ success: false, error: "Provider not found" }, 404);
 
-      let apiKey = "";
-      if (p.encrypted_api_key && p.key_iv) {
-        try {
-          apiKey = await decryptSecret(p.encrypted_api_key, p.key_iv, env.ENCRYPTION_MASTER_KEY || "");
-        } catch {
-          apiKey = "";
-        }
+      if (rawKeyId === "__legacy_primary__") {
+        await ensureProviderKeysBackfilled(db, id);
       }
-      if (!apiKey && p.protocol === "cloudflare_ai" && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_API_TOKEN) {
-        apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
+
+      const resolved = await resolveOrderedKeysForExecution(db, env, {
+        providerId: id,
+        protocol: p.protocol,
+        fallbackEncryptedApiKey: p.encrypted_api_key,
+        fallbackKeyIv: p.key_iv,
+        fallbackKeyMask: p.key_mask,
+        specificKeyId: rawKeyId === "__legacy_primary__" ? null : rawKeyId,
+        includeCooling: true,
+      });
+
+      const targetKey = resolved.keys[0];
+      if (!targetKey) {
+        return respond(
+          {
+            success: false,
+            error: resolved.decryptErrors[0] || "کلید API مورد نظر یافت نشد یا قابل رمزگشایی نیست.",
+          },
+          resolved.decryptErrors.length > 0 ? 400 : 404
+        );
       }
+
       const adapter = (options?.adapterFactory || createProviderAdapter)({
         id: p.id,
         slug: p.slug,
         name: p.name,
         protocol: p.protocol,
         baseUrl: p.base_url,
-        apiKey,
+        apiKey: targetKey.apiKey,
         billingTier: p.billing_tier,
         workersAiBinding: env.AI,
       });
 
       const testRes = await adapter.testConnection(body.modelId);
+      if (testRes.ok) {
+        await recordKeySuccess(db, targetKey.keyId, { tested: true });
+        await clearProviderKeyRelatedBlocks(db, id);
+        await db
+          .prepare(
+            `UPDATE provider_health
+             SET status = 'healthy', cooldown_until = NULL, last_error_code = NULL, last_error_message = NULL, last_checked_at = datetime('now'), updated_at = datetime('now')
+             WHERE provider_id = ?`
+          )
+          .bind(id)
+          .run()
+          .catch(() => {});
+      } else {
+        await recordKeyFailure(db, {
+          keyId: targetKey.keyId,
+          category: testRes.category || "network_error",
+          httpStatus: testRes.httpStatus ?? null,
+          message: testRes.message,
+          retryAfterSeconds: null,
+          tested: true,
+        });
+      }
+
+      const keys = await listProviderKeys(db, id);
+      const testedKey = keys.find((k) => k.id === targetKey.keyId) || keys[0] || null;
+      return respond({
+        success: testRes.ok,
+        ...testRes,
+        keyId: targetKey.keyId,
+        keyLabel: targetKey.label,
+        keyMask: targetKey.keyMask,
+        key: testedKey,
+        keys,
+      });
+    }
+
+    const provKeyResetMatch = /^\/api\/v1\/providers\/([^/]+)\/keys\/([^/]+)\/reset$/.exec(path);
+    if (provKeyResetMatch && method === "POST") {
+      const id = decodeURIComponent(provKeyResetMatch[1]);
+      const keyId = decodeURIComponent(provKeyResetMatch[2]);
+      const p = await db.prepare("SELECT id FROM providers WHERE id = ?").bind(id).first<{ id: string }>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+
+      if (keyId === "__legacy_primary__") {
+        await ensureProviderKeysBackfilled(db, id);
+        await resetProviderKeysHealth(db, id);
+      } else {
+        await resetProviderKeysHealth(db, id, keyId);
+      }
+      await db
+        .prepare(
+          `UPDATE provider_health
+           SET status = CASE WHEN status IN ('rate_limited', 'quota_exhausted', 'credits_exhausted', 'auth_failed', 'cooldown') THEN 'unknown' ELSE status END,
+               cooldown_until = NULL,
+               consecutive_failures = 0,
+               updated_at = datetime('now')
+           WHERE provider_id = ?`
+        )
+        .bind(id)
+        .run()
+        .catch(() => {});
+
+      const keys = await listProviderKeys(db, id);
+      return respond({ success: true, keys });
+    }
+
+    const provKeyItemMatch = /^\/api\/v1\/providers\/([^/]+)\/keys\/([^/]+)$/.exec(path);
+    if (provKeyItemMatch && method === "PUT") {
+      const id = decodeURIComponent(provKeyItemMatch[1]);
+      const keyId = decodeURIComponent(provKeyItemMatch[2]);
+      const p = await db.prepare("SELECT id, name FROM providers WHERE id = ?").bind(id).first<{ id: string; name: string }>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+      try {
+        const updated = await updateProviderKey(db, env, {
+          providerId: id,
+          keyId,
+          label: typeof body.label === "string" ? body.label : undefined,
+          priorityOrder: typeof body.priorityOrder === "number" ? body.priorityOrder : undefined,
+          isEnabled: typeof body.isEnabled === "boolean" ? body.isEnabled : undefined,
+          apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+        });
+        if (!updated) return respond({ success: false, error: "API key not found" }, 404);
+        await auditEvent(env, actorName, "provider_key_updated", p.name, `${updated.label} (${updated.keyMask})`);
+        const keys = await listProviderKeys(db, id);
+        return respond({ success: true, key: updated, keys });
+      } catch (err: any) {
+        return respond(
+          { success: false, error: redactSensitiveString(String(err?.message || "خطا در بروزرسانی کلید")) },
+          400
+        );
+      }
+    }
+
+    if (provKeyItemMatch && method === "DELETE") {
+      const id = decodeURIComponent(provKeyItemMatch[1]);
+      const keyId = decodeURIComponent(provKeyItemMatch[2]);
+      const p = await db.prepare("SELECT id, name FROM providers WHERE id = ?").bind(id).first<{ id: string; name: string }>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+      const del = await deleteProviderKey(db, id, keyId);
+      if (!del.deleted) return respond({ success: false, error: "API key not found" }, 404);
+      await auditEvent(env, actorName, "provider_key_deleted", p.name, keyId);
+      const keys = await listProviderKeys(db, id);
+      return respond({ success: true, remainingCount: del.remainingCount, keys });
+    }
+
+    const provTestMatch = /^\/api\/v1\/providers\/([^/]+)\/test$/.exec(path);
+    if (provTestMatch && method === "POST") {
+      const id = provTestMatch[1];
+      const p = await db.prepare("SELECT * FROM providers WHERE id = ?").bind(id).first<Record<string, any>>();
+      if (!p) return respond({ success: false, error: "Provider not found" }, 404);
+
+      const resolved = await resolveOrderedKeysForExecution(db, env, {
+        providerId: id,
+        protocol: p.protocol,
+        fallbackEncryptedApiKey: p.encrypted_api_key,
+        fallbackKeyIv: p.key_iv,
+        fallbackKeyMask: p.key_mask,
+        includeCooling: true,
+      });
+
+      const executableKeys =
+        resolved.keys.length > 0
+          ? resolved.keys
+          : [
+              {
+                keyId: null,
+                isPersisted: false,
+                label: "کلید پیش‌فرض",
+                keyMask: String(p.key_mask || ""),
+                priorityOrder: 1,
+                apiKey: "",
+                healthStatus: "unknown",
+                cooldownUntil: null,
+              },
+            ];
+
+      let testRes: any = null;
+      let testedKey = executableKeys[0];
+
+      for (let idx = 0; idx < executableKeys.length; idx++) {
+        const k = executableKeys[idx];
+        testedKey = k;
+        const adapter = (options?.adapterFactory || createProviderAdapter)({
+          id: p.id,
+          slug: p.slug,
+          name: p.name,
+          protocol: p.protocol,
+          baseUrl: p.base_url,
+          apiKey: k.apiKey,
+          billingTier: p.billing_tier,
+          workersAiBinding: env.AI,
+        });
+        testRes = await adapter.testConnection(body.modelId);
+        if (testRes.ok) {
+          await recordKeySuccess(db, k.keyId, { tested: true });
+          break;
+        }
+        const cat = testRes.category || "network_error";
+        if (k.keyId) {
+          await recordKeyFailure(db, {
+            keyId: k.keyId,
+            category: cat,
+            httpStatus: testRes.httpStatus ?? null,
+            message: testRes.message || "Connection test failed",
+            retryAfterSeconds: null,
+            tested: true,
+          });
+        }
+        if (shouldRotateApiKeyOnError(cat) && idx + 1 < executableKeys.length) {
+          continue;
+        }
+        break;
+      }
+
       const nextHealthStatus = testRes.ok
         ? "healthy"
         : mapFailureToProviderHealthStatus(testRes.category || "network_error");
@@ -1129,14 +1456,19 @@ export async function handleWorkerRequest(
              status = excluded.status,
              last_error_code = excluded.last_error_code,
              last_error_message = excluded.last_error_message,
-             cooldown_until = CASE WHEN excluded.status = 'configuration_missing' THEN NULL ELSE provider_health.cooldown_until END,
+             cooldown_until = CASE WHEN excluded.status IN ('healthy', 'configuration_missing') THEN NULL ELSE provider_health.cooldown_until END,
              last_checked_at = datetime('now'),
              updated_at = datetime('now')`
         )
         .bind(id, nextHealthStatus, testRes.httpStatus ?? null, testRes.ok ? null : testRes.message)
         .run();
 
-      return respond({ success: testRes.ok, ...testRes });
+      return respond({
+        success: testRes.ok,
+        ...testRes,
+        testedKeyLabel: testedKey?.label || null,
+        testedKeyMask: testedKey?.keyMask || null,
+      });
     }
 
     const provRefreshMatch = /^\/api\/v1\/providers\/([^/]+)\/models\/refresh$/.exec(path);
@@ -3734,38 +4066,15 @@ export async function handleWorkerRequest(
         );
       }
 
-      let apiKey = "";
-      if (selectedCandidate.encryptedApiKey && selectedCandidate.keyIv) {
-        try {
-          apiKey = await decryptSecret(
-            selectedCandidate.encryptedApiKey,
-            selectedCandidate.keyIv,
-            env.ENCRYPTION_MASTER_KEY || ""
-          );
-        } catch {
-          apiKey = "";
-        }
-      }
-      if (
-        !apiKey &&
-        selectedCandidate.protocol === "cloudflare_ai" &&
-        env.CLOUDFLARE_ACCOUNT_ID &&
-        env.CLOUDFLARE_API_TOKEN
-      ) {
-        apiKey = `${env.CLOUDFLARE_ACCOUNT_ID.trim()}:${env.CLOUDFLARE_API_TOKEN.trim()}`;
-      }
-
-      const adapter = (options?.adapterFactory || createProviderAdapter)({
-        id: selectedCandidate.providerId,
-        slug: selectedCandidate.providerSlug,
-        name: selectedCandidate.providerName,
+      const resolvedKeys = await resolveOrderedKeysForExecution(db, env, {
+        providerId: selectedCandidate.providerId,
         protocol: selectedCandidate.protocol,
-        baseUrl: selectedCandidate.baseUrl,
-        apiKey,
-        billingTier: selectedCandidate.billingTier,
-        workersAiBinding: env.AI,
+        fallbackEncryptedApiKey: selectedCandidate.encryptedApiKey,
+        fallbackKeyIv: selectedCandidate.keyIv,
+        includeCooling: false,
       });
 
+      const executableKeys = resolvedKeys.keys;
       const testTopic =
         typeof body.topic === "string" && body.topic.trim().length > 4
           ? body.topic.trim()
@@ -3779,48 +4088,10 @@ export async function handleWorkerRequest(
       const effectiveIndex = matchedIdx >= 0 ? matchedIdx : candidateIndex;
       const hasNextCandidate = effectiveIndex + 1 < plan.candidates.length;
 
-      try {
-        const genRes = await adapter.generateText(selectedCandidate.modelId, {
-          systemPrompt:
-            "شما متخصص و مدرس برجسته دندانپزشکی ترمیمی هستید. فقط به زبان فارسی علمی، روان و کاربردی بنویسید و از زیاده‌گویی یا تولید آمار جعلی خودداری کنید.",
-          userPrompt: `درباره موضوع بالینی زیر یک بخش آموزشی کامل حدود ${requestedWords} کلمه در ۳ تا ۴ پاراگراف منسجم به زبان فارسی بنویسید. فقط متن فارسی بخش را بدون توضیحات اضافه ارائه دهید.\nموضوع: ${testTopic}`,
-          maxOutputTokens: 1600,
-          temperature: 0.4,
-          jsonMode: false,
-          timeoutMs: 30_000,
-          thinkingBudget: 0,
-        });
-
-        const durationMs = Math.max(1, Date.now() - startedAt);
-        const outputText = String(genRes.text || "").trim();
-        const generatedWords = countBenchmarkWords(outputText);
-        const lengthRatio = Number((generatedWords / requestedWords).toFixed(2));
-        const meetsThreshold80 = generatedWords >= minAcceptableWords;
-        const finishReason = genRes.finishReason ?? null;
-
-        return respond({
-          success: true,
-          modelName: selectedCandidate.displayName || selectedCandidate.modelId,
-          providerId: selectedCandidate.providerId,
-          providerName: selectedCandidate.providerName,
-          modelId: selectedCandidate.modelId,
-          requestedWords,
-          minAcceptableWords,
-          generatedWords,
-          lengthRatio,
-          meetsThreshold80,
-          durationMs,
-          finishReason,
-          outputText,
-          candidateIndex: effectiveIndex,
-          totalCandidates: plan.candidates.length,
-          hasNextCandidate,
-        });
-      } catch (err: any) {
-        const durationMs = Math.max(1, Date.now() - startedAt);
+      if (executableKeys.length === 0) {
         return respond({
           success: false,
-          error: redactSensitiveString(String(err?.message || "خطا در اجرای تست سریع نویسنده")),
+          error: resolvedKeys.decryptErrors[0] || "هیچ کلید API آماده‌ای برای این ارائه‌دهنده یافت نشد.",
           modelName: selectedCandidate.displayName || selectedCandidate.modelId,
           providerId: selectedCandidate.providerId,
           providerName: selectedCandidate.providerName,
@@ -3830,7 +4101,7 @@ export async function handleWorkerRequest(
           generatedWords: 0,
           lengthRatio: 0,
           meetsThreshold80: false,
-          durationMs,
+          durationMs: 1,
           finishReason: "error",
           outputText: "",
           candidateIndex: effectiveIndex,
@@ -3838,6 +4109,104 @@ export async function handleWorkerRequest(
           hasNextCandidate,
         });
       }
+
+      let lastErr: any = null;
+      for (let keyIdx = 0; keyIdx < executableKeys.length; keyIdx++) {
+        const activeKey = executableKeys[keyIdx];
+        const adapter = (options?.adapterFactory || createProviderAdapter)({
+          id: selectedCandidate.providerId,
+          slug: selectedCandidate.providerSlug,
+          name: selectedCandidate.providerName,
+          protocol: selectedCandidate.protocol,
+          baseUrl: selectedCandidate.baseUrl,
+          apiKey: activeKey.apiKey,
+          billingTier: selectedCandidate.billingTier,
+          workersAiBinding: env.AI,
+        });
+
+        try {
+          const genRes = await adapter.generateText(selectedCandidate.modelId, {
+            systemPrompt:
+              "شما متخصص و مدرس برجسته دندانپزشکی ترمیمی هستید. فقط به زبان فارسی علمی، روان و کاربردی بنویسید و از زیاده‌گویی یا تولید آمار جعلی خودداری کنید.",
+            userPrompt: `درباره موضوع بالینی زیر یک بخش آموزشی کامل حدود ${requestedWords} کلمه در ۳ تا ۴ پاراگراف منسجم به زبان فارسی بنویسید. فقط متن فارسی بخش را بدون توضیحات اضافه ارائه دهید.\nموضوع: ${testTopic}`,
+            maxOutputTokens: 1600,
+            temperature: 0.4,
+            jsonMode: false,
+            timeoutMs: 30_000,
+            thinkingBudget: 0,
+          });
+
+          await recordKeySuccess(db, activeKey.keyId);
+          const durationMs = Math.max(1, Date.now() - startedAt);
+          const outputText = String(genRes.text || "").trim();
+          const generatedWords = countBenchmarkWords(outputText);
+          const lengthRatio = Number((generatedWords / requestedWords).toFixed(2));
+          const meetsThreshold80 = generatedWords >= minAcceptableWords;
+          const finishReason = genRes.finishReason ?? null;
+
+          return respond({
+            success: true,
+            modelName: selectedCandidate.displayName || selectedCandidate.modelId,
+            providerId: selectedCandidate.providerId,
+            providerName: selectedCandidate.providerName,
+            modelId: selectedCandidate.modelId,
+            keyLabel: activeKey.label,
+            keyMask: activeKey.keyMask,
+            requestedWords,
+            minAcceptableWords,
+            generatedWords,
+            lengthRatio,
+            meetsThreshold80,
+            durationMs,
+            finishReason,
+            outputText,
+            candidateIndex: effectiveIndex,
+            totalCandidates: plan.candidates.length,
+            hasNextCandidate,
+          });
+        } catch (err: any) {
+          lastErr = err;
+          const classified =
+            err instanceof ProviderApiError
+              ? err.classified
+              : adapter.classifyError(null, String(err?.message || "Quick writer test failed"));
+          const cat = String(classified.category || "network_error");
+          if (activeKey.keyId && shouldRotateApiKeyOnError(cat)) {
+            await recordKeyFailure(db, {
+              keyId: activeKey.keyId,
+              category: cat,
+              httpStatus: classified.httpStatus ?? null,
+              message: String(classified.message || err?.message || "Quick writer test failed"),
+              retryAfterSeconds: classified.retryAfterSeconds ?? null,
+            });
+            if (keyIdx + 1 < executableKeys.length) {
+              continue;
+            }
+          }
+          break;
+        }
+      }
+
+      const durationMs = Math.max(1, Date.now() - startedAt);
+      return respond({
+        success: false,
+        error: redactSensitiveString(String(lastErr?.message || "خطا در اجرای تست سریع نویسنده")),
+        modelName: selectedCandidate.displayName || selectedCandidate.modelId,
+        providerId: selectedCandidate.providerId,
+        providerName: selectedCandidate.providerName,
+        modelId: selectedCandidate.modelId,
+        requestedWords,
+        minAcceptableWords,
+        generatedWords: 0,
+        lengthRatio: 0,
+        meetsThreshold80: false,
+        durationMs,
+        finishReason: "error",
+        outputText: "",
+        candidateIndex: effectiveIndex,
+        totalCandidates: plan.candidates.length,
+        hasNextCandidate,
+      });
     }
 
     // -----------------------------------------------------------------------

@@ -104,9 +104,9 @@ async function createSeeded0001To0003Db(): Promise<{
 }
 
 describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", () => {
-  it("1. All migrations 0001-0016 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
+  it("1. All migrations 0001-0017 parse cleanly and execute against raw SQLite with zero duplicate columns or FK errors", () => {
     const migrations = loadAllMigrations();
-    assert.equal(migrations.length, 16);
+    assert.equal(migrations.length, 17);
 
     const m0007Contract = parseMigrationContract(migrations[6].name, migrations[6].sql);
     assert.equal(
@@ -161,6 +161,11 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
     assert.equal(job.continuation_hop, 0);
     const auth = await db.prepare("SELECT encrypted_password FROM author_connections WHERE id = 'default'").first<any>();
     assert.equal(auth.encrypted_password, "enc-author-pw");
+    const backfilledKey = await db.prepare("SELECT provider_id, key_mask, priority_order, is_enabled FROM provider_api_keys WHERE provider_id = 'prov-1'").first<any>();
+    assert.equal(backfilledKey?.provider_id, "prov-1");
+    assert.equal(backfilledKey?.key_mask, "sk***");
+    assert.equal(backfilledKey?.priority_order, 1);
+    assert.equal(backfilledKey?.is_enabled, 1);
   });
 
   it("3. Production shape B (partial 0004-0006 present without d1_migrations rows): detects partially_applied, never blindly inserts d1_migrations, repairs only missing columns/tables", async () => {
@@ -291,7 +296,7 @@ describe("Cloudflare D1 Migration Preflight & Safe Production Reconciliation", (
       assert.equal(item.status, "unrecorded_fully_applied");
       assert.equal(item.remediationStatements.length, 0);
     }
-    for (const prefix of ["0007_", "0008_", "0009_", "0010_", "0011_", "0012_", "0013_", "0014_", "0015_", "0016_"]) {
+    for (const prefix of ["0007_", "0008_", "0009_", "0010_", "0011_", "0012_", "0013_", "0014_", "0015_", "0016_", "0017_"]) {
       const item = preflight.items.find((i) => i.name.startsWith(prefix))!;
       assert.equal(item.status, "pending_clean");
     }

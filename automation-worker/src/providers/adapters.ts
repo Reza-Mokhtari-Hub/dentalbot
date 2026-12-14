@@ -736,35 +736,105 @@ export class GeminiAdapter implements AIProviderAdapter {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const targetModel =
-        (modelId && models.find((m) => m.modelId === modelId)?.modelId) ||
-        models.find((m) => m.supportsTextOutput && !m.supportsEmbeddings)?.modelId ||
-        models.find((m) => !m.supportsEmbeddings)?.modelId ||
-        modelId;
-      if (!targetModel) {
+      const scoreGeminiProbe = (m: NormalizedModelInfo): number => {
+        const lower = m.modelId.toLowerCase();
+        if (m.supportsEmbeddings || m.supportsAudioOutput || m.supportsImageOutput || m.supportsTextOutput === false) {
+          return -1000;
+        }
+        let score = 0;
+        if (lower.includes("flash-lite")) score += 120;
+        else if (lower.includes("flash")) score += 100;
+        else if (lower.includes("pro")) score += 40;
+        if (lower.includes("gemini-2.5")) score += 50;
+        else if (lower.includes("gemini-3")) score += 45;
+        else if (lower.includes("gemini-2.0")) score += 35;
+        else if (lower.includes("gemini-4")) score += 30;
+        if (lower.includes("preview") || lower.includes("exp")) score -= 60;
+        if (lower.includes("gemma")) score -= 80;
+        return score;
+      };
+
+      const ranked = models
+        .filter((m) => !m.supportsEmbeddings && m.supportsTextOutput !== false)
+        .sort((a, b) => scoreGeminiProbe(b) - scoreGeminiProbe(a))
+        .map((m) => m.modelId);
+
+      const candidates: string[] = [];
+      if (modelId && modelId.trim()) candidates.push(modelId.trim());
+      for (const mId of ranked) {
+        if (!candidates.includes(mId)) candidates.push(mId);
+      }
+      if (candidates.length === 0) {
+        const fallback = models.find((m) => !m.supportsEmbeddings)?.modelId;
+        if (fallback) candidates.push(fallback);
+      }
+
+      if (candidates.length === 0) {
         return {
           ok: true,
           latencyMs: Date.now() - start,
+          httpStatus: 200,
           message: "Authenticated, but no generative models discovered",
         };
       }
-      const out = await this.generateText(targetModel, {
-        systemPrompt: "Respond briefly.",
-        userPrompt: "Reply with OK.",
-        maxOutputTokens: 16,
-        timeoutMs: 15000,
-      });
-      return {
-        ok: Boolean(out.text),
-        latencyMs: Date.now() - start,
-        message: `Connected cleanly (${models.length} models discovered)`,
-        sampleModel: targetModel,
-      };
-    } catch (err: any) {
+
+      const maxProbes = Math.min(4, candidates.length);
+      let lastErr: ClassifiedProviderError | null = null;
+      for (let i = 0; i < maxProbes; i++) {
+        const candidateModel = candidates[i];
+        try {
+          const out = await this.generateText(candidateModel, {
+            systemPrompt: "Respond briefly.",
+            userPrompt: "Reply with OK.",
+            maxOutputTokens: 16,
+            timeoutMs: 12000,
+            thinkingBudget: 0,
+          });
+          return {
+            ok: Boolean(out.text),
+            latencyMs: Date.now() - start,
+            httpStatus: 200,
+            message: `Connected cleanly (${models.length} models discovered, tested: ${candidateModel})`,
+            sampleModel: candidateModel,
+          };
+        } catch (err: any) {
+          const classified =
+            err instanceof ProviderApiError
+              ? err.classified
+              : this.classifyError(null, String(err?.message || "Connection test failed"));
+          lastErr = classified;
+          const abortAcrossModels =
+            classified.category === "auth_invalid" ||
+            classified.category === "credits_exhausted" ||
+            classified.category === "configuration_missing" ||
+            ((classified.category === "daily_quota" ||
+              classified.category === "monthly_quota" ||
+              classified.category === "quota_exhausted") &&
+              classified.quotaScope === "provider");
+          if (abortAcrossModels) {
+            break;
+          }
+        }
+      }
+
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err?.message || "Connection test failed",
+        category: lastErr?.category || "network_error",
+        httpStatus: lastErr?.httpStatus ?? null,
+        message: lastErr?.message || "Connection test failed",
+      };
+    } catch (err: any) {
+      const classified =
+        err instanceof ProviderApiError
+          ? err.classified
+          : this.classifyError(null, String(err?.message || "Connection test failed"));
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        category: classified.category,
+        httpStatus: classified.httpStatus,
+        message: classified.message || err?.message || "Connection test failed",
       };
     }
   }
@@ -1153,32 +1223,80 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const chosen =
-        modelId ||
-        models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
-        models.find((m) => m.supportsTextOutput !== false && !m.supportsEmbeddings)?.modelId ||
-        models.find((m) => !m.supportsEmbeddings && m.isFreeTier !== false)?.modelId ||
-        models[0]?.modelId;
-      if (!chosen) {
-        return { ok: true, latencyMs: Date.now() - start, message: "Authenticated, but model catalog returned empty list" };
+      const candidates: string[] = [];
+      if (modelId && modelId.trim()) candidates.push(modelId.trim());
+      for (const m of models) {
+        if (m.supportsTextOutput !== false && !m.supportsEmbeddings && m.isFreeTier !== false && !candidates.includes(m.modelId)) {
+          candidates.push(m.modelId);
+        }
       }
-      const res = await this.generateText(chosen, {
-        systemPrompt: "Respond briefly.",
-        userPrompt: "Reply with OK.",
-        maxOutputTokens: 16,
-        timeoutMs: 15000,
-      });
-      return {
-        ok: Boolean(res.text),
-        latencyMs: Date.now() - start,
-        message: `Connected (${models.length} models discovered)`,
-        sampleModel: chosen,
-      };
-    } catch (err: any) {
+      for (const m of models) {
+        if (m.supportsTextOutput !== false && !m.supportsEmbeddings && !candidates.includes(m.modelId)) {
+          candidates.push(m.modelId);
+        }
+      }
+      for (const m of models) {
+        if (!m.supportsEmbeddings && !candidates.includes(m.modelId)) {
+          candidates.push(m.modelId);
+        }
+      }
+
+      if (candidates.length === 0) {
+        return { ok: true, latencyMs: Date.now() - start, httpStatus: 200, message: "Authenticated, but model catalog returned empty list" };
+      }
+
+      const maxProbes = Math.min(3, candidates.length);
+      let lastErr: ClassifiedProviderError | null = null;
+      for (let i = 0; i < maxProbes; i++) {
+        const chosen = candidates[i];
+        try {
+          const res = await this.generateText(chosen, {
+            systemPrompt: "Respond briefly.",
+            userPrompt: "Reply with OK.",
+            maxOutputTokens: 16,
+            timeoutMs: 15000,
+          });
+          return {
+            ok: Boolean(res.text),
+            latencyMs: Date.now() - start,
+            httpStatus: 200,
+            message: `Connected (${models.length} models discovered, tested: ${chosen})`,
+            sampleModel: chosen,
+          };
+        } catch (err: any) {
+          const classified =
+            err instanceof ProviderApiError
+              ? err.classified
+              : this.classifyError(null, String(err?.message || "Connection test failed"));
+          lastErr = classified;
+          if (
+            classified.category === "auth_invalid" ||
+            classified.category === "credits_exhausted" ||
+            classified.category === "configuration_missing"
+          ) {
+            break;
+          }
+        }
+      }
+
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err?.message || "Connection test failed",
+        category: lastErr?.category || "network_error",
+        httpStatus: lastErr?.httpStatus ?? null,
+        message: lastErr?.message || "Connection test failed",
+      };
+    } catch (err: any) {
+      const classified =
+        err instanceof ProviderApiError
+          ? err.classified
+          : this.classifyError(null, String(err?.message || "Connection test failed"));
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        category: classified.category,
+        httpStatus: classified.httpStatus,
+        message: classified.message || err?.message || "Connection test failed",
       };
     }
   }
@@ -1481,27 +1599,67 @@ export class AnthropicAdapter implements AIProviderAdapter {
     const start = Date.now();
     try {
       const models = await this.listModels();
-      const target = modelId || models[0]?.modelId;
-      if (!target) {
-        return { ok: true, latencyMs: Date.now() - start, message: "Authenticated, but no Anthropic models discovered" };
+      const candidates: string[] = [];
+      if (modelId && modelId.trim()) candidates.push(modelId.trim());
+      for (const m of models) {
+        if (!candidates.includes(m.modelId)) candidates.push(m.modelId);
       }
-      const res = await this.generateText(target, {
-        systemPrompt: "Respond briefly.",
-        userPrompt: "Reply with OK.",
-        maxOutputTokens: 16,
-        timeoutMs: 15000,
-      });
-      return {
-        ok: Boolean(res.text),
-        latencyMs: Date.now() - start,
-        message: `Connected (${models.length} Anthropic models discovered)`,
-        sampleModel: target,
-      };
-    } catch (err: any) {
+      if (candidates.length === 0) {
+        return { ok: true, latencyMs: Date.now() - start, httpStatus: 200, message: "Authenticated, but no Anthropic models discovered" };
+      }
+
+      const maxProbes = Math.min(3, candidates.length);
+      let lastErr: ClassifiedProviderError | null = null;
+      for (let i = 0; i < maxProbes; i++) {
+        const target = candidates[i];
+        try {
+          const res = await this.generateText(target, {
+            systemPrompt: "Respond briefly.",
+            userPrompt: "Reply with OK.",
+            maxOutputTokens: 16,
+            timeoutMs: 15000,
+          });
+          return {
+            ok: Boolean(res.text),
+            latencyMs: Date.now() - start,
+            httpStatus: 200,
+            message: `Connected (${models.length} Anthropic models discovered, tested: ${target})`,
+            sampleModel: target,
+          };
+        } catch (err: any) {
+          const classified =
+            err instanceof ProviderApiError
+              ? err.classified
+              : this.classifyError(null, String(err?.message || "Connection test failed"));
+          lastErr = classified;
+          if (
+            classified.category === "auth_invalid" ||
+            classified.category === "credits_exhausted" ||
+            classified.category === "configuration_missing"
+          ) {
+            break;
+          }
+        }
+      }
+
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: err?.message || "Connection test failed",
+        category: lastErr?.category || "network_error",
+        httpStatus: lastErr?.httpStatus ?? null,
+        message: lastErr?.message || "Connection test failed",
+      };
+    } catch (err: any) {
+      const classified =
+        err instanceof ProviderApiError
+          ? err.classified
+          : this.classifyError(null, String(err?.message || "Connection test failed"));
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        category: classified.category,
+        httpStatus: classified.httpStatus,
+        message: classified.message || err?.message || "Connection test failed",
       };
     }
   }

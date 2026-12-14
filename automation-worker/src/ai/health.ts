@@ -784,6 +784,23 @@ export async function resetProviderAndModelHealth(db: D1DatabaseLike, providerId
       .bind(providerId)
       .run();
   }
+
+  if (await hasTable(db, "provider_api_keys")) {
+    await db
+      .prepare(
+        `UPDATE provider_api_keys
+         SET health_status = 'unknown',
+             cooldown_until = NULL,
+             consecutive_failures = 0,
+             last_error_code = NULL,
+             last_error_category = NULL,
+             last_error_message = NULL,
+             updated_at = datetime('now')
+         WHERE provider_id = ?`
+      )
+      .bind(providerId)
+      .run();
+  }
 }
 
 /**
