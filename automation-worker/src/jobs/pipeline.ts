@@ -34,6 +34,7 @@ import {
   DEFAULT_MIN_WORD_COUNT_STANDARD,
   MIN_WORD_COUNT_RATIO,
   analyzeSectionSpecificityAndGenericity,
+  detectGarbledPersianDentalTerms,
   evaluateArticleQuality,
   getDepthProfile,
   scoreTopicSpecificity,
@@ -3510,15 +3511,17 @@ export async function runArticleJobPipeline(params: {
 
     if (!outline) {
       await markStepRunning(db, caps, jobId, currentStep, "outlining", execCtx);
+      const perSectionTargetHint = Math.max(260, Math.round(effectiveTargetWords / Math.max(1, recommendedSections)));
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "article_outlining",
         articleInstructions: job.additional_instructions || undefined,
         taskInstructions:
-          `Design a comprehensive, deeply practical Persian (fa-IR) dental article outline targeting ${recommendedSections} (between 4 and 9) substantive H2 sections aligned with depth "${contentDepth}". ` +
-          "Each section MUST define subheadings, mustInclude (non-negotiable clinical details, criteria, parameters, or procedural checkpoints), subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete parameters, diagnostic criteria, material/technique differences, steps, chairside tips, common mistakes, or a clearly-labelled hypothetical clinical scenario), targetWordCount (~250-450), and referenceIndices (1-based indices into the verified references). " +
-          "ALSO define 2 to 3 reserve sections in `extraSections` (using the exact same schema) covering complementary clinical protocols, troubleshooting, or edge-case comparisons so the pipeline can seamlessly append them if total word count falls below depth minimum. " +
-          "Include an html comparison table section, a hypothetical clinical scenario ('سناریوی بالینی فرضی (آموزشی)'), an evidence limitations note, and keyTakeaways. " +
+          `Design a comprehensive, textbook-grade practical Persian (fa-IR) dental article outline targeting ${recommendedSections} (between 4 and 10) substantive H2 sections aligned with depth "${contentDepth}" and total target ${effectiveTargetWords} words (~${perSectionTargetHint} words per H2). ` +
+          `Each section MUST define 2-3 analytical subheadings (H3), mustInclude (non-negotiable clinical parameters, mechanisms, diagnostic thresholds, or procedural checkpoints), subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete steps, chairside pearls, etiology/classification, material/technique trade-offs, common errors, or a clearly-labelled hypothetical clinical scenario), targetWordCount (at least ${perSectionTargetHint} so sum >= ${effectiveTargetWords}), and referenceIndices (1-based indices into verified references). ` +
+          "ALSO define 2 to 3 reserve sections in `extraSections` (using the exact same schema) covering complementary clinical protocols, troubleshooting, or differential comparisons so the pipeline can append them if word count falls short. " +
+          "Include an html comparison table / decision matrix section, a hypothetical clinical scenario ('سناریوی بالینی فرضی (آموزشی)'), an evidence limitations note, and keyTakeaways. " +
+          "Use ONLY standard Persian dental orthography (never phonetic corruptions). " +
           "Return ONLY JSON: { title, learningObjectives: string[], sections: [{ heading, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, referenceIndices: number[] }], extraSections: [{ heading, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, referenceIndices: number[] }], includeTableOrChecklist: boolean, includeHypotheticalScenario: boolean, keyTakeaways: string[] }.",
       });
       const refsIndexSummary = researchResult.references
@@ -3540,7 +3543,7 @@ export async function runArticleJobPipeline(params: {
           systemPrompt: sysPrompt,
           userPrompt:
             `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth} (recommended ${recommendedSections} H2 sections)\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}`,
-          maxOutputTokens: 3800,
+          maxOutputTokens: 4200,
         },
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
@@ -3548,11 +3551,54 @@ export async function runArticleJobPipeline(params: {
         throw new Error("Outlining stage returned empty outline payload");
       }
       const rawOutline = res.output;
-      const rawExtraSections = Array.isArray(rawOutline.extraSections) ? rawOutline.extraSections : [];
-      const computedPackets = buildSectionEvidencePackets(rawOutline.sections || [], researchResult.references);
+      let normalizedSections = Array.isArray(rawOutline.sections) ? [...rawOutline.sections] : [];
+      if (normalizedSections.length > 0) {
+        const currentTargetSum = normalizedSections.reduce(
+          (sum, s) => sum + Math.max(0, Number(s?.targetWordCount || 0)),
+          0
+        );
+        if (currentTargetSum < effectiveTargetWords) {
+          const perSecMin = Math.max(
+            260,
+            Math.round(effectiveTargetWords / Math.max(1, normalizedSections.length))
+          );
+          normalizedSections = normalizedSections.map((s) => ({
+            ...s,
+            targetWordCount: Math.max(perSecMin, Number(s?.targetWordCount || 0)),
+          }));
+        }
+      }
+      let rawExtraSections = Array.isArray(rawOutline.extraSections) ? rawOutline.extraSections : [];
+      if (rawExtraSections.length === 0 && normalizedSections.length > 0 && contentDepth !== "short") {
+        const allRefIdx = researchResult.references.map((_, i) => i + 1).slice(0, 4);
+        rawExtraSections = [
+          {
+            heading: `ماتریس تصمیم‌گیری بالینی و تشخیص افتراقی در ${topicResult.subcategory || topicResult.title}`,
+            subheadings: ["مقایسه سناریوهای درمان", "موارد منع مصرف و احتیاط‌ها"],
+            keyPoints: ["تصمیم‌گیری بر پایه شواهد", "ارزیابی ریسک بیمار"],
+            mustInclude: ["معیارهای انتخاب درمان", "جدول مقایسه بالینی"],
+            subQuestions: ["در چه بیمارانی رویکرد محافظه‌کارانه ارجح است؟"],
+            requiredSpecifics: ["چک‌لیست پیش‌ازدرمان", "جدول تصمیم‌گیری"],
+            targetWordCount: perSectionTargetHint,
+            referenceIndices: allRefIdx,
+          },
+          {
+            heading: "مدیریت عوارض احتمالی و پروتکل پیگیری بلندمدت",
+            subheadings: ["علائم هشدار پس از درمان", "زمان‌بندی ویزیت‌های پایش"],
+            keyPoints: ["پیشگیری از شکست درمان", "آموزش مراقبت‌های بیمار"],
+            mustInclude: ["گام‌های رفع عارضه", "فواصل پایش بالینی و رادیوگرافیک"],
+            subQuestions: ["اولین اقدام در مواجهه با شکست بالینی چیست؟"],
+            requiredSpecifics: ["پروتکل مرحله‌ای مدیریت عارضه"],
+            targetWordCount: perSectionTargetHint,
+            referenceIndices: allRefIdx,
+          },
+        ];
+      }
+      const computedPackets = buildSectionEvidencePackets(normalizedSections, researchResult.references);
       const reservePackets = buildSectionEvidencePackets(rawExtraSections, researchResult.references);
       outline = {
         ...rawOutline,
+        sections: normalizedSections,
         extraSections: rawExtraSections,
         sectionEvidencePackets: computedPackets,
         reserveSectionEvidencePackets: reservePackets,
@@ -3788,11 +3834,12 @@ export async function runArticleJobPipeline(params: {
           taskType: "article_writing",
           articleInstructions: job.additional_instructions || undefined,
           taskInstructions:
-            `${roleLabel} in fluent Persian (fa-IR) Markdown ONLY (do NOT wrap in JSON) for the dental education article "${resolvedOutline.title || topicResult.title}". ` +
+            `${roleLabel} in rich, textbook-grade fluent Persian (fa-IR) Markdown ONLY (do NOT wrap in JSON) for the dental education article "${resolvedOutline.title || topicResult.title}". ` +
             (isFirstSection
-              ? `Start with an engaging clinical hook paragraph (1-2 sharp paragraphs introducing the chairside dilemma without clichéd openings like 'در دنیای امروز'), followed immediately by "## ${sec.heading}" and full clinical prose. `
+              ? `Start with an engaging clinical hook paragraph (1-2 sharp paragraphs introducing the chairside dilemma without clichéd openings like 'در دنیای امروز'), followed immediately by "## ${sec.heading}" and deep analytical clinical prose. `
               : `Do NOT write a general article introduction and do NOT repeat concepts covered in the rolling summary. Start directly with "## ${sec.heading}". `) +
-            `Target length for THIS section: ~${secRequestedWords} Persian words (1.3x target). حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف بنویسید. Use clean Markdown: ## heading, ### subheadings, bullet (-) or numbered (1.) clinical steps, > clinical pearls, and a Markdown table (| col | col |) or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
+            `Target length for THIS section: ~${secRequestedWords} Persian words (1.3x target). حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف بنویسید. Do NOT write superficial summaries—break the section into 2-3 clear "###" subsections covering mechanisms/biomechanics, exact clinical reasoning, bullet (-) or numbered (1.) chairside protocols, > clinical pearls, and a Markdown table (| col | col |) or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
+            `STRICT ORTHOGRAPHY: Use canonical Persian dental terms with bilingual English equivalents in parentheses on first mention (e.g., «تیپینگ (Tipping)», «تورک (Torque)», «باکولینگوال (Buccolingual)», «آلوئولار (Alveolar)», «کشیدن دندان (Extraction)»); NEVER emit garbled phonetic spellings («اگزکتراکت»، «بوکولیگوال»، «آوئیولار»، «تپینگ» به‌جای تیپینگ، «مزیوستیر»). ` +
             (job.enable_images
               ? `Optionally insert at most 1 inline clinical image placeholder line as [IMAGE_SLOT: query="specific English dental procedure photo" alt="توضیح فارسی" caption="کپشن علمی کوتاه"] (never use generic words like 'dentist' or 'smiling'). `
               : "") +
@@ -3807,7 +3854,7 @@ export async function runArticleJobPipeline(params: {
           structured: false,
           adapterFactory,
           sleepMs: params.sleepMs,
-          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 38_000),
+          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 42_000),
           heartbeatIntervalMs,
           onProgress: hooks.onProgress,
           shouldAbort: hooks.shouldAbort,
@@ -3822,7 +3869,7 @@ export async function runArticleJobPipeline(params: {
               `Target Section Word Count (acceptance min 80%=${secMinAcceptWords}): ${secTargetWords} | Requested Length (1.3x): حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف\n` +
               `Conflicting Evidence Note: ${researchResult.conflictSummary || "None"}\n` +
               `Verified Section Evidence Table & Abstracts (ONLY cite from provided reference numbers):\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(evidenceText, 12000)}\n</UNTRUSTED_RESEARCH_DATA>`,
-            maxOutputTokens: outlineSections.length > 1 ? 3200 : 4800,
+            maxOutputTokens: outlineSections.length > 1 && contentDepth === "short" ? 3200 : 4800,
           },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
@@ -3915,7 +3962,7 @@ export async function runArticleJobPipeline(params: {
                   `Missing Details Checklist (mustInclude / specifics):\n${checklistStr}\n\n` +
                   `Current Section Blocks:\n${JSON.stringify(currentBlocks)}\n\n` +
                   `Section Evidence Table:\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(evidenceText, 8000)}\n</UNTRUSTED_RESEARCH_DATA>`,
-                maxOutputTokens: 3600,
+                maxOutputTokens: 4800,
               },
             });
             let candidateBlocks: DentalfyBlock[] | null = null;
@@ -4195,7 +4242,7 @@ export async function runArticleJobPipeline(params: {
               db,
               taskType: "faq_generation",
               taskInstructions:
-                "Generate 4 practical clinical FAQs in Persian answering real questions dentists or advanced students ask about this topic, strictly grounded in the retrieved references (no invented numbers or claims). Return ONLY JSON: { faqs: [{ question: string, answer: string }] }.",
+                "Generate 6 to 8 deep practical clinical FAQs in Persian answering real chairside diagnostic and decision-making questions dentists or advanced students ask about this topic (3-5 analytical sentences per answer), strictly grounded in the retrieved references (no invented numbers or claims) and using clean standard Persian dental orthography. Return ONLY JSON: { faqs: [{ question: string, answer: string }] }.",
             });
             const faqHooks = makeStageAiHooks(currentStep);
             const faqRes = await executeWithFailover<{
@@ -4207,14 +4254,14 @@ export async function runArticleJobPipeline(params: {
               structured: true,
               adapterFactory,
               sleepMs: params.sleepMs,
-              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 25_000),
+              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 28_000),
               heartbeatIntervalMs,
               onProgress: faqHooks.onProgress,
               shouldAbort: faqHooks.shouldAbort,
               request: {
                 systemPrompt: faqSysPrompt,
                 userPrompt: `Article Title: ${cp.title || resolvedOutline.title || topicResult.title}\nKey Takeaways: ${JSON.stringify(resolvedOutline.keyTakeaways || [])}\nVerified References:\n${refsFallbackList}`,
-                maxOutputTokens: 1800,
+                maxOutputTokens: 2800,
               },
             });
             if (Array.isArray(faqRes?.output?.faqs) && faqRes.output.faqs.length > 0) {
@@ -4445,9 +4492,9 @@ export async function runArticleJobPipeline(params: {
         db,
         taskType: "medical_evidence_review",
         taskInstructions:
-          `Critically review ONE individual section of a Persian dental draft against its verified section evidence packet, clinical safety rules, specificity/depth, and target audience (${targetAudienceLabel}). ` +
+          `Critically review ONE individual section of a Persian dental draft against its verified section evidence packet, clinical safety rules, specificity/depth, standard Persian dental orthography, and target audience (${targetAudienceLabel}). ` +
           "SCORING SCALE RULE: Every score in rubricScores MUST be an INTEGER on a 0-100 percentage scale (0 = unusable, 50 = minimum acceptable, 75 = solid clinical standard, 90+ = exemplary). " +
-          "TERMINOLOGY & SEVERITY RULE: Recognize accepted Persian dental equivalents (e.g., 'تحلیل ریشه' and 'رزورپشن ریشه', 'پالپیت', 'پریودنتیت'). " +
+          "DEPTH & ORTHOGRAPHY RULE: Heavily penalize completeness & practicalUsefulness if the section is a brief summary (< 220 words for deep articles) lacking concrete mechanisms/steps. Strictly flag any garbled phonetic Persian transliterations (e.g., «اگزکتراکت»، «تپینگ» به‌جای تیپینگ، «بوکولیگوال»، «آوئیولار»، «مزیوستیر») inside persianIssues and set needsRevision = true. Recognize accepted Persian dental equivalents (e.g., 'تحلیل ریشه' and 'رزورپشن ریشه', 'پالپیت', 'پریودنتیت'). " +
           "Evaluate clinical specificity ('genericityScore' 0-100) and flag vague/generic phrasing or unsupported claims inside THIS section only. " +
           "Return ONLY JSON: { needsRevision: boolean, criticalFailures: string[], unsupportedClaims: string[], moderateIssues: string[], minorImprovements: string[], issues: string[], persianIssues: string[], seoIssues: string[], genericityScore?: number, genericityIssues?: string[], rubricScores: { scientificAccuracy, practicalUsefulness, originality, completeness, educationalClarity, logicalStructure, persianQuality, seoQuality }, summary: string }.",
       });
@@ -4630,11 +4677,15 @@ export async function runArticleJobPipeline(params: {
       const draftGenDiag = analyzeSectionSpecificityAndGenericity(draftArticle!.blocks || [], {
         minWordsPerH2: caps.hasLongArticleCols ? 110 : 40,
       });
+      const draftGarbledHits = detectGarbledPersianDentalTerms(
+        (draftArticle!.blocks || []).map(extractBlockPlainText).join(" ")
+      );
       const hasDeterministicGenericityIssues =
         caps.hasLongArticleCols &&
         (draftGenDiag.failingSectionHeadings.length > 0 ||
           draftGenDiag.bannedFillerHits.length > 0 ||
-          draftGenDiag.repeatedParagraphsCount > 0);
+          draftGenDiag.repeatedParagraphsCount > 0 ||
+          draftGarbledHits.length > 0);
       const hasAnyReviewFeedback =
         Boolean(resolvedReviewReport.needsRevision) ||
         (Array.isArray(resolvedReviewReport.issues) && resolvedReviewReport.issues.length > 0) ||
@@ -4643,6 +4694,7 @@ export async function runArticleJobPipeline(params: {
         (Array.isArray(resolvedReviewReport.minorImprovements) && resolvedReviewReport.minorImprovements.length > 0) ||
         (Array.isArray(resolvedReviewReport.genericityIssues) && resolvedReviewReport.genericityIssues.length > 0) ||
         (Array.isArray(resolvedReviewReport.failingSectionHeadings) && resolvedReviewReport.failingSectionHeadings.length > 0) ||
+        draftGarbledHits.length > 0 ||
         hasDeterministicGenericityIssues;
 
       const revisionInputCheckpoint = {
@@ -4718,11 +4770,18 @@ export async function runArticleJobPipeline(params: {
                   ...(resolvedReviewReport.moderateIssues || []),
                   ...(resolvedReviewReport.genericityIssues || []),
                 ];
+            const secGarbledHits = detectGarbledPersianDentalTerms(
+              targetSec.blocks.map(extractBlockPlainText).join(" ")
+            );
+            const mergedPersianIssues = [
+              ...(specificReview?.persianIssues || resolvedReviewReport.persianIssues || []),
+              ...secGarbledHits.map((g) => `واژه مخدوش «${g.matched}» باید به «${g.replacement}» اصلاح شود`),
+            ];
             const sysPrompt = await composeLayeredSystemPrompt({
               db,
               taskType: "article_editing",
               taskInstructions:
-                `Revise ONLY this single Persian dental H2 section ("${targetSec.heading}") to fix reviewer/specificity issues, eliminate generic filler openers, remove duplicated paragraphs, clarify specialized dental terms on first mention, and enrich concrete chairside clinical detail strictly grounded in verified references. Keep the H2 heading intact. Return JSON with title and blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
+                `Revise ONLY this single Persian dental H2 section ("${targetSec.heading}") to fix reviewer/specificity issues, eliminate generic filler openers, fix any garbled Persian terminology/orthography, clarify specialized dental terms on first mention, and enrich concrete chairside clinical detail strictly grounded in verified references WITHOUT shortening or summarizing existing valid content. Keep the H2 heading intact. Return JSON with title and blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
             });
             const hooks = makeStageAiHooks(currentStep);
             const revRes = await executeWithFailover<ArticleDraftPayload>({
@@ -4742,13 +4801,14 @@ export async function runArticleJobPipeline(params: {
                   `Article Title: ${draftArticle!.title}\n` +
                   `Target Audience: ${String(job.target_audience || "دندانپزشکان و دانشجویان دندانپزشکی")}\n` +
                   `Section Heading: ${targetSec.heading}\n` +
+                  `Original Section Word Count (DO NOT shrink below 85%): ${targetSec.wordCount}\n` +
                   `Original Section Blocks: ${JSON.stringify(targetSec.blocks)}\n` +
                   `Reviewer Issues: ${JSON.stringify(secIssues)}\n` +
                   `Unsupported Claims: ${JSON.stringify(specificReview?.unsupportedClaims || resolvedReviewReport.unsupportedClaims || [])}\n` +
-                  `Persian Issues: ${JSON.stringify(specificReview?.persianIssues || resolvedReviewReport.persianIssues || [])}\n` +
+                  `Persian Issues: ${JSON.stringify(mergedPersianIssues)}\n` +
                   `Banned Filler Hits: ${JSON.stringify(draftGenDiag.bannedFillerHits)}\n` +
                   `Verified Section Evidence:\n<UNTRUSTED_RESEARCH_DATA>\n${sanitizeUntrustedResearchText(secPacket?.formattedEvidence || "", 8000)}\n</UNTRUSTED_RESEARCH_DATA>`,
-                maxOutputTokens: 2500,
+                maxOutputTokens: 4200,
               },
             });
             if (revRes?.output?.blocks) {
@@ -4757,17 +4817,32 @@ export async function runArticleJobPipeline(params: {
                 allowImageSlots: Boolean(job.enable_images),
               });
               if (normSecRev.ok) {
-                modelsUsed.add(`${revRes.providerName}:${revRes.modelId}`);
-                lastProv = revRes.providerId;
-                lastModel = revRes.modelId;
-                totalRevLatency += Number(revRes.raw.latencyMs || 0);
-                updatedSections[secIdx].blocks = normalizeSectionHeadingBlocks(
+                const candidateSecBlocks = normalizeSectionHeadingBlocks(
                   normSecRev.blocks,
                   targetSec.heading,
                   secIdx,
                   false
                 ).sectionBlocks;
-                wasRevisedAfterReview = true;
+                const revisedSecWords = countWordsInBlocks(candidateSecBlocks);
+                const hasUnsupportedRemoval =
+                  (specificReview?.unsupportedClaims?.length || 0) > 0 ||
+                  (resolvedReviewReport.unsupportedClaims?.length || 0) > 0;
+                if (hasUnsupportedRemoval || targetSec.wordCount < 60 || revisedSecWords >= Math.round(targetSec.wordCount * 0.85)) {
+                  modelsUsed.add(`${revRes.providerName}:${revRes.modelId}`);
+                  lastProv = revRes.providerId;
+                  lastModel = revRes.modelId;
+                  totalRevLatency += Number(revRes.raw.latencyMs || 0);
+                  updatedSections[secIdx].blocks = candidateSecBlocks;
+                  wasRevisedAfterReview = true;
+                } else {
+                  await logJob(
+                    db,
+                    jobId,
+                    "warn",
+                    "revision",
+                    `Rejected shrinking Stage 7 revision for section "${targetSec.heading}" (${targetSec.wordCount} -> ${revisedSecWords} words)`
+                  );
+                }
               }
             }
           }
@@ -4837,11 +4912,25 @@ export async function runArticleJobPipeline(params: {
           if (!normalizedRevision.ok) {
             throw new DentalfyContentValidationError(normalizedRevision.errors);
           }
-          revisedArticle = {
-            ...res.output,
-            blocks: normalizedRevision.blocks,
-          };
-          wasRevisedAfterReview = true;
+          const origWords = countWordsInBlocks(draftArticle!.blocks || []);
+          const revWords = countWordsInBlocks(normalizedRevision.blocks);
+          const hasUnsupportedRemoval = (resolvedReviewReport.unsupportedClaims?.length || 0) > 0;
+          if (!hasUnsupportedRemoval && origWords >= 150 && revWords < Math.round(origWords * 0.8)) {
+            const normFallback = normalizeAndValidateDentalfyContent(draftArticle!.blocks || [], {
+              allowEmpty: false,
+              allowImageSlots: Boolean(job.enable_images),
+            });
+            revisedArticle = {
+              ...draftArticle!,
+              blocks: normFallback.ok ? normFallback.blocks : normalizedRevision.blocks,
+            };
+          } else {
+            revisedArticle = {
+              ...res.output,
+              blocks: normalizedRevision.blocks,
+            };
+            wasRevisedAfterReview = true;
+          }
           const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_revision", async () => {
             return await markStepCompleted(db, caps, jobId, currentStep, revisedArticle, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
           });
@@ -5142,7 +5231,9 @@ export async function runArticleJobPipeline(params: {
         qualityAudit.unverifiedReferencesCount === 0 &&
         qualityAudit.persianRatio >= 0.35 &&
         qualityAudit.wordCount >= (caps.hasLongArticleCols ? 120 : Math.min(250, effectiveMinWords)) &&
-        qualityAudit.overallScore >= Math.max(30, qualityAudit.thresholdUsed - 32) &&
+        (hasLengthOrThinFailure()
+          ? qualityAudit.overallScore >= 25
+          : qualityAudit.overallScore >= Math.max(30, qualityAudit.thresholdUsed - 32)) &&
         currentRevisionAttempts < maxRecoveryPasses
       ) {
         try {
@@ -5162,7 +5253,9 @@ export async function runArticleJobPipeline(params: {
 
               if (parsedFinalSections.sections.length >= 2) {
                 const thinSet = new Set(
-                  (qualityAudit.genericityDiagnostics?.thinSections || []).map((t) => String(t).trim().toLowerCase())
+                  (qualityAudit.genericityDiagnostics?.thinSections || [])
+                    .map((t) => String((t as any)?.heading || t || "").trim().toLowerCase())
+                    .filter(Boolean)
                 );
                 const flaggedHeadings = qualityAudit.genericityDiagnostics?.failingSectionHeadings || [];
                 const targetIdxList = parsedFinalSections.sections
@@ -5224,7 +5317,7 @@ export async function runArticleJobPipeline(params: {
                         `Section Blocks: ${JSON.stringify(sec.blocks)}\n` +
                         `Gate Notes: ${JSON.stringify(qualityAudit.revisionNotes)}\n` +
                         `Verified References: ${JSON.stringify(verifiedUsedRefs.map((r) => ({ title: r.title, doi: r.doi, pmid: r.pmid, year: r.year })))}`,
-                      maxOutputTokens: 2800,
+                      maxOutputTokens: 4500,
                     },
                   });
                   if (secRevRes?.output?.blocks) {
@@ -5240,7 +5333,10 @@ export async function runArticleJobPipeline(params: {
                         false
                       ).sectionBlocks;
                       const secWordsAfter = countWordsInBlocks(nextSecBlocks);
-                      if (!useExpansionTask || secWordsAfter >= secWordsBefore) {
+                      const allowsAccept = useExpansionTask
+                        ? secWordsAfter >= secWordsBefore
+                        : secWordsBefore < 60 || secWordsAfter >= Math.round(secWordsBefore * 0.85);
+                      if (allowsAccept) {
                         modelsUsed.add(`${secRevRes.providerName}:${secRevRes.modelId}`);
                         lastProv = secRevRes.providerId;
                         lastModel = secRevRes.modelId;
@@ -5781,16 +5877,19 @@ export async function runArticleJobPipeline(params: {
       if (
         caps.hasLongArticleCols &&
         !skipImageForExistingRemotePost &&
-        typeof (qualityAudit as any)?.minWordCount === "number" &&
-        Number((qualityAudit as any).minWordCount) >= 600
+        typeof qualityAudit?.minWordCountUsed === "number" &&
+        Number(qualityAudit.minWordCountUsed) >= 600
       ) {
         const preSubmitWordCount = countWordsInBlocks(preSubmissionNorm.blocks);
         const preSubmitGen = analyzeSectionSpecificityAndGenericity(preSubmissionNorm.blocks, { minWordsPerH2: 110 });
         if (preSubmitWordCount < effectiveMinWords || preSubmitGen.thinSections.length > 0) {
+          const thinDesc = preSubmitGen.thinSections
+            .map((s) => `${s.heading} (${s.wordCount} کلمه)`)
+            .join("، ");
           const lenMsg =
             preSubmitWordCount < effectiveMinWords
               ? `تعداد کلمات مقاله (${preSubmitWordCount}) پیش از ارسال از حداقل مجاز (${effectiveMinWords}) کمتر است و ارسال مسدود شد.`
-              : `بخش(های) با عمق ناکافی پیش از ارسال شناسایی شد (${preSubmitGen.thinSections.join("، ")}) و ارسال مسدود شد.`;
+              : `بخش(های) با عمق ناکافی پیش از ارسال شناسایی شد (${thinDesc}) و ارسال مسدود شد.`;
           await markStepFailed(db, caps, jobId, currentStep, lenMsg, {
             executionId,
             workerId,
@@ -6463,14 +6562,17 @@ export async function runArticleJobPipeline(params: {
       if (
         caps.hasLongArticleCols &&
         !skipImageForExistingRemotePost &&
-        typeof (qualityAudit as any)?.minWordCount === "number" &&
-        Number((qualityAudit as any).minWordCount) >= 600 &&
+        typeof qualityAudit?.minWordCountUsed === "number" &&
+        Number(qualityAudit.minWordCountUsed) >= 600 &&
         (finalAssembledWordCount < effectiveMinWords || finalAssembledGen.thinSections.length > 0)
       ) {
+        const postThinDesc = finalAssembledGen.thinSections
+          .map((s) => `${s.heading} (${s.wordCount} کلمه)`)
+          .join("، ");
         const postImageLenMsg =
           finalAssembledWordCount < effectiveMinWords
             ? `تعداد کلمات نهایی مقاله (${finalAssembledWordCount}) پس از درج تصاویر از حداقل مجاز (${effectiveMinWords}) کمتر است و ارسال مسدود شد.`
-            : `بخش(های) با عمق ناکافی در نسخه نهایی شناسایی شد (${finalAssembledGen.thinSections.join("، ")}) و ارسال مسدود شد.`;
+            : `بخش(های) با عمق ناکافی در نسخه نهایی شناسایی شد (${postThinDesc}) و ارسال مسدود شد.`;
         await markStepFailed(db, caps, jobId, currentStep, postImageLenMsg, {
           executionId,
           workerId,

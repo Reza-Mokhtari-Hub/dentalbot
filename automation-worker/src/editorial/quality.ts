@@ -741,6 +741,67 @@ export function analyzeDentalTerminology(fullText: string): {
   };
 }
 
+export interface GarbledPersianTermHit {
+  matched: string;
+  replacement: string;
+  severity: "moderate" | "serious";
+}
+
+const UNCONDITIONAL_GARBLED_PERSIAN_PATTERNS: Array<{
+  rx: RegExp;
+  replacement: string;
+  severity: "moderate" | "serious";
+}> = [
+  { rx: /اگزکتراکت|اگزترکت|اگزتراکشن/g, replacement: "کشیدن دندان (اکسترکشن)", severity: "serious" },
+  { rx: /بوکولیگوال|بوکولنگوال|باکولیگوال/g, replacement: "باکولینگوال (دهلیزی-زبانی)", severity: "serious" },
+  { rx: /آوئیولار|آوئیول(?![\u0600-\u06FF])|آلویولار/g, replacement: "آلوئولار", severity: "serious" },
+  { rx: /مزیوستیر/g, replacement: "مزیالی / دیستالی (در محور مزیودیستال)", severity: "serious" },
+  { rx: /مزیوکی|دیستوکی/g, replacement: "مزیال / دیستال", severity: "serious" },
+  { rx: /مزیوکلاسیون/g, replacement: "انحراف مزیالی / مال‌اکلوژن مزیال", severity: "serious" },
+  { rx: /اندودانتیستری|پریودانتیستری|ارتودانتیستری/g, replacement: "اندودنتیکس / پریودنتیکس / ارتودنسی", severity: "moderate" },
+  { rx: /سمان‌?تاسیون/g, replacement: "سمان‌کردن (سمانتاسیون)", severity: "moderate" },
+  { rx: /اپیکالیت(?![\u0600-\u06FF])/g, replacement: "اپیکال", severity: "moderate" },
+];
+
+const ORTHO_CONTEXT_RX = /ارتودنسی|براکت|آرچ‌?وایر|تورک|تاج\s+و\s+ریشه|باکولینگوال|کنترل\s+ریشه|تیپینگ/i;
+const GARBLED_ORTHO_TIPPING_RX = /تپینگ(?![\s\u200c]*(?:تست|دق|صدا|percussion))/g;
+
+/**
+ * Detects phonetic hallucinations and garbled Persian transliterations of dental terms
+ * (e.g., «اگزکتراکت» instead of «کشیدن دندان/اکسترکشن», «تپینگ» instead of «تیپینگ» in ortho context).
+ */
+export function detectGarbledPersianDentalTerms(fullText: string): GarbledPersianTermHit[] {
+  const text = String(fullText || "");
+  if (!text) return [];
+  const hits: GarbledPersianTermHit[] = [];
+  const seenMatched = new Set<string>();
+
+  for (const pat of UNCONDITIONAL_GARBLED_PERSIAN_PATTERNS) {
+    const matches = text.match(pat.rx);
+    if (matches && matches.length > 0) {
+      const m = matches[0].trim();
+      if (!seenMatched.has(m)) {
+        seenMatched.add(m);
+        hits.push({ matched: m, replacement: pat.replacement, severity: pat.severity });
+      }
+    }
+  }
+
+  if (ORTHO_CONTEXT_RX.test(text)) {
+    const tippingMatches = text.match(GARBLED_ORTHO_TIPPING_RX);
+    if (tippingMatches && tippingMatches.length > 0 && !seenMatched.has("تپینگ")) {
+      seenMatched.add("تپینگ");
+      hits.push({
+        matched: "تپینگ",
+        replacement: "تیپینگ (Tipping / خم‌شدن تاج دندان)",
+        severity: "serious",
+      });
+    }
+  }
+
+  return hits;
+}
+
 /**
  * Normalizes AI-provided 8-dimension quality scores ONCE and strictly into [0, 100].
  * Prevents fractional (0-1), 10-point (0-10), weighted-share (sum=100), double-normalized (>100),
@@ -949,6 +1010,7 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   const wordCount = words.length;
   const persianRatio = computePersianCharacterRatio(fullText);
   const terminology = analyzeDentalTerminology(fullText);
+  const garbledPersianHits = detectGarbledPersianDentalTerms(fullText);
 
   const headingsCount = input.blocks.filter((b) => b.type === "heading").length;
   const hasChecklistOrTable = input.blocks.some((b) => {
@@ -1016,7 +1078,7 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   if (inferredTargetWords && inferredTargetWords > 0) {
     const ratio = wordCount / inferredTargetWords;
     if (wordCount < effectiveMinWordCount) {
-      completenessScoreDet = Math.min(44, Math.max(18, Math.round((wordCount / effectiveMinWordCount) * 44)));
+      completenessScoreDet = Math.min(40, Math.max(8, Math.round((wordCount / effectiveMinWordCount) * 40)));
     } else if (ratio >= 0.9) completenessScoreDet = 94;
     else if (ratio >= 0.75) completenessScoreDet = 86;
     else if (ratio >= 0.6) completenessScoreDet = 78;
@@ -1126,6 +1188,29 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
       recommendation: "بدنه مقاله را به فارسی معیار و علمی بازنویسی کنید (اصطلاحات انگلیسی فقط در پرانتز آورده شوند).",
       pointsDeducted: 45,
     });
+  }
+  if (garbledPersianHits.length > 0) {
+    const hitList = garbledPersianHits.map((h) => `«${h.matched}» ← «${h.replacement}»`).join("، ");
+    categorizedIssues.push({
+      severity: garbledPersianHits.length >= 2 || garbledPersianHits.some((h) => h.severity === "serious") ? "serious" : "moderate",
+      dimension: "persianQuality",
+      message: `واژگان تخصصی فارسی مخدوش یا غلط‌املا در متن مشاهده شد: ${hitList}`,
+      evidence: garbledPersianHits.map((h) => h.matched).join(" | "),
+      recommendation: `عبارات مخدوش را به معادل معیار فارسی دندانپزشکی اصلاح کنید: ${hitList}`,
+      pointsDeducted: Math.min(48, garbledPersianHits.length * 14),
+    });
+    if (garbledPersianHits.length >= 3) {
+      const critMsg = `تکرار متعدد واژگان تخصصی مخدوش و غیراستاندارد فارسی (${garbledPersianHits.map((h) => h.matched).join("، ")}) نیازمند بازنویسی اصطلاحات است.`;
+      criticalFailures.push(critMsg);
+      categorizedIssues.push({
+        severity: "serious",
+        dimension: "scientificAccuracy",
+        message: critMsg,
+        evidence: garbledPersianHits.map((h) => `${h.matched}->${h.replacement}`).join(" | "),
+        recommendation: "تمامی اصطلاحات انگلیسی معادل‌یابی‌شده را به املای رسمی فارسی دندانپزشکی اصلاح کنید.",
+        pointsDeducted: 16,
+      });
+    }
   }
   if (wordCount < effectiveMinWordCount) {
     const thresholdLabel = effectiveMinWordCount === 250 ? "۲۵۰ کلمه" : `${effectiveMinWordCount} کلمه`;
@@ -1368,16 +1453,38 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     // Blend AI score with deterministic guardrails on structural/linguistic/SEO dimensions,
     // and reflect verified Stage 7 revision improvements when Stage 6 AI scores pre-dated revision
     let blendedBase = baseAiOrImputed;
+    const isSeverelyShort =
+      wordCount < effectiveMinWordCount && (effectiveMinWordCount >= 600 || wordCount < 250);
+    const shortfallRatio = effectiveMinWordCount > 0 ? Math.max(0, Math.min(1, wordCount / effectiveMinWordCount)) : 1;
+    const depthCeiling = Math.max(25, Math.min(70, Math.round(26 + shortfallRatio * 44)));
+
     if (key === "logicalStructure" || key === "persianQuality" || key === "seoQuality") {
       blendedBase =
         rawAiScore !== null
           ? Number((baseAiOrImputed * 0.6 + detScore * 0.4).toFixed(1))
           : detScore;
+      if (key === "persianQuality" && garbledPersianHits.length >= 2) {
+        blendedBase = Math.min(blendedBase, 68);
+      }
+      if (key === "logicalStructure" && isSeverelyShort) {
+        blendedBase = Math.min(blendedBase, Math.round(depthCeiling + 14));
+      }
     } else if (key === "completeness" && wordCount < effectiveMinWordCount) {
       // Short articles (< effectiveMinWordCount) cannot receive inflated completeness from AI alone
-      blendedBase = Math.min(blendedBase, Math.max(detScore, 45));
-    } else if (key === "originality" && strictAntiGeneric && genericityDiagnostics.genericityScore < 75) {
-      blendedBase = Math.min(blendedBase, Number(((blendedBase + genericityDiagnostics.genericityScore) / 2).toFixed(1)));
+      blendedBase = Math.min(blendedBase, detScore);
+    } else if (isSeverelyShort && key === "practicalUsefulness") {
+      blendedBase = Math.min(blendedBase, Math.max(detScore, depthCeiling));
+    } else if (isSeverelyShort && key === "educationalClarity") {
+      blendedBase = Math.min(blendedBase, Math.round(depthCeiling + 10));
+    } else if (isSeverelyShort && key === "scientificAccuracy") {
+      blendedBase = Math.min(blendedBase, Math.round(depthCeiling + 15));
+    } else if (key === "originality" && (isSeverelyShort || (strictAntiGeneric && genericityDiagnostics.genericityScore < 75))) {
+      if (isSeverelyShort) {
+        blendedBase = Math.min(blendedBase, Math.round(depthCeiling + 6));
+      }
+      if (strictAntiGeneric && genericityDiagnostics.genericityScore < 75) {
+        blendedBase = Math.min(blendedBase, Number(((blendedBase + genericityDiagnostics.genericityScore) / 2).toFixed(1)));
+      }
     } else if (
       input.wasRevisedAfterReview &&
       !input.aiReportedFreshPostRevision &&

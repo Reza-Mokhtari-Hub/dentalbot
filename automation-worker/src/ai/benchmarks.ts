@@ -1,3 +1,4 @@
+import { detectGarbledPersianDentalTerms } from "../editorial/quality.ts";
 import { redactSensitiveString } from "../logging/logger.ts";
 import { createProviderAdapter, ProviderApiError } from "../providers/adapters.ts";
 import { decryptSecret } from "../security/crypto.ts";
@@ -289,7 +290,13 @@ export async function benchmarkSingleModel(
     const text = String(persianRes.text || "").trim();
     persianSampleWords = countBenchmarkWords(text);
     persianRatio = Number(computePersianCharacterRatio(text).toFixed(4));
-    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120;
+    const persianGarbled = detectGarbledPersianDentalTerms(text);
+    if (persianGarbled.length > 0) {
+      errors.push(
+        `persian_garbled_terms: ${persianGarbled.map((g) => g.matched).slice(0, 4).join(", ")}`
+      );
+    }
+    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120 && persianGarbled.length < 2;
   } catch (err: any) {
     const cl = err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || ""));
     errors.push(`persian_sample: ${cl.category} — ${redactSensitiveString(cl.message).slice(0, 120)}`);
@@ -322,7 +329,11 @@ export async function benchmarkSingleModel(
       longOutputJsonValid = extracted.validJsonObject;
       longOutputWords = extracted.validJsonObject ? countBenchmarkWords(extracted.text) : 0;
       const longPersianRatio = extracted.text ? computePersianCharacterRatio(extracted.text) : 0;
-      longOutputOk = longOutputJsonValid && longOutputWords >= 600 && longPersianRatio >= 0.65;
+      const longGarbled = extracted.text ? detectGarbledPersianDentalTerms(extracted.text) : [];
+      if (longGarbled.length >= 2) {
+        errors.push(`long_output_garbled_terms: ${longGarbled.map((g) => g.matched).slice(0, 4).join(", ")}`);
+      }
+      longOutputOk = longOutputJsonValid && longOutputWords >= 600 && longPersianRatio >= 0.65 && longGarbled.length < 3;
       longOutputMaxWords = Math.max(longOutputMaxWords, longOutputWords);
       longOutputMaxTokens = Math.max(longOutputMaxTokens, Number(longRes.raw.completionTokens || 0));
     } catch (err: any) {

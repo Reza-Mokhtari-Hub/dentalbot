@@ -163,7 +163,7 @@ import {
   validateHttpsEndpointUrl,
   verifyHmacRequest,
 } from "./security/crypto.ts";
-import { ALL_TASK_TYPES, CANONICAL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
+import { ALL_TASK_TYPES, type ArticleFormat, type ArticleLength, CANONICAL_TASK_TYPES, type TaskType, type WorkerEnv } from "./types.ts";
 
 let bootStartupLogged = false;
 const cachedOriginByDb = new WeakMap<WorkerEnv["DB"], string>();
@@ -2689,23 +2689,51 @@ export async function handleWorkerRequest(
     }
 
     if (path === "/api/v1/jobs/generate" && method === "POST") {
+      const genDefaultsKvManual = await db
+        .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+        .first<{ value_json: string }>()
+        .catch(() => null);
+      let manualDefaults: {
+        defaultDepth?: string;
+        defaultWordCount?: number;
+        defaultFormat?: string;
+        defaultAudience?: string;
+        enableImages?: boolean;
+      } = {};
+      if (genDefaultsKvManual?.value_json) {
+        try {
+          manualDefaults = JSON.parse(genDefaultsKvManual.value_json);
+        } catch {
+          // ignore malformed kv
+        }
+      }
       const requestedStatus =
         body.requestedSubmissionStatus === "draft"
           ? "draft"
           : body.requestedSubmissionStatus === "published"
           ? "published"
           : "pending";
+      const resolvedDepth = body.contentDepth || manualDefaults.defaultDepth || "standard";
+      const resolvedTargetWordCount = body.targetWordCount
+        ? Number(body.targetWordCount)
+        : manualDefaults.defaultWordCount && Number(manualDefaults.defaultWordCount) > 0
+        ? Number(manualDefaults.defaultWordCount)
+        : undefined;
+      const resolvedEnableImages =
+        typeof body.enableImages === "boolean"
+          ? body.enableImages
+          : manualDefaults.enableImages !== false;
       const jobId = await createArticleJob(db, {
         triggerType: "manual",
         categoryId: body.categoryId,
         categoryName: body.categoryName,
         requestedTopic: body.requestedTopic,
-        articleFormat: body.articleFormat || "comprehensive_guide",
-        contentDepth: body.contentDepth || "standard",
-        targetWordCount: body.targetWordCount ? Number(body.targetWordCount) : undefined,
-        targetAudience: body.targetAudience,
+        articleFormat: body.articleFormat || manualDefaults.defaultFormat || "comprehensive_guide",
+        contentDepth: resolvedDepth,
+        targetWordCount: resolvedTargetWordCount,
+        targetAudience: body.targetAudience || manualDefaults.defaultAudience,
         additionalInstructions: body.additionalInstructions,
-        enableImages: body.enableImages !== false,
+        enableImages: resolvedEnableImages,
         requestedSubmissionStatus: requestedStatus,
       });
 
@@ -4612,17 +4640,46 @@ export async function runScheduledCronTick(
     .first<{ value_json: string }>()
     .catch(() => null);
   let scheduledEnableImages = true;
+  let scheduledDepth: ArticleLength = "standard";
+  let scheduledTargetWordCount: number | undefined;
+  let scheduledFormat: ArticleFormat = "comprehensive_guide";
+  let scheduledAudience: string | undefined;
   if (genDefaultsKv?.value_json) {
     try {
-      const parsedGen = JSON.parse(genDefaultsKv.value_json) as { enableImages?: boolean };
+      const parsedGen = JSON.parse(genDefaultsKv.value_json) as {
+        enableImages?: boolean;
+        defaultDepth?: string;
+        defaultWordCount?: number;
+        defaultFormat?: ArticleFormat;
+        defaultAudience?: string;
+      };
       if (parsedGen.enableImages === false) scheduledEnableImages = false;
+      if (
+        typeof parsedGen.defaultDepth === "string" &&
+        ["short", "standard", "detailed", "comprehensive"].includes(parsedGen.defaultDepth.trim())
+      ) {
+        scheduledDepth = parsedGen.defaultDepth.trim() as ArticleLength;
+      }
+      if (typeof parsedGen.defaultWordCount === "number" && parsedGen.defaultWordCount > 0) {
+        scheduledTargetWordCount = parsedGen.defaultWordCount;
+      }
+      if (typeof parsedGen.defaultFormat === "string" && parsedGen.defaultFormat.trim()) {
+        scheduledFormat = parsedGen.defaultFormat.trim() as ArticleFormat;
+      }
+      if (typeof parsedGen.defaultAudience === "string" && parsedGen.defaultAudience.trim()) {
+        scheduledAudience = parsedGen.defaultAudience.trim();
+      }
     } catch {
-      // keep true
+      // keep defaults
     }
   }
 
   const jobId = await createArticleJob(env.DB, {
     triggerType: "scheduled",
+    articleFormat: scheduledFormat,
+    contentDepth: scheduledDepth,
+    targetWordCount: scheduledTargetWordCount,
+    targetAudience: scheduledAudience,
     enableImages: scheduledEnableImages,
     requestedSubmissionStatus: scheduledSubStatus,
   });

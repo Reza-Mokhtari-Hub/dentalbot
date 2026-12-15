@@ -879,8 +879,28 @@ export async function analyzeAutoModelAssignments(
         }
       }
 
+      const isQuantizedOrCfWeakPersian =
+        !profile.strongPersian &&
+        (protocol === "cloudflare_ai" ||
+          lowerModel.includes("fp8") ||
+          lowerModel.includes("int8") ||
+          lowerModel.includes("int4") ||
+          lowerModel.includes("awq") ||
+          lowerModel.includes("gptq"));
+      const isPersianClinicalTask =
+        LONG_PERSIAN_WRITING_TASKS.has(taskKey) ||
+        taskKey === "medical_accuracy_review" ||
+        taskKey === "persian_language_review" ||
+        taskKey === "content_review" ||
+        taskKey === "fact_checking" ||
+        taskKey === "article_outline";
+
       if (spec.requiresPersian && profile.strongPersian) {
-        tierFitScore = Math.min(100, tierFitScore + 6);
+        tierFitScore = Math.min(100, tierFitScore + (isPersianClinicalTask ? 14 : 6));
+      } else if (isPersianClinicalTask && isQuantizedOrCfWeakPersian) {
+        tierFitScore = Math.max(15, tierFitScore - 24);
+      } else if (isPersianClinicalTask && !profile.strongPersian) {
+        tierFitScore = Math.max(25, tierFitScore - 10);
       }
       if (spec.requiresVision) {
         const inferredVision =
@@ -935,10 +955,14 @@ export async function analyzeAutoModelAssignments(
       const tierAdjustment =
         taskTier === "heavy_clinical"
           ? profile.tier === "heavy"
-            ? 8
+            ? isQuantizedOrCfWeakPersian
+              ? -8
+              : 8
             : profile.tier === "light"
               ? -12
-              : 0
+              : profile.strongPersian
+                ? 4
+                : 0
           : taskTier === "fast_utility"
             ? profile.isFast
               ? 8
@@ -949,6 +973,14 @@ export async function analyzeAutoModelAssignments(
               ? 4
               : 0;
 
+      const persianRankAdj = isPersianClinicalTask
+        ? profile.strongPersian
+          ? 6
+          : isQuantizedOrCfWeakPersian
+            ? -12
+            : -4
+        : 0;
+
       const isManualPinned =
         Boolean(manualPinnedPref) &&
         manualPinnedPref?.provider_id === String(row.providerId) &&
@@ -957,7 +989,10 @@ export async function analyzeAutoModelAssignments(
       const benchmarkScoreDelta = isLongWritingTask ? Math.round(benchmarkAdj * 0.7) : 0;
 
       const suitabilityScore = Number(
-        Math.max(1, Math.min(100, normalizedScore + compatBonus + tierAdjustment + benchmarkScoreDelta)).toFixed(1)
+        Math.max(
+          1,
+          Math.min(100, normalizedScore + compatBonus + tierAdjustment + persianRankAdj + benchmarkScoreDelta)
+        ).toFixed(1)
       );
 
       scored.push({
