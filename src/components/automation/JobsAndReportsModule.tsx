@@ -32,6 +32,7 @@ import { ARTICLE_FORMAT_OPTIONS, ARTICLE_LENGTH_OPTIONS } from "./EditorialStrat
 import {
   autoApi,
   JOB_STATUS_LABELS,
+  retryJobExpansion,
   retryJobFeaturedImage,
   STEP_EXECUTION_STATE_META,
   STEP_EXECUTION_TYPE_LABELS,
@@ -337,8 +338,8 @@ export function JobsAndReportsModule({
   const [genCat, setGenCat] = React.useState("");
   const [genTopic, setGenTopic] = React.useState("");
   const [genFormat, setGenFormat] = React.useState("comprehensive_guide");
-  const [genDepth, setGenDepth] = React.useState("standard");
-  const [genWordCount, setGenWordCount] = React.useState(1800);
+  const [genDepth, setGenDepth] = React.useState("deep");
+  const [genWordCount, setGenWordCount] = React.useState(3500);
   const [genAudience, setGenAudience] = React.useState("دانشجویان دندانپزشکی و دندانپزشکان عمومی");
   const [genInstructions, setGenInstructions] = React.useState("");
   const [genEnableImages, setGenEnableImages] = React.useState(true);
@@ -427,8 +428,8 @@ export function JobsAndReportsModule({
     if (settings) {
       if (settings.generationDefaults) {
         setGenFormat(settings.generationDefaults.defaultFormat || "comprehensive_guide");
-        setGenDepth(settings.generationDefaults.defaultDepth || "standard");
-        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 1800));
+        setGenDepth(settings.generationDefaults.defaultDepth || "deep");
+        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 3500));
         setGenAudience(settings.generationDefaults.defaultAudience || "دانشجویان دندانپزشکی و دندانپزشکان عمومی");
         setGenEnableImages(settings.generationDefaults.enableImages !== false);
       }
@@ -498,6 +499,31 @@ export function JobsAndReportsModule({
       }
     },
     [loadData, openJobInspector, previewArticle, selectedJobDetail, showToast]
+  );
+
+  const handleRetryExpansion = React.useCallback(
+    async (jobId: string) => {
+      const busyKey = `retry-exp-${jobId}`;
+      setBusy(busyKey);
+      try {
+        const res = await retryJobExpansion(jobId, { waitForCompletion: false });
+        if (res.ok && res.data?.success) {
+          showToast(
+            `تلاش مجدد با بسط محتوا و بخش‌های ذخیره (#${Number(res.data?.expansionRetryCount || 1).toLocaleString("fa-IR")}) در صف قرار گرفت.`,
+            "info"
+          );
+        } else {
+          showToast(res.data?.error || res.error || "امکان شروع تلاش مجدد بسط محتوا وجود نداشت.", "error");
+        }
+        await loadData();
+        if (selectedJobDetail?.job?.id === jobId) {
+          await openJobInspector(jobId);
+        }
+      } finally {
+        setBusy("");
+      }
+    },
+    [loadData, openJobInspector, selectedJobDetail, showToast]
   );
 
   React.useEffect(() => {
@@ -1535,6 +1561,14 @@ export function JobsAndReportsModule({
                     ["failed", "not_found"].includes(j.imageStatus || "") ||
                     ["completed", "submitted", "submission_failed", "submission_verification_failed"].includes(j.status));
                 const isRetryingRowImg = busy === `retry-img-${j.id}`;
+                const canRetryExpansion = [
+                  "needs_review",
+                  "failed_quality_threshold",
+                  "failed",
+                  "submission_failed",
+                ].includes(j.status);
+                const expansionRetryCount = Number(j.expansionRetryCount ?? j.expansion_retry_count ?? 0);
+                const termFlagsCount = Array.isArray(j.terminologyFlags) ? j.terminologyFlags.length : 0;
                 return (
                   <div key={j.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
                     <div className="space-y-1 min-w-0">
@@ -1557,6 +1591,26 @@ export function JobsAndReportsModule({
                         >
                           {j.waitingForContinuation ? "در انتظار ادامه خودکار مرحله بعدی" : st.label}
                         </span>
+                        {j.isIndependentReview === true && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                            بازبینی مستقل
+                          </span>
+                        )}
+                        {j.isIndependentReview === false && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                            بازبینی با همان مدل
+                          </span>
+                        )}
+                        {expansionRetryCount > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 tabular-nums">
+                            تلاش بسط: {expansionRetryCount.toLocaleString("fa-IR")}
+                          </span>
+                        )}
+                        {termFlagsCount > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 tabular-nums">
+                            هشدار واژگان ({termFlagsCount.toLocaleString("fa-IR")})
+                          </span>
+                        )}
                         {verMeta && (
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -1723,6 +1777,17 @@ export function JobsAndReportsModule({
                           تلاش مجدد از Checkpoint
                         </button>
                       )}
+                      {canRetryExpansion && (
+                        <button
+                          type="button"
+                          disabled={busy === `retry-exp-${j.id}`}
+                          onClick={() => void handleRetryExpansion(j.id)}
+                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 inline ml-1" />
+                          {busy === `retry-exp-${j.id}` ? "در حال ارسال..." : "تلاش مجدد با بسط محتوا"}
+                        </button>
+                      )}
                       {canControl && (
                         <button
                           type="button"
@@ -1747,9 +1812,29 @@ export function JobsAndReportsModule({
         {selectedJobDetail && (
           <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full max-h-[85vh] overflow-y-auto p-6 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-black">گزارش ۱۱ مرحله کار: {selectedJobDetail.job?.id}</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-black">گزارش مراحل و شفافیت کار: {selectedJobDetail.job?.id}</h3>
+                  {Number(selectedJobDetail.job?.expansionRetryCount || 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 text-[10px] font-bold tabular-nums">
+                      تلاش بسط مجدد: {Number(selectedJobDetail.job.expansionRetryCount).toLocaleString("fa-IR")}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
+                  {["needs_review", "failed_quality_threshold", "failed", "submission_failed"].includes(
+                    selectedJobDetail.job?.status || ""
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={busy === `retry-exp-${selectedJobDetail.job?.id}`}
+                      onClick={() => void handleRetryExpansion(selectedJobDetail.job.id)}
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {busy === `retry-exp-${selectedJobDetail.job?.id}` ? "در حال ارسال..." : "تلاش مجدد با بسط محتوا"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openJobInspector(selectedJobDetail.job?.id)}
@@ -2166,6 +2251,311 @@ export function JobsAndReportsModule({
                   <QualityBreakdownPanel qr={selectedJobDetail.qualityReport} compact />
                 </div>
               )}
+
+              {/* Master Fix 0018 Observability: Effective Depth Provenance, Independent Review & Prompt Version */}
+              {(selectedJobDetail.job?.effectiveConfig ||
+                selectedJobDetail.job?.activePromptVersion ||
+                selectedJobDetail.job?.isIndependentReview !== null) && (() => {
+                const eff = selectedJobDetail.job?.effectiveConfig;
+                const activeP = selectedJobDetail.job?.activePromptVersion;
+                const indep = selectedJobDetail.job?.isIndependentReview;
+                const sourceLabel = (src?: string) => {
+                  if (!src) return "—";
+                  if (src === "job_override") return "تنظیم اختصاصی کار";
+                  if (src === "settings_override") return "تنظیمات داشبورد";
+                  if (src === "category_override") return "تنظیم دسته‌بندی";
+                  if (src.startsWith("depth_profile:")) return `پروفایل عمق (${src.split(":")[1]})`;
+                  return src;
+                };
+                return (
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-black text-slate-800 dark:text-slate-100">
+                        پیکربندی مؤثر عمق، نسخه پرامپت و استقلال بازبینی
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {indep === true && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[10px] font-bold">
+                            بازبینی مستقل (مدل مجزا از نویسنده)
+                          </span>
+                        )}
+                        {indep === false && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 text-[10px] font-bold">
+                            بازبینی با همان مدل نویسنده (Fallback)
+                          </span>
+                        )}
+                        {(activeP?.versionNumber || eff?.promptVersionNumber) && (
+                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 text-[10px] font-bold tabular-nums">
+                            پرامپت نسخه #{Number(eff?.promptVersionNumber ?? activeP?.versionNumber).toLocaleString("fa-IR")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {eff && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">عمق مؤثر</span>
+                          <span className="font-black text-slate-800 dark:text-slate-100" dir="ltr">
+                            {eff.depth}
+                          </span>
+                          <span className="block text-[10px] text-slate-500">{sourceLabel(eff.sources?.depth)}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">هدف کلمات</span>
+                          <span className="font-black text-slate-800 dark:text-slate-100">
+                            {Number(eff.targetWords || 0).toLocaleString("fa-IR")}
+                          </span>
+                          <span className="block text-[10px] text-slate-500">{sourceLabel(eff.sources?.targetWords)}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">حداقل قابل قبول</span>
+                          <span className="font-black text-slate-800 dark:text-slate-100">
+                            {Number(eff.minWords || 0).toLocaleString("fa-IR")}
+                          </span>
+                          <span className="block text-[10px] text-slate-500">{sourceLabel(eff.sources?.minWords)}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">تعداد بخش هدف</span>
+                          <span className="font-black text-slate-800 dark:text-slate-100">
+                            {Number(eff.sectionCount || 0).toLocaleString("fa-IR")} بخش
+                          </span>
+                          <span className="block text-[10px] text-slate-500">{sourceLabel(eff.sources?.sectionCount)}</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeP?.changeSummary && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        توضیح پرامپت فعال: {activeP.changeSummary}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Topic Candidates & Outline Validation Audit */}
+              {((Array.isArray(selectedJobDetail.job?.topicCandidates) &&
+                selectedJobDetail.job.topicCandidates.length > 0) ||
+                selectedJobDetail.job?.outlineValidation) && (() => {
+                const candidates: any[] = Array.isArray(selectedJobDetail.job?.topicCandidates)
+                  ? selectedJobDetail.job.topicCandidates
+                  : [];
+                const ov = selectedJobDetail.job?.outlineValidation;
+                return (
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-3">
+                    <span className="font-black text-slate-800 dark:text-slate-100 block">
+                      ممیزی انتخاب موضوع و اعتبارسنجی ساختار (Outline)
+                    </span>
+
+                    {ov && (
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-1.5 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold">اعتبارسنجی ساختار سرفصل‌ها:</span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold tabular-nums ${
+                              ov.valid !== false
+                                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                : "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                            }`}
+                          >
+                            {ov.valid !== false ? "ساختار معتبر" : "دارای خطای ساختار"}
+                            {typeof ov.h2Count === "number"
+                              ? ` · ${Number(ov.h2Count).toLocaleString("fa-IR")} تیتر H2`
+                              : ""}
+                            {typeof ov.requiredSections === "number"
+                              ? ` از ${Number(ov.requiredSections).toLocaleString("fa-IR")}`
+                              : ""}
+                          </span>
+                        </div>
+                        {Array.isArray(ov.errors) && ov.errors.length > 0 && (
+                          <ul className="list-disc pr-4 text-rose-600 dark:text-rose-400 space-y-0.5">
+                            {ov.errors.map((err: string, i: number) => (
+                              <li key={i}>{err}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {Array.isArray(ov.warnings) && ov.warnings.length > 0 && (
+                          <ul className="list-disc pr-4 text-amber-700 dark:text-amber-300 space-y-0.5">
+                            {ov.warnings.map((w: string, i: number) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    {candidates.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          نامزدهای موضوع ({candidates.length.toLocaleString("fa-IR")}):
+                        </p>
+                        <div className="space-y-1 max-h-40 overflow-y-auto text-[11px]">
+                          {candidates.map((tc: any, idx: number) => (
+                            <div
+                              key={idx}
+                              className={`p-2 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 ${
+                                tc.selected
+                                  ? "bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/30 dark:border-emerald-800"
+                                  : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="font-bold truncate">
+                                  {tc.selected ? "✓ " : ""}
+                                  {tc.title || tc.topic || "—"}
+                                </p>
+                                {tc.rejectedReason && (
+                                  <p className="text-[10px] text-rose-600 dark:text-rose-400">
+                                    علت رد: {tc.rejectedReason}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 tabular-nums text-[10px]">
+                                {typeof tc.specificityScore === "number" && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 font-bold">
+                                    تخصصی‌بودن: {Math.round(tc.specificityScore)}
+                                  </span>
+                                )}
+                                {typeof tc.duplicateScore === "number" && (
+                                  <span className="text-slate-500">
+                                    تشابه: {Math.round(tc.duplicateScore * 100)}٪
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Persian Dental Terminology Audit */}
+              {Array.isArray(selectedJobDetail.job?.terminologyFlags) && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black text-slate-800 dark:text-slate-100">
+                      پایش واژگان تخصصی دندانپزشکی و نگارش فارسی
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                        selectedJobDetail.job.terminologyFlags.length === 0
+                          ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          : "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                      }`}
+                    >
+                      {selectedJobDetail.job.terminologyFlags.length === 0
+                        ? "بدون خطای واژگانی"
+                        : `${selectedJobDetail.job.terminologyFlags.length.toLocaleString("fa-IR")} مورد شناسایی شد`}
+                    </span>
+                  </div>
+                  {selectedJobDetail.job.terminologyFlags.length > 0 && (
+                    <div className="space-y-1 max-h-40 overflow-y-auto text-[11px]">
+                      {selectedJobDetail.job.terminologyFlags.map((fl: any, fIdx: number) => (
+                        <div
+                          key={fIdx}
+                          className="p-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+                        >
+                          <span className="font-bold">{fl.term || fl.english || "اصطلاح"}</span>
+                          {fl.issue ? ` — ${fl.issue}` : ""}
+                          {fl.suggestion ? ` (معادل استاندارد: ${fl.suggestion})` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Model Routing Decisions & AI Call Events */}
+              {((Array.isArray(selectedJobDetail.job?.modelDecisions) &&
+                selectedJobDetail.job.modelDecisions.length > 0) ||
+                (Array.isArray(selectedJobDetail.job?.aiCallEvents) &&
+                  selectedJobDetail.job.aiCallEvents.length > 0)) && (() => {
+                const decisions: any[] = Array.isArray(selectedJobDetail.job?.modelDecisions)
+                  ? selectedJobDetail.job.modelDecisions
+                  : [];
+                const callEvents: any[] = Array.isArray(selectedJobDetail.job?.aiCallEvents)
+                  ? selectedJobDetail.job.aiCallEvents
+                  : [];
+                return (
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-3">
+                    <span className="font-black text-slate-800 dark:text-slate-100 block">
+                      تاریخچه تصمیمات انتخاب مدل و تماس‌های AI
+                    </span>
+
+                    {decisions.length > 0 && (
+                      <div className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                        {decisions.map((d: any, dIdx: number) => (
+                          <div
+                            key={dIdx}
+                            className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span dir="ltr" className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                                {d.stage || d.taskKey || "step"}
+                              </span>
+                              <span dir="ltr" className="font-mono text-slate-700 dark:text-slate-200">
+                                {d.providerId}/{d.modelId}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              {d.fallbackUsed && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 font-bold">
+                                  جایگزین{d.fallbackReason ? `: ${d.fallbackReason}` : ""}
+                                </span>
+                              )}
+                              {d.isIndependentReview === false && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">
+                                  هم‌مدل با نویسنده
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {callEvents.length > 0 && (
+                      <div className="overflow-x-auto max-h-44 overflow-y-auto">
+                        <table className="w-full text-right text-[10px] border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-slate-700 text-slate-500">
+                              <th className="py-1.5 px-2 font-bold">مرحله / وظیفه</th>
+                              <th className="py-1.5 px-2 font-bold">مدل</th>
+                              <th className="py-1.5 px-2 font-bold tabular-nums">زمان</th>
+                              <th className="py-1.5 px-2 font-bold tabular-nums">کلمات</th>
+                              <th className="py-1.5 px-2 font-bold">پایان</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                            {callEvents.slice(-30).map((ev: any, eIdx: number) => (
+                              <tr key={eIdx}>
+                                <td dir="ltr" className="py-1 px-2 font-mono text-left">
+                                  {ev.stage || ev.taskKey || "—"}
+                                </td>
+                                <td dir="ltr" className="py-1 px-2 font-mono text-left">
+                                  {ev.modelId || "—"}
+                                </td>
+                                <td className="py-1 px-2 tabular-nums">
+                                  {ev.latencyMs ? `${Number(ev.latencyMs).toLocaleString("fa-IR")}ms` : "—"}
+                                </td>
+                                <td className="py-1 px-2 tabular-nums">
+                                  {typeof ev.wordCount === "number" ? Number(ev.wordCount).toLocaleString("fa-IR") : "—"}
+                                </td>
+                                <td dir="ltr" className="py-1 px-2 font-mono text-left">
+                                  {ev.finishReason || (ev.success === false ? "error" : "—")}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {selectedJobDetail.orchestrationState && (
                 <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 text-xs space-y-1.5">

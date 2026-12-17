@@ -1,4 +1,5 @@
 import { normalizeTaskKey } from "../ai/tasks.ts";
+import { formatGlossaryInjection } from "./glossary.ts";
 import type { D1DatabaseLike, TaskType } from "../types.ts";
 
 /**
@@ -49,12 +50,16 @@ export async function composeLayeredSystemPrompt(params: {
   categoryInstructions?: string;
   articleInstructions?: string;
   taskInstructions?: string;
+  topicContext?: string;
 }): Promise<string> {
   const canonicalTask = normalizeTaskKey(params.taskType);
   const active = await getActiveMasterPrompt(params.db);
+  const glossaryGuard = formatGlossaryInjection(
+    params.topicContext || params.articleInstructions || params.taskInstructions || ""
+  );
   const layers: string[] = [
     NON_EDITABLE_SYSTEM_SAFETY_RULES,
-    `[LAYER 2 — MASTER EDITORIAL PROMPT (v${active.version_number}, Language: ${active.language})]\n${active.master_prompt}\nTarget Audience: ${active.target_audience}\nSEO Standards: ${active.seo_instructions}\nStyle Guidelines: ${active.style_guidelines}\nClinical Notes: ${active.clinical_safety_notes}\n[PERSIAN DENTAL ORTHOGRAPHY GUARD]: Always write standard Persian clinical dental spelling with exact English terms in parentheses on first mention (e.g., «تیپینگ (Tipping)», «تورک (Torque)», «باکولینگوال (Buccolingual)», «آلوئولار (Alveolar)», «کشیدن دندان (Extraction)», «مزیال/دیستال»). Never produce garbled phonetic spellings such as «اگزکتراکت», «تپینگ» for tipping, «بوکولیگوال», «آوئیولار», or «مزیوستیر».`,
+    `[LAYER 2 — MASTER EDITORIAL PROMPT (v${active.version_number}, Language: ${active.language})]\n${active.master_prompt}\nTarget Audience: ${active.target_audience}\nSEO Standards: ${active.seo_instructions}\nStyle Guidelines: ${active.style_guidelines}\nClinical Notes: ${active.clinical_safety_notes}\n${glossaryGuard}`,
   ];
 
   if (params.categoryInstructions?.trim()) {

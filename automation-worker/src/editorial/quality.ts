@@ -1,8 +1,17 @@
-import type { DentalfyBlock, QualityWeights, VerifiedReference } from "../types.ts";
+import { validatePersianDentalTerminology } from "./glossary.ts";
+import type {
+  DentalfyBlock,
+  EffectiveConfigValueSource,
+  EffectiveDepthConfig,
+  OutlineValidationResult,
+  QualityWeights,
+  TerminologyFlag,
+  VerifiedReference,
+} from "../types.ts";
 
 export type QualityDimensionKey = keyof QualityWeights;
 
-export type ContentDepthKey = "short" | "standard" | "detailed" | "comprehensive";
+export type ContentDepthKey = "short" | "standard" | "detailed" | "deep" | "comprehensive";
 
 export interface DepthProfile {
   key: ContentDepthKey;
@@ -37,28 +46,132 @@ export const DEPTH_PROFILES: Record<ContentDepthKey, DepthProfile> = {
     labelFa: "تفصیلی تخصصی",
     targetWords: 2800,
     minWords: Math.round(2800 * MIN_WORD_COUNT_RATIO), // 2240
-    sectionCount: 7,
-    wordsPerSection: 400,
+    sectionCount: 10,
+    wordsPerSection: 280,
+  },
+  deep: {
+    key: "deep",
+    labelFa: "جامع بالینی (عمیق)",
+    targetWords: 3500,
+    minWords: Math.round(3500 * MIN_WORD_COUNT_RATIO), // 2800
+    sectionCount: 12,
+    wordsPerSection: 300,
   },
   comprehensive: {
     key: "comprehensive",
     labelFa: "مرجع جامع",
     targetWords: 3500,
     minWords: Math.round(3500 * MIN_WORD_COUNT_RATIO), // 2800
-    sectionCount: 8,
-    wordsPerSection: 440,
+    sectionCount: 12,
+    wordsPerSection: 300,
   },
 };
 
 export const DEFAULT_MIN_WORD_COUNT_STANDARD = DEPTH_PROFILES.standard.minWords; // 1600
-export const DEFAULT_MIN_WORD_COUNT_DEEP = DEPTH_PROFILES.comprehensive.minWords; // 2800
+export const DEFAULT_MIN_WORD_COUNT_DEEP = DEPTH_PROFILES.deep.minWords; // 2800
+
+export function normalizeContentDepth(rawDepth?: string | null): ContentDepthKey {
+  const normalized = String(rawDepth || "").trim().toLowerCase();
+  if (normalized === "short") return "short";
+  if (normalized === "standard") return "standard";
+  if (normalized === "detailed") return "detailed";
+  if (normalized === "comprehensive") return "comprehensive";
+  if (normalized === "deep") return "deep";
+  return "deep";
+}
 
 export function getDepthProfile(rawDepth?: string | null): DepthProfile {
-  const normalized = String(rawDepth || "standard").trim().toLowerCase();
-  if (normalized === "short") return DEPTH_PROFILES.short;
-  if (normalized === "detailed" || normalized === "deep") return DEPTH_PROFILES.detailed;
-  if (normalized === "comprehensive") return DEPTH_PROFILES.comprehensive;
-  return DEPTH_PROFILES.standard;
+  return DEPTH_PROFILES[normalizeContentDepth(rawDepth)];
+}
+
+/**
+ * Single source of truth for effective target/minimum word count resolution.
+ * Precedence (highest to lowest):
+ * 1. Explicit per-job target_word_count (when intentionally >= depthProfile.minWords)
+ * 2. Category override (when provided, clamped >= depthProfile.minWords)
+ * 3. Global settings (min_word_count_standard / min_word_count_deep), NEVER below depthProfile.minWords
+ * 4. DEPTH_PROFILES[depth]
+ */
+export function resolveEffectiveDepthConfig(params: {
+  jobContentDepth?: string | null;
+  generationDefaultsDepth?: string | null;
+  jobTargetWordCount?: number | null;
+  categoryMinWords?: number | null;
+  categoryTargetWords?: number | null;
+  settingsMinStandard?: number | null;
+  settingsMinDeep?: number | null;
+  promptVersionNumber?: number | null;
+  promptVersionId?: string | null;
+}): EffectiveDepthConfig {
+  let depth: ContentDepthKey = "deep";
+  let depthSource: EffectiveConfigValueSource = "depth_profile:deep";
+  if (params.jobContentDepth && String(params.jobContentDepth).trim()) {
+    depth = normalizeContentDepth(params.jobContentDepth);
+    depthSource = "job_override";
+  } else if (params.generationDefaultsDepth && String(params.generationDefaultsDepth).trim()) {
+    depth = normalizeContentDepth(params.generationDefaultsDepth);
+    depthSource = "settings_override";
+  }
+
+  const profile = DEPTH_PROFILES[depth];
+  const profileSource = `depth_profile:${depth}` as EffectiveConfigValueSource;
+
+  let targetWords = profile.targetWords;
+  let minWords = profile.minWords;
+  let targetSource: EffectiveConfigValueSource = profileSource;
+  let minSource: EffectiveConfigValueSource = profileSource;
+
+  // Step 3: Global settings (never below depthProfile.minWords)
+  const rawSettingsMin =
+    depth === "standard"
+      ? Number(params.settingsMinStandard ?? 0)
+      : depth === "deep" || depth === "comprehensive"
+      ? Number(params.settingsMinDeep ?? 0)
+      : 0;
+  if (Number.isFinite(rawSettingsMin) && rawSettingsMin > profile.minWords) {
+    minWords = Math.round(rawSettingsMin);
+    minSource = "settings_override";
+    targetWords = Math.max(targetWords, Math.round(minWords / MIN_WORD_COUNT_RATIO));
+    targetSource = "settings_override";
+  }
+
+  // Step 2: Category override (never below depthProfile.minWords)
+  const rawCatMin = Number(params.categoryMinWords ?? 0);
+  const rawCatTarget = Number(params.categoryTargetWords ?? 0);
+  if (Number.isFinite(rawCatMin) && rawCatMin >= profile.minWords) {
+    minWords = Math.max(minWords, Math.round(rawCatMin));
+    minSource = "category_override";
+  }
+  if (Number.isFinite(rawCatTarget) && rawCatTarget >= profile.targetWords) {
+    targetWords = Math.max(targetWords, Math.round(rawCatTarget));
+    minWords = Math.max(minWords, Math.round(targetWords * MIN_WORD_COUNT_RATIO));
+    targetSource = "category_override";
+    minSource = "category_override";
+  }
+
+  // Step 1: Explicit per-job override (only honored when >= profile.minWords so stale low numbers never undercut floor)
+  const rawJobTarget = Number(params.jobTargetWordCount ?? 0);
+  if (Number.isFinite(rawJobTarget) && rawJobTarget >= profile.minWords && rawJobTarget !== profile.targetWords) {
+    targetWords = Math.round(rawJobTarget);
+    minWords = Math.max(profile.minWords, Math.round(targetWords * MIN_WORD_COUNT_RATIO));
+    targetSource = "job_override";
+    minSource = "job_override";
+  }
+
+  return {
+    depth,
+    targetWords,
+    minWords,
+    sectionCount: profile.sectionCount,
+    sources: {
+      depth: depthSource,
+      targetWords: targetSource,
+      minWords: minSource,
+      sectionCount: profileSource,
+    },
+    promptVersionNumber: params.promptVersionNumber ?? null,
+    promptVersionId: params.promptVersionId ?? null,
+  };
 }
 
 export interface TopicSpecificityInput {
@@ -84,7 +197,15 @@ const GENERIC_TOPIC_PATTERNS: Array<{ label: string; rx: RegExp }> = [
   { label: "پرسش مزایا/کاربردهای کلی", rx: /و\s+(?:چه\s+)?(?:کاربردی|مزایایی|عوارضی|انواعی)\s+دارد\s*[؟?]?$/i },
   { label: "مقدمه یا آشنایی کلی", rx: /^(?:آشنایی\s+با|مقدمه(?:‌?ای)?\s+بر|کلیات|مروری\s+کلی\s+بر|همه\s+چیز\s+درباره)/i },
   { label: "معرفی عمومی", rx: /^(?:معرفی|بررسی\s+کلی|راهنمای\s+کلی)\s+[^\n]{3,35}$/i },
-  { label: "عنوان بیش از حد عمومی انگلیسی", rx: /^(?:what\s+is|introduction\s+to|overview\s+of|all\s+about|guide\s+to)\b/i },
+  {
+    label: "عنوان فصل کتاب‌درسی/کلی",
+    rx: /^(?:کلیات|مروری\s+بر|مدیریت\s+و\s+اصول\s+کامل|راهنمای\s+کامل|(?:اصول|مبانی)\s+[^\n]{3,55}\s+در\s+دندانپزشکی(?:\s+مدرن|\s+نوین)?)$/i,
+  },
+  {
+    label: "عنوان کلی بدون تمرکز بالینی",
+    rx: /^(?:مدیریت|درمان|تشخیص|تکنیک‌های|روش‌های|کاربرد|مراقبت‌های)\s+[^\n]{3,35}\s+در\s+دندانپزشکی(?:\s+مدرن|\s+نوین|\s+امروز)?$/i,
+  },
+  { label: "عنوان بیش از حد عمومی انگلیسی", rx: /^(?:what\s+is|introduction\s+to|overview\s+of|all\s+about|guide\s+to|principles\s+of|fundamentals\s+of)\b/i },
 ];
 
 const SPECIFICITY_SIGNAL_GROUPS: Array<{ label: string; points: number; rx: RegExp }> = [
@@ -96,23 +217,23 @@ const SPECIFICITY_SIGNAL_GROUPS: Array<{ label: string; points: number; rx: RegE
   {
     label: "پروتکل یا مدیریت عوارض",
     points: 18,
-    rx: /(?:پروتکل|گام‌به‌گام|مدیریت\s+عوارض|پیشگیری\s+از\s+شکست|درمان\s+عوارض|خطاهای\s+رایج|شکست\s+درمان|تصمیم‌گیری\s+بالینی|تنظیم\s+اکلوژن)/i,
+    rx: /(?:پروتکل|گام‌به‌گام|مدیریت\s+عوارض|پیشگیری\s+از\s+شکست|درمان\s+عوارض|خطاهای\s+رایج|شکست\s+درمان|تصمیم‌گیری\s+بالینی|تنظیم\s+اکلوژن|رفع\s+پله|عبور\s+از)/i,
   },
   {
     label: "ماده، تکنیک یا اندیکاسیون تخصصی",
     points: 16,
-    rx: /(?:بیوسرامیک|بایودنتین|سمان\s+رزینی|زیرکونیا|لیتیوم|رابردم|اچینگ|سلف‌اچ|یونیورسال|هیپوکلریت|ایمپلنت\s+فوری|سینوس\s+لیفت|پرفوراسیون|اپن‌اپکس|اپکسیفیکاسیون|پالپوتومی|پری‌ایمپلنتیت|CBCT|\bMTA\b|\bBiodentine\b|\bNaOCl\b|\bEDTA\b)/i,
+    rx: /(?:بیوسرامیک|بایودنتین|سمان\s+رزینی|زیرکونیا|لیتیوم|رابردم|اچینگ|سلف‌اچ|یونیورسال|هیپوکلریت|ایمپلنت\s+فوری|سینوس\s+لیفت|پرفوراسیون|اپن‌اپکس|اپکسیفیکاسیون|پالپوتومی|پری‌ایمپلنتیت|پله\s+کانالی|لج|تورک|آرچ‌وایر|فایل\s+روتاری|CBCT|\bMTA\b|\bBiodentine\b|\bNaOCl\b|\bEDTA\b|\bLedge\b)/i,
   },
   {
     label: "پارامتر دقیق یا جمعیت هدف بالینی",
     points: 12,
-    rx: /(?:مولر|پرمولر|قدامی|خلفی|اطفال|کودکان|دیابت|بارداری|پوسیدگی\s+عمیق|عصب‌کشی‌شده|درمان\s+ریشه‌شده|\d+\s*(?:میلی‌?متر|درصد|ماه|سال|سانتی‌?متر|دقیقه|mm|%))/i,
+    rx: /(?:مولر|پرمولر|قدامی|خلفی|اطفال|کودکان|دیابت|بارداری|پوسیدگی\s+عمیق|عصب‌کشی‌شده|درمان\s+ریشه‌شده|کانال\s+منحنی|انحنای\s+ریشه|\d+\s*(?:میلی‌?متر|درصد|ماه|سال|سانتی‌?متر|دقیقه|درجه|mm|%))/i,
   },
 ];
 
 /**
  * Evaluates whether a proposed topic candidate is clinically specific enough
- * rather than a generic textbook 101 overview ("... چیست" / "آشنایی با ...").
+ * rather than a generic textbook 101 overview ("... چیست" / "آشنایی با ..." / chapter-level titles).
  */
 export function scoreTopicSpecificity(input: TopicSpecificityInput): TopicSpecificityResult {
   const title = String(input.title || "").trim();
@@ -140,10 +261,12 @@ export function scoreTopicSpecificity(input: TopicSpecificityInput): TopicSpecif
     score -= 22;
   }
 
+  let hasClinicalAnchor = false;
   for (const sig of SPECIFICITY_SIGNAL_GROUPS) {
     if (sig.rx.test(fullContext)) {
       score += sig.points;
       matchedSignals.push(sig.label);
+      hasClinicalAnchor = true;
     }
   }
 
@@ -152,19 +275,27 @@ export function scoreTopicSpecificity(input: TopicSpecificityInput): TopicSpecif
     matchedSignals.push("زاویه بالینی مشخص");
   }
 
+  // Chapter-level broad titles lacking concrete clinical comparison/lesion/protocol anchors must fail
+  if (!hasClinicalAnchor) {
+    score -= 18;
+    if (/(?:در\s+دندانپزشکی|مدیریت\s+و\s+اصول|کامل|جامع|مروری)/i.test(title)) {
+      genericPatternsHit.push("عنوان کتاب‌درسی بدون لنگر بالینی مشخص");
+    }
+  }
+
   if (genericPatternsHit.length > 0) {
     score -= 40 * genericPatternsHit.length;
   }
 
   score = Math.max(0, Math.min(100, Math.round(score)));
-  const isGeneric = genericPatternsHit.length > 0 || score < 55 || titleWords.length < 3;
+  const isGeneric = genericPatternsHit.length > 0 || !hasClinicalAnchor || score < 55 || titleWords.length < 3;
   const passed = !isGeneric && score >= 55;
 
   const reason = passed
     ? `موضوع از اختصاصیت بالینی کافی برخوردار است (امتیاز ${score}/100).`
     : genericPatternsHit.length > 0
       ? `موضوع بیش از حد کلی/کتاب‌درسی است (${genericPatternsHit.join("، ")})؛ امتیاز اختصاصیت: ${score}/100.`
-      : `موضوع فاقد تمرکز بالینی، مقایسه روش‌ها یا پروتکل دقیق است (امتیاز اختصاصیت ${score}/100 < ۵۵).`;
+      : `موضوع فاقد لنگر بالینی مشخص (مقایسه، ضایعه یا پروتکل گام‌به‌گام) است (امتیاز اختصاصیت ${score}/100).`;
 
   return {
     score,
@@ -173,6 +304,176 @@ export function scoreTopicSpecificity(input: TopicSpecificityInput): TopicSpecif
     reason,
     matchedSignals,
     genericPatternsHit,
+  };
+}
+
+export interface OutlineSectionLike {
+  heading?: string;
+  keyPoints?: string[];
+  targetWords?: number;
+  mustInclude?: string[];
+  plannedTables?: number;
+  hasTable?: boolean;
+  role?: string;
+}
+
+export interface OutlineStructureInput {
+  sections?: OutlineSectionLike[];
+  extraSections?: OutlineSectionLike[];
+  hasComparisonTable?: boolean;
+  plannedTablesCount?: number;
+}
+
+const DEEP_REQUIRED_OUTLINE_ROLES: Array<{ id: string; labelFa: string; rx: RegExp }> = [
+  {
+    id: "hook_objectives",
+    labelFa: "قلاب بالینی و اهداف یادگیری",
+    rx: /مقدمه|قلاب|اهداف\s+یادگیری|اهمیت\s+بالینی|چرا\s+مهم|hook|objective/i,
+  },
+  {
+    id: "definition_mechanism",
+    labelFa: "تعریف، مکانیسم و پاتوفیزیولوژی",
+    rx: /تعریف|مکانیسم|پاتوفیزیولوژی|ماهیت|بیومکانیک|آناتومی|mechanism|definition|pathophysiology/i,
+  },
+  {
+    id: "etiology_classification",
+    labelFa: "علل، اتیولوژی و طبقه‌بندی",
+    rx: /اتیولوژی|علل|عوامل|طبقه‌بندی|دسته‌بندی|انواع|ریسک|etiology|classification/i,
+  },
+  {
+    id: "differential_diagnosis_table",
+    labelFa: "تشخیص افتراقی / جدول مقایسه‌ای",
+    rx: /تشخیص\s+افتراقی|مقایسه|جدول\s+مقایسه|تمایز|differential|comparison/i,
+  },
+  {
+    id: "clinical_consequences",
+    labelFa: "پیامدهای بالینی و پیش‌آگهی",
+    rx: /پیامد|عواقب|عوارض\s+درمان‌نشده|اثر\s+بر|کاهش\s+طول|consequence|impact|sequelae/i,
+  },
+  {
+    id: "diagnostic_workup",
+    labelFa: "ارزیابی تشخیصی و رادیوگرافی",
+    rx: /تشخیصی|معاینه|رادیوگرافی|تست|ارزیابی\s+بالینی|CBCT|diagnostic|imaging|workup/i,
+  },
+  {
+    id: "prevention",
+    labelFa: "پروتکل پیشگیری",
+    rx: /پیشگیری|جلوگیری|اصول\s+ایمن|کنترل\s+ریسک|prevent|prophylaxis/i,
+  },
+  {
+    id: "step_by_step_management",
+    labelFa: "پروتکل گام‌به‌گام مدیریت/درمان",
+    rx: /پروتکل|گام‌به‌گام|مرحله‌به‌مرحله|مدیریت\s+بالینی|درمان|تکنیک|مراحل\s+اجرا|step-by-step|management|protocol/i,
+  },
+  {
+    id: "prognosis_limitations",
+    labelFa: "پیش‌آگهی، محدودیت‌ها و پیگیری",
+    rx: /پیش‌آگهی|محدودیت|پیگیری|موفقیت|بقا|prognosis|limitation|follow-?up/i,
+  },
+  {
+    id: "common_errors_complications",
+    labelFa: "خطاهای رایج و عوارض",
+    rx: /خطاهای\s+رایج|اشتباهات|عوارض|شکست|پرفوراسیون|شکستگی\s+ابزار|error|complication|pitfall/i,
+  },
+  {
+    id: "chairside_tips",
+    labelFa: "نکات عملی کنار صندلی (Chairside)",
+    rx: /کنار\s+صندلی|توصیه(?:‌|\s+)های\s+عملی|نکات\s+کاربردی|تصمیم‌گیری\s+سریع|chairside|practical\s+tip/i,
+  },
+  {
+    id: "teaching_case_study",
+    labelFa: "سناریوی بالینی فرضی (آموزشی)",
+    rx: /سناریوی\s+بالینی\s+فرضی|case\s+study|مورد\s+بالینی\s+آموزشی/i,
+  },
+  {
+    id: "summary_checklist_conclusion",
+    labelFa: "چک‌لیست خلاصه و جمع‌بندی",
+    rx: /چک‌لیست|جمع‌بندی|خلاصه|نتیجه‌گیری|checklist|summary|conclusion/i,
+  },
+];
+
+/**
+ * Validates whether an article outline meets the structural contract for its target depth
+ * (section count, HTML tables, reserve sections, planned word budget, and required clinical roles).
+ */
+export function validateOutlineStructure(
+  outline: OutlineStructureInput | null | undefined,
+  params: { contentDepth?: string | null; effectiveTargetWords: number; attempt?: number }
+): OutlineValidationResult {
+  const depth = normalizeContentDepth(params.contentDepth);
+  const sections = Array.isArray(outline?.sections) ? outline!.sections : [];
+  const extraSections = Array.isArray(outline?.extraSections) ? outline!.extraSections : [];
+  const attempt = Math.max(1, Number(params.attempt || 1));
+
+  const h2Count = sections.length;
+  const extraSectionsCount = extraSections.length;
+  const plannedTotalWords = sections.reduce((sum, s) => sum + Math.max(0, Number(s?.targetWords || 0)), 0);
+
+  let inferredTables = 0;
+  for (const s of sections) {
+    const secText = [s?.heading || "", ...(s?.keyPoints || []), ...(s?.mustInclude || []), s?.role || ""].join(" ");
+    if (Number(s?.plannedTables || 0) > 0) {
+      inferredTables += Number(s.plannedTables);
+    } else if (s?.hasTable || /جدول|مقایسه‌ای|چک‌لیست|ماتریس|table|<table>/i.test(secText)) {
+      inferredTables += 1;
+    }
+  }
+  const explicitTables = Number(outline?.plannedTablesCount || 0) + (outline?.hasComparisonTable ? 1 : 0);
+  const tableCount = Math.max(inferredTables, explicitTables);
+
+  const minH2 = depth === "deep" || depth === "comprehensive" ? 12 : depth === "detailed" ? 8 : depth === "standard" ? 6 : 4;
+  const minTables = depth === "deep" || depth === "comprehensive" ? 3 : depth === "detailed" ? 2 : depth === "standard" ? 1 : 0;
+  const minExtra = depth === "short" ? 1 : 2;
+
+  const combinedSectionTexts = sections.map((s) =>
+    [s?.heading || "", ...(s?.keyPoints || []), ...(s?.mustInclude || []), s?.role || ""].join(" ")
+  );
+  const fullOutlineCorpus = combinedSectionTexts.join("\n");
+
+  const rolesToCheck =
+    depth === "deep" || depth === "comprehensive"
+      ? DEEP_REQUIRED_OUTLINE_ROLES
+      : depth === "detailed"
+      ? DEEP_REQUIRED_OUTLINE_ROLES.filter((r) =>
+          ["hook_objectives", "differential_diagnosis_table", "step_by_step_management", "complications_and_errors", "teaching_case_study", "summary_checklist_conclusion"].includes(r.id)
+        )
+      : DEEP_REQUIRED_OUTLINE_ROLES.filter((r) =>
+          ["step_by_step_management", "summary_checklist_conclusion"].includes(r.id)
+        );
+
+  const missingRoles: string[] = [];
+  for (const role of rolesToCheck) {
+    if (!role.rx.test(fullOutlineCorpus)) {
+      missingRoles.push(role.labelFa);
+    }
+  }
+
+  const errors: string[] = [];
+  if (h2Count < minH2) {
+    errors.push(`تعداد بخش‌های H2 طرح (${h2Count}) کمتر از حداقل ${minH2} بخش برای عمق ${depth} است.`);
+  }
+  if (tableCount < minTables) {
+    errors.push(`تعداد جداول برنامه‌ریزی‌شده (${tableCount}) کمتر از حداقل ${minTables} جدول برای عمق ${depth} است.`);
+  }
+  if (extraSectionsCount < minExtra) {
+    errors.push(`تعداد بخش‌های ذخیره (extraSections=${extraSectionsCount}) کمتر از حداقل ${minExtra} است.`);
+  }
+  if (plannedTotalWords < params.effectiveTargetWords) {
+    errors.push(`مجموع کلمات برنامه‌ریزی‌شده طرح (${plannedTotalWords}) کمتر از هدف موثر (${params.effectiveTargetWords}) است.`);
+  }
+  if (missingRoles.length > 0) {
+    errors.push(`نقش‌های بالینی اجباری در طرح یافت نشدند: ${missingRoles.join("، ")}.`);
+  }
+
+  return {
+    valid: errors.length === 0,
+    h2Count,
+    tableCount,
+    extraSectionsCount,
+    plannedTotalWords,
+    missingRoles,
+    errors,
+    attempt,
   };
 }
 
@@ -323,6 +624,8 @@ export interface QualityAuditResult {
   unverifiedReferencesCount: number;
   persianRatio: number;
   wordCount: number;
+  terminologyFlags: TerminologyFlag[];
+  terminologyBlocked: boolean;
   sectionWordCounts: SectionWordCountItem[];
   genericityDiagnostics: GenericityDiagnostics;
   reviewerSummary: string;
@@ -399,12 +702,30 @@ const DENTAL_TERMINOLOGY_PATTERNS: Array<{
   },
 ];
 
+const NON_BODY_SECTION_HEADING_RX =
+  /^(?:منابع(?:\s+و\s+مآخذ)?|فهرست\s+منابع(?:\s+علمی(?:\s+تاییدشده)?)?|مراجع|references|سوالات\s+متداول(?:\s+بالینی)?|پرسش‌های\s+متداول(?:\s+بالینی)?|پرسش\s+و\s+پاسخ|faq|آزمون\s+خودآزمایی|خودآزمایی|آزمون\s+کوتاه|سوالات\s+آزمون|self[\s-]*test|quiz|سلب\s+مسئولیت(?:\s+پزشکی)?|تذکر\s+قانونی|disclaimer)\b/i;
+
+const BOILERPLATE_DISCLAIMER_TEXT_RX =
+  /این\s+(?:مقاله|مطلب)\s+صرفاً\s+جنبه\s+آموزش(?:ی|\s+علمی)\s+دارد\s+و\s+جایگزین\s+تشخیص/i;
+
+export function stripMarkupForWordCount(raw: string): string {
+  return String(raw || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, " ")
+    .replace(/^\s*[-*_]{3,}\s*$/gm, " ")
+    .replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, " ")
+    .replace(/\|/g, " ")
+    .replace(/[*_`~>]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function extractTextFromBlocks(blocks: DentalfyBlock[]): string {
   const parts: string[] = [];
   for (const b of blocks) {
     if (!b || b.value == null) continue;
-    // Never count transient image_slot metadata or media blocks toward article prose word count
-    if (b.type === "image_slot" || b.type === "image" || b.type === "video" || b.type === "pdf" || b.type === "divider") {
+    // Never count transient image_slot metadata, media blocks, quiz widgets, or captions toward article prose
+    if (b.type === "image_slot" || b.type === "image" || b.type === "video" || b.type === "pdf" || b.type === "divider" || b.type === "quiz") {
       continue;
     }
     if (typeof b.value === "string") {
@@ -413,15 +734,97 @@ export function extractTextFromBlocks(blocks: DentalfyBlock[]): string {
       const v = b.value as Record<string, any>;
       if (v.text) parts.push(String(v.text));
       if (v.title) parts.push(String(v.title));
-      if (v.caption) parts.push(String(v.caption));
       if (v.code) parts.push(String(v.code));
-      if (v.question) parts.push(String(v.question));
       if (Array.isArray(v.items)) {
         parts.push(v.items.map((i: any) => (typeof i === "string" ? i : JSON.stringify(i))).join(" "));
       }
     }
   }
-  return parts.join(" ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return stripMarkupForWordCount(parts.join(" "));
+}
+
+/**
+ * Extracts ONLY clinical article body text for length accounting:
+ * Excludes FAQ sections, self-test quiz sections/blocks, references lists,
+ * medical disclaimers, image captions/alt text, HTML chrome, and markdown syntax.
+ */
+export function extractBodyTextFromBlocks(blocks: DentalfyBlock[]): string {
+  const parts: string[] = [];
+  let inExcludedNonBodySection = false;
+
+  for (const b of blocks) {
+    if (!b || b.value == null) continue;
+    if (b.type === "heading") {
+      const v = (typeof b.value === "object" && b.value !== null ? (b.value as any) : {}) as Record<string, any>;
+      const level = String(v.level || "h2").toLowerCase();
+      const headingText = String(v.text || (typeof b.value === "string" ? b.value : "")).trim();
+      if (level === "h2" || level === "2" || level === "h1") {
+        inExcludedNonBodySection = NON_BODY_SECTION_HEADING_RX.test(headingText);
+      } else if (NON_BODY_SECTION_HEADING_RX.test(headingText)) {
+        inExcludedNonBodySection = true;
+      }
+      if (!inExcludedNonBodySection && headingText) {
+        parts.push(headingText);
+      }
+      continue;
+    }
+
+    if (inExcludedNonBodySection) continue;
+    if (b.type === "image_slot" || b.type === "image" || b.type === "video" || b.type === "pdf" || b.type === "divider" || b.type === "quiz") {
+      continue;
+    }
+
+    let rawText = "";
+    if (typeof b.value === "string") {
+      rawText = b.value;
+    } else if (typeof b.value === "object") {
+      const v = b.value as Record<string, any>;
+      if (b.type === "html" && v.code) rawText = String(v.code);
+      else if (b.type === "list" && Array.isArray(v.items)) {
+        rawText = v.items.map((i: any) => (typeof i === "string" ? i : String(i?.text || i?.label || ""))).join(" ");
+      } else {
+        rawText = [v.text, v.title].filter(Boolean).map(String).join(" ");
+      }
+    }
+
+    if (!rawText || BOILERPLATE_DISCLAIMER_TEXT_RX.test(rawText)) {
+      continue;
+    }
+    const clean = stripMarkupForWordCount(rawText);
+    if (clean) parts.push(clean);
+  }
+
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+export function countBodyWords(blocks: DentalfyBlock[]): number {
+  const txt = extractBodyTextFromBlocks(blocks);
+  return txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+}
+
+export function countParagraphs(blocks: DentalfyBlock[]): number {
+  let count = 0;
+  let inExcluded = false;
+  for (const b of blocks) {
+    if (!b) continue;
+    if (b.type === "heading") {
+      const v = (typeof b.value === "object" && b.value !== null ? (b.value as any) : {}) as Record<string, any>;
+      const h = String(v.text || (typeof b.value === "string" ? b.value : "")).trim();
+      const lvl = String(v.level || "h2").toLowerCase();
+      if (lvl === "h2" || lvl === "2") inExcluded = NON_BODY_SECTION_HEADING_RX.test(h);
+      continue;
+    }
+    if (inExcluded) continue;
+    if (b.type === "text" || b.type === "quote") {
+      const txt = extractSingleBlockText(b);
+      if (txt && txt.split(/\s+/).filter(Boolean).length >= 8 && !BOILERPLATE_DISCLAIMER_TEXT_RX.test(txt)) {
+        count++;
+      }
+    } else if (b.type === "list") {
+      count++;
+    }
+  }
+  return count;
 }
 
 const BANNED_GENERIC_OPENERS: RegExp[] = [
@@ -479,7 +882,7 @@ export function analyzeSectionSpecificityAndGenericity(
   let currentSec: { heading: string; words: number; hasConcreteElement: boolean } | null = null;
 
   const isExemptNonBodyHeading = (h: string) =>
-    /^(منابع|فهرست\s+منابع|مراجع|references|سوالات\s+متداول|سوالات\s+متداول\s+بالینی|پرسش‌های\s+متداول|پرسش\s+و\s+پاسخ|faq)$/i.test(
+    /^(منابع(?:\s+علمی(?:\s+و\s+مراجع(?:\s+تاییدشده)?)?)?|فهرست\s+منابع|مراجع|references|سوالات\s+متداول(?:\s+بالینی)?|پرسش‌های\s+متداول|پرسش\s+و\s+پاسخ|faq|آزمون(?:\s+کوتاه)?\s+خودارزیابی(?:\s+بالینی)?)$/i.test(
       h.trim()
     );
 
@@ -1005,12 +1408,15 @@ function isCriticalClinicalOrCitationNote(msg: string): boolean {
  * Every point in `overallScore` is strictly reproducible from `dimensionBreakdown`.
  */
 export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAuditResult {
+  const bodyText = extractBodyTextFromBlocks(input.blocks);
   const fullText = `${input.title} ${input.summary} ${extractTextFromBlocks(input.blocks)}`;
+  const bodyWordsList = bodyText.split(/\s+/).filter(Boolean);
+  const wordCount = bodyWordsList.length;
   const words = fullText.split(/\s+/).filter(Boolean);
-  const wordCount = words.length;
   const persianRatio = computePersianCharacterRatio(fullText);
   const terminology = analyzeDentalTerminology(fullText);
   const garbledPersianHits = detectGarbledPersianDentalTerms(fullText);
+  const terminologyValidation = validatePersianDentalTerminology(fullText, { blockingErrorThreshold: 2 });
 
   const headingsCount = input.blocks.filter((b) => b.type === "heading").length;
   const hasChecklistOrTable = input.blocks.some((b) => {
@@ -1036,7 +1442,7 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   }
 
   const effectiveMinWordCount = Math.max(100, Number(input.minWordCount ?? 250) || 250);
-  const depthProfile = getDepthProfile(input.contentDepth);
+  const depthProfile = getDepthProfile(input.contentDepth || "standard");
   const inferredTargetWords =
     input.targetWordCount ??
     (effectiveMinWordCount >= 600 ? depthProfile.targetWords : null);
@@ -1586,7 +1992,12 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
 
   // Strictly reproducible overallScore computed directly from dimensionBreakdown
   const weightedSum = dimensionBreakdown.reduce((sum, item) => sum + item.actualScore * item.weight, 0);
-  const overallScore = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(1)) : 0;
+  let overallScore = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(1)) : 0;
+
+  // Hard Workstream H cap: an article below effectiveMinWordCount can NEVER score > 60
+  if (wordCount < effectiveMinWordCount) {
+    overallScore = Math.min(overallScore, 60);
+  }
 
   // Determine ALL gate failure reasons explicitly (never blame a minor note for failing)
   const gateFailureReasons: string[] = [];
@@ -1610,7 +2021,15 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   }
   if (wordCount < effectiveMinWordCount) {
     const thresholdLabel = effectiveMinWordCount === 250 ? "۲۵۰ کلمه" : `${effectiveMinWordCount} کلمه`;
-    gateFailureReasons.push(`طول مقاله (${wordCount} کلمه) کمتر از حداقل مجاز ${thresholdLabel} است.`);
+    gateFailureReasons.push(`طول بدنه مقاله (${wordCount} کلمه) کمتر از حداقل مجاز ${thresholdLabel} است.`);
+  }
+  if (terminologyValidation.blocked) {
+    gateFailureReasons.push(
+      `تعداد خطاهای واژگانی/املای تخصصی دندانپزشکی (${terminologyValidation.errorCount} مورد) از حد مجاز بیشتر است: ${terminologyValidation.flags
+        .filter((f) => f.kind === "garbled_spelling")
+        .map((f) => `${f.term} ← ${f.suggestion}`)
+        .join("، ")}`
+    );
   }
   if (strictAntiGeneric) {
     if (genericityDiagnostics.repeatedParagraphsCount >= 2) {
@@ -1672,6 +2091,8 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     unverifiedReferencesCount: refValidation.unverifiedCount,
     persianRatio: Number(persianRatio.toFixed(3)),
     wordCount,
+    terminologyFlags: terminologyValidation.flags,
+    terminologyBlocked: terminologyValidation.blocked,
     sectionWordCounts: genericityDiagnostics.sectionWordCounts,
     genericityDiagnostics,
     reviewerSummary,

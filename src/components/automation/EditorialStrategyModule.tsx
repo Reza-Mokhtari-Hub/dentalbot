@@ -196,6 +196,7 @@ export const ARTICLE_LENGTH_OPTIONS = [
   { value: "short", label: "خلاصه کلینیکی (هدف ۱۰۰۰ · حداقل ۸۰۰ کلمه)" },
   { value: "standard", label: "استاندارد آکادمیک (هدف ۲۰۰۰ · حداقل ۱۶۰۰ کلمه)" },
   { value: "detailed", label: "تفصیلی تخصصی (هدف ۲۸۰۰ · حداقل ۲۲۴۰ کلمه)" },
+  { value: "deep", label: "جامع بالینی / عمیق (هدف ۳۵۰۰ · حداقل ۲۸۰۰ کلمه — پیش‌فرض)" },
   { value: "comprehensive", label: "مرجع جامع (هدف ۳۵۰۰ · حداقل ۲۸۰۰ کلمه)" },
 ];
 
@@ -209,8 +210,8 @@ export function EditorialStrategyModule({
 
   // Section 5: Generation Defaults state
   const [genFormat, setGenFormat] = React.useState("comprehensive_guide");
-  const [genDepth, setGenDepth] = React.useState("standard");
-  const [genWordCount, setGenWordCount] = React.useState(2000);
+  const [genDepth, setGenDepth] = React.useState("deep");
+  const [genWordCount, setGenWordCount] = React.useState(3500);
   const [genAudience, setGenAudience] = React.useState("دانشجویان دندانپزشکی و دندانپزشکان عمومی");
   const [genEnableImages, setGenEnableImages] = React.useState(true);
   const [genRequireDisclaimer, setGenRequireDisclaimer] = React.useState(true);
@@ -344,8 +345,8 @@ export function EditorialStrategyModule({
     if (settings) {
       if (settings.generationDefaults) {
         setGenFormat(settings.generationDefaults.defaultFormat || "comprehensive_guide");
-        setGenDepth(settings.generationDefaults.defaultDepth || "standard");
-        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 2000));
+        setGenDepth(settings.generationDefaults.defaultDepth || "deep");
+        setGenWordCount(Number(settings.generationDefaults.defaultWordCount || 3500));
         setGenAudience(settings.generationDefaults.defaultAudience || "دانشجویان دندانپزشکی و دندانپزشکان عمومی");
         setGenEnableImages(settings.generationDefaults.enableImages !== false);
         setGenRequireDisclaimer(settings.generationDefaults.requireClinicalDisclaimer !== false);
@@ -1065,6 +1066,27 @@ export function EditorialStrategyModule({
           }}
           className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4"
         >
+          {(() => {
+            const activeVersion = versions.find((v) => v.is_active) || versions[0];
+            if (!activeVersion) return null;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 font-black tabular-nums">
+                    نسخه فعال: #{Number(activeVersion.version_number || 1).toLocaleString("fa-IR")}
+                  </span>
+                  {activeVersion.change_summary && (
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                      {activeVersion.change_summary}
+                    </span>
+                  )}
+                </div>
+                <span dir="ltr" className="font-mono text-[10px] text-slate-400">
+                  {activeVersion.id}
+                </span>
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-1">
               <label htmlFor="pr-lang" className="text-xs font-bold block">

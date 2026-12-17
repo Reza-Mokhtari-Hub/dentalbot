@@ -343,6 +343,75 @@ export interface SectionWordCountItem {
   isReserveSection?: boolean;
 }
 
+export interface EffectiveDepthConfig {
+  depth: string;
+  targetWords: number;
+  minWords: number;
+  sectionCount: number;
+  wordsPerSection?: number;
+  promptVersionNumber?: number | null;
+  promptVersionId?: string | null;
+  sources?: {
+    depth?: string;
+    targetWords?: string;
+    minWords?: string;
+    sectionCount?: string;
+  };
+}
+
+export interface TerminologyFlagItem {
+  term?: string;
+  english?: string;
+  issue?: string;
+  type?: string;
+  suggestion?: string;
+  excerpt?: string;
+}
+
+export interface TopicCandidateItem {
+  title?: string;
+  englishQuery?: string;
+  clinicalAngle?: string;
+  specificityScore?: number;
+  duplicateScore?: number;
+  selected?: boolean;
+  rejectedReason?: string | null;
+}
+
+export interface OutlineValidationSummary {
+  valid?: boolean;
+  h2Count?: number;
+  requiredSections?: number;
+  reserveCount?: number;
+  errors?: string[];
+  warnings?: string[];
+}
+
+export interface ModelDecisionEvent {
+  stage?: string;
+  taskKey?: string;
+  providerId?: string;
+  modelId?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
+  isIndependentReview?: boolean;
+  selectionSource?: string | null;
+  timestamp?: string;
+}
+
+export interface AiCallEventItem {
+  stage?: string;
+  taskKey?: string;
+  providerId?: string;
+  modelId?: string;
+  latencyMs?: number;
+  finishReason?: string | null;
+  wordCount?: number;
+  success?: boolean;
+  error?: string | null;
+  timestamp?: string;
+}
+
 export interface QuickWriterTestResult {
   success: boolean;
   error?: string;
@@ -354,6 +423,10 @@ export interface QuickWriterTestResult {
   minAcceptableWords?: number;
   generatedWords: number;
   lengthRatio: number;
+  lengthObedienceRatio?: number;
+  glossaryAccuracy?: number | null;
+  terminologyErrorCount?: number;
+  terminologyFlags?: TerminologyFlagItem[];
   meetsThreshold80: boolean;
   durationMs: number;
   finishReason: string | null;
@@ -372,6 +445,24 @@ export async function runQuickWriterTest(payload?: {
   return autoApi<QuickWriterTestResult>("/ai/quick-writer-test", {
     method: "POST",
     body: payload || {},
+  });
+}
+
+export async function retryJobExpansion(
+  jobId: string,
+  options?: { waitForCompletion?: boolean }
+) {
+  return autoApi<{
+    success: boolean;
+    jobId: string;
+    expansionRetryCount?: number;
+    queueId?: string;
+    status?: string;
+    dispatchedVia?: string;
+    error?: string;
+  }>(`/jobs/${encodeURIComponent(jobId)}/retry-expansion`, {
+    method: "POST",
+    body: { waitForCompletion: Boolean(options?.waitForCompletion) },
   });
 }
 

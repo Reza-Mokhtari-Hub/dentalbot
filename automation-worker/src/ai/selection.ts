@@ -1,4 +1,11 @@
 import type { CanonicalTaskType, D1DatabaseLike, ProviderHealthStatus, ProviderProtocol } from "../types.ts";
+import {
+  getCachedBenchmarksMap,
+  LONG_OUTPUT_BENCHMARK_TARGET_WORDS,
+  LONG_OUTPUT_FALLBACK_MIN_RATIO,
+  LONG_OUTPUT_RANK1_MIN_RATIO,
+  type ModelBenchmarkRecord,
+} from "./benchmarks.ts";
 import { getAiOrchestrationConfig, hasTable, hasColumn, type AiScoringWeights } from "./config.ts";
 import { evaluateModelAttemptGate, isTimestampAfter, parseUtcMs, sanitizeIncorrectProviderCooldowns } from "./health.ts";
 import { getProviderKeyPoolAvailabilityMap } from "./keyPool.ts";
@@ -41,6 +48,9 @@ export interface ScoredModelCandidate {
   preferenceMode?: "pinned" | "preferred" | "fallback" | null;
   preferenceRank?: number | null;
   preferenceAssignedBy?: "auto" | "manual" | null;
+  lengthObedienceRatio?: number | null;
+  glossaryAccuracy?: number | null;
+  isUnbenchmarked?: boolean;
   source: "route_chain" | "auto_discovered";
 }
 
@@ -89,18 +99,45 @@ function computeCostScore(isFreeTier: number | null, billingTier: string): numbe
   return 35;
 }
 
-function inferModelCapabilityQuality(modelId: string, contextWindow: number | null): number {
-  const lower = modelId.toLowerCase();
-  let q = 72;
-  if (lower.includes("70b") || lower.includes("72b") || lower.includes("pro") || lower.includes("claude-3-7") || lower.includes("sonnet") || lower.includes("gpt-4o") || lower.includes("gemini-2.5") || lower.includes("gemini-3") || lower.includes("gemini-4")) {
-    q = 88;
-  } else if (lower.includes("flash") || lower.includes("32b") || lower.includes("27b") || lower.includes("mini")) {
-    q = 80;
-  } else if (lower.includes("8b") || lower.includes("nano") || lower.includes("tiny")) {
-    q = 65;
+const DEFAULT_UNBENCHMARKED_QUALITY_PRIOR = 70;
+
+const LONG_OUTPUT_GATED_TASKS = new Set<CanonicalTaskType>([
+  "article_drafting",
+  "article_expansion",
+  "article_rewriting",
+  "article_outline",
+]);
+
+function computeMeasuredQualityScore(
+  bm: ModelBenchmarkRecord | undefined,
+  compatQualityScore: unknown
+): { qualityScore: number; isUnbenchmarked: boolean } {
+  const explicitCompat = Number(compatQualityScore);
+  const hasBm = Boolean(bm && bm.benchmarkStatus !== "NOT_RUN" && bm.benchmarkStatus !== "ERROR");
+  if (!hasBm || !bm) {
+    return {
+      qualityScore:
+        Number.isFinite(explicitCompat) && explicitCompat > 0
+          ? explicitCompat
+          : DEFAULT_UNBENCHMARKED_QUALITY_PRIOR,
+      isUnbenchmarked: true,
+    };
   }
-  if (contextWindow && contextWindow >= 64000) q = Math.min(100, q + 4);
-  return q;
+  const lenRatio = Math.min(
+    1,
+    Math.max(0, bm.lengthObedienceRatio ?? bm.longOutputLengthRatio ?? bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS)
+  );
+  const persianRatio = Math.min(1, Math.max(0, bm.persianRatio ?? 0.5));
+  const glossaryAcc = Math.min(1, Math.max(0, bm.glossaryAccuracy ?? (bm.persianPassed ? 0.9 : 0.6)));
+  const jsonBonus = bm.longOutputJsonValid ? 10 : 0;
+  const measured = Math.round(Math.max(10, Math.min(100, lenRatio * 40 + persianRatio * 30 + glossaryAcc * 20 + jsonBonus)));
+  return {
+    qualityScore:
+      Number.isFinite(explicitCompat) && explicitCompat > 0
+        ? Math.round((measured * 0.65 + explicitCompat * 0.35))
+        : measured,
+    isUnbenchmarked: false,
+  };
 }
 
 export async function selectModelCandidatesForTask(
@@ -119,7 +156,8 @@ export async function selectModelCandidatesForTask(
   // Safely auto-heal any provider mistakenly placed in cooldown by a model-specific failure
   await sanitizeIncorrectProviderCooldowns(db);
 
-  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol, keyPoolAvailability] = await Promise.all([
+  const nowDate = options?.now || new Date();
+  const [settings, orchConfig, hasMh, hasCompat, hasTaskCfg, hasPrefsTable, hasTextOutputCol, keyPoolAvailability, benchmarkMap] = await Promise.all([
     db.prepare("SELECT free_only_mode, allow_paid_fallback FROM automation_settings WHERE id = 'default'").first<{
       free_only_mode: number;
       allow_paid_fallback: number;
@@ -131,6 +169,7 @@ export async function selectModelCandidatesForTask(
     hasTable(db, "task_model_preferences"),
     hasColumn(db, "provider_models", "supports_text_output"),
     getProviderKeyPoolAvailabilityMap(db, nowIso),
+    getCachedBenchmarksMap(db, nowDate),
   ]);
 
   const freeOnlyMode = settings ? Boolean(settings.free_only_mode) : true;
@@ -686,6 +725,29 @@ export async function selectModelCandidatesForTask(
       continue;
     }
 
+    const bm = benchmarkMap.get(key);
+    const hasMeasuredBm = Boolean(bm && bm.benchmarkStatus !== "NOT_RUN" && bm.benchmarkStatus !== "ERROR");
+    const measuredLengthRatio =
+      hasMeasuredBm && bm
+        ? bm.lengthObedienceRatio ?? bm.longOutputLengthRatio ?? Number((bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
+        : null;
+
+    if (LONG_OUTPUT_GATED_TASKS.has(spec.canonicalKey) && hasMeasuredBm && bm) {
+      if (!bm.longOutputJsonValid || (measuredLengthRatio !== null && measuredLengthRatio < LONG_OUTPUT_RANK1_MIN_RATIO)) {
+        pushRejected({
+          providerId: String(r.providerId),
+          providerName: String(r.providerName),
+          modelId: String(r.modelId),
+          reasonCode: "BENCHMARK_LENGTH_BELOW_70_PERCENT",
+          reasonDetail: `عملکرد مدل در بنچمارک طول (${measuredLengthRatio !== null ? Math.round(measuredLengthRatio * 100) : 0}٪ هدف) کمتر از ۷۰٪ بوده و برای وظایف نگارش/ساختار بلند مجاز نیست`,
+          nextRetryAt: null,
+          rejectionScope: "task",
+          isPermanent: false,
+        });
+        continue;
+      }
+    }
+
     // Multi-factor weighted score (0-100)
     const mhScore = mh
       ? Number(mh.health_score ?? 65)
@@ -706,14 +768,12 @@ export async function selectModelCandidatesForTask(
     const reliabilityScore =
       usage && usage.total > 0 ? Math.round((usage.ok / usage.total) * 100) : 75;
 
-    const qualityScore = compat?.quality_score
-      ? Number(compat.quality_score)
-      : inferModelCapabilityQuality(String(r.modelId), contextWindow);
+    const { qualityScore, isUnbenchmarked } = computeMeasuredQualityScore(bm, compat?.quality_score);
 
     const speedScore = computeSpeedScore(
       mh?.avg_latency_ms !== null && mh?.avg_latency_ms !== undefined
         ? Number(mh.avg_latency_ms)
-        : usage?.avgLatency ?? null
+        : usage?.avgLatency ?? bm?.benchmarkLatencyMs ?? null
     );
     const costScore = computeCostScore(r.isFreeTier ?? null, String(r.billingTier || "unknown"));
 
@@ -800,6 +860,9 @@ export async function selectModelCandidatesForTask(
           : null,
       preferenceRank: pref ? Number(pref.priority_rank || 1) : null,
       preferenceAssignedBy: pref ? (pref.assigned_by === "manual" ? "manual" : "auto") : null,
+      lengthObedienceRatio: measuredLengthRatio,
+      glossaryAccuracy: hasMeasuredBm && bm ? bm.glossaryAccuracy : null,
+      isUnbenchmarked,
       source: entry.source,
     });
   }
@@ -846,6 +909,34 @@ export async function selectModelCandidatesForTask(
     return a.modelId.localeCompare(b.modelId);
   });
 
+  // Enforce < 0.80 measured length_obedience_ratio block on fallback slots (index >= 1)
+  const finalCandidates: ScoredModelCandidate[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (
+      i >= 1 &&
+      LONG_OUTPUT_GATED_TASKS.has(spec.canonicalKey) &&
+      c.isUnbenchmarked === false &&
+      typeof c.lengthObedienceRatio === "number" &&
+      c.lengthObedienceRatio < LONG_OUTPUT_FALLBACK_MIN_RATIO
+    ) {
+      rejectedCandidates.push({
+        providerId: c.providerId,
+        providerName: c.providerName,
+        modelId: c.modelId,
+        reasonCode: "BENCHMARK_LENGTH_BELOW_80_PERCENT",
+        reasonDetail: `نسبت پایبندی به طول در بنچمارک (${Math.round(c.lengthObedienceRatio * 100)}٪) کمتر از ۸۰٪ است و برای جایگاه پشتیبان مسدود شده است`,
+        nextRetryAt: null,
+        rejectionScope: "task",
+        isPermanent: false,
+        preferenceMode: c.preferenceMode || null,
+        preferenceRank: c.preferenceRank || null,
+      });
+      continue;
+    }
+    finalCandidates.push(c);
+  }
+
   const sortedRetries = retryTimes
     .filter((t) => isTimestampAfter(t, nowIso))
     .sort((a, b) => (parseUtcMs(a) ?? 0) - (parseUtcMs(b) ?? 0));
@@ -856,7 +947,7 @@ export async function selectModelCandidatesForTask(
     fallbackPolicy,
     minQualityThreshold,
     weights: orchConfig.weights,
-    candidates,
+    candidates: finalCandidates,
     rejectedCandidates,
     earliestRetryAt: sortedRetries[0] || null,
   };

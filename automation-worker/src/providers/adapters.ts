@@ -2143,24 +2143,39 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
           result?.choices?.[0]?.message?.content ??
           ""
       );
+      const rawFinish =
+        result?.finish_reason ??
+        result?.finishReason ??
+        result?.choices?.[0]?.finish_reason ??
+        result?.choices?.[0]?.finishReason ??
+        null;
+      const finishReason = rawFinish ? String(rawFinish) : null;
+      const truncated =
+        finishReason === "length" ||
+        finishReason === "max_tokens" ||
+        finishReason === "MAX_TOKENS";
       if (!text.trim()) {
         throw new ProviderApiError({
-          category: "empty_response",
+          category: truncated ? "output_truncated" : "empty_response",
           httpStatus: 200,
           retryable: true,
           skipModelImmediately: false,
-          retryAfterSeconds: 2,
-          message: "Workers AI returned empty text",
+          retryAfterSeconds: truncated ? 0 : 2,
+          message: truncated
+            ? "Workers AI binding truncated output before emitting text"
+            : "Workers AI returned empty text",
         });
       }
       return {
         text,
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
+        promptTokens: Number(result?.usage?.prompt_tokens || 0),
+        completionTokens: Number(result?.usage?.completion_tokens || 0),
+        totalTokens: Number(result?.usage?.total_tokens || 0),
         latencyMs: Date.now() - start,
         estimatedCostUsd: 0,
         isCostEstimated: true,
+        finishReason,
+        truncated,
       };
     }
 
@@ -2188,26 +2203,53 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
       req.timeoutMs || 45000
     );
     if (!res.ok) throw new ProviderApiError(this.classifyError(res.status, raw, res.headers));
-    const parsed = JSON.parse(raw) as { result?: { response?: string; choices?: Array<{ message?: { content?: string } }> } };
+    const parsed = JSON.parse(raw) as {
+      result?: {
+        response?: string;
+        finish_reason?: string;
+        finishReason?: string;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        choices?: Array<{
+          finish_reason?: string;
+          finishReason?: string;
+          message?: { content?: string };
+        }>;
+      };
+    };
     const text = String(parsed.result?.response ?? parsed.result?.choices?.[0]?.message?.content ?? "");
+    const rawFinish =
+      parsed.result?.finish_reason ??
+      parsed.result?.finishReason ??
+      parsed.result?.choices?.[0]?.finish_reason ??
+      parsed.result?.choices?.[0]?.finishReason ??
+      null;
+    const finishReason = rawFinish ? String(rawFinish) : null;
+    const truncated =
+      finishReason === "length" ||
+      finishReason === "max_tokens" ||
+      finishReason === "MAX_TOKENS";
     if (!text.trim()) {
       throw new ProviderApiError({
-        category: "empty_response",
+        category: truncated ? "output_truncated" : "empty_response",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,
-        retryAfterSeconds: 2,
-        message: "Workers AI REST API returned empty text",
+        retryAfterSeconds: truncated ? 0 : 2,
+        message: truncated
+          ? "Workers AI REST API truncated output before emitting text"
+          : "Workers AI REST API returned empty text",
       });
     }
     return {
       text,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
+      promptTokens: Number(parsed.result?.usage?.prompt_tokens || 0),
+      completionTokens: Number(parsed.result?.usage?.completion_tokens || 0),
+      totalTokens: Number(parsed.result?.usage?.total_tokens || 0),
       latencyMs: Date.now() - start,
       estimatedCostUsd: 0,
       isCostEstimated: true,
+      finishReason,
+      truncated,
     };
   }
 

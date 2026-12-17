@@ -28,16 +28,25 @@ import {
   evaluateDuplicateContent,
   normalizeEditorialText,
 } from "../editorial/dedupe.ts";
+import {
+  formatGlossaryInjection,
+  repairGarbledPersianDentalTerms,
+  validatePersianDentalTerminology,
+} from "../editorial/glossary.ts";
 import { composeLayeredSystemPrompt } from "../editorial/prompts.ts";
 import {
   DEFAULT_MIN_WORD_COUNT_DEEP,
   DEFAULT_MIN_WORD_COUNT_STANDARD,
   MIN_WORD_COUNT_RATIO,
   analyzeSectionSpecificityAndGenericity,
+  countBodyWords,
   detectGarbledPersianDentalTerms,
   evaluateArticleQuality,
   getDepthProfile,
+  normalizeContentDepth,
+  resolveEffectiveDepthConfig,
   scoreTopicSpecificity,
+  validateOutlineStructure,
   type SectionWordCountItem,
 } from "../editorial/quality.ts";
 import { recordActivityLog, redactSensitiveString } from "../logging/logger.ts";
@@ -59,19 +68,24 @@ import {
 import {
   buildResearchSubQueries,
   buildSectionEvidencePackets,
+  filterAndDedupeDentalReferences,
   gatherVerifiedDentalResearch,
 } from "../research/sources.ts";
 import { sanitizeUntrustedResearchText } from "../security/crypto.ts";
 import type {
+  AiCallEvent,
   ArticleFormat,
   ArticleLength,
   DentalfyBlock,
   D1DatabaseLike,
+  EffectiveDepthConfig,
   JobStatus,
+  OutlineValidationResult,
   QualityWeights,
   StepExecutionState,
   StepExecutionType,
   StepLifecycleEvent,
+  TerminologyFlag,
   VerifiedReference,
   WorkerEnv,
 } from "../types.ts";
@@ -229,6 +243,7 @@ interface SchemaCapabilities {
   hasLongArticleCols: boolean;
   hasPhase3DiagnosticsCols: boolean;
   hasAuditGapsCols: boolean;
+  hasMasterFixCols: boolean;
 }
 
 async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabilities> {
@@ -244,6 +259,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasLongArticleCols,
     hasPhase3DiagnosticsCols,
     hasAuditGapsCols,
+    hasMasterFixCols,
   ] = await Promise.all([
     hasColumn(db, "job_steps", "execution_type"),
     hasColumn(db, "article_jobs", "last_heartbeat_at"),
@@ -256,6 +272,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasColumn(db, "automation_settings", "min_word_count_standard"),
     hasColumn(db, "article_jobs", "image_diagnostics_json"),
     hasColumn(db, "article_jobs", "section_reviews_json"),
+    hasColumn(db, "article_jobs", "effective_config_json"),
   ]);
   return {
     hasStepVisibilityCols,
@@ -269,6 +286,7 @@ async function getSchemaCapabilities(db: D1DatabaseLike): Promise<SchemaCapabili
     hasLongArticleCols,
     hasPhase3DiagnosticsCols,
     hasAuditGapsCols,
+    hasMasterFixCols,
   };
 }
 
@@ -402,48 +420,52 @@ async function persistSubmissionEvidence(
 export function resolveTargetAndMinWords(
   job: Record<string, any> | null | undefined,
   settings: Record<string, any> | null | undefined,
-  hasLongArticleCols: boolean
-): { effectiveTargetWords: number; effectiveMinWords: number; contentDepth: string; recommendedSections: number } {
-  const contentDepth = String(job?.content_depth || "standard").toLowerCase();
-  const profile = getDepthProfile(contentDepth);
-  const explicitTarget =
-    job?.target_word_count && Number(job.target_word_count) > 0 ? Number(job.target_word_count) : 0;
-
-  const effectiveTargetWords = explicitTarget > 0 ? explicitTarget : profile.targetWords;
+  hasLongArticleCols: boolean,
+  extras?: {
+    generationDefaultsDepth?: string | null;
+    categoryMinWords?: number | null;
+    categoryTargetWords?: number | null;
+    promptVersionNumber?: number | null;
+    promptVersionId?: string | null;
+  }
+): {
+  effectiveTargetWords: number;
+  effectiveMinWords: number;
+  contentDepth: string;
+  recommendedSections: number;
+  effectiveConfig: EffectiveDepthConfig;
+} {
+  const cfg = resolveEffectiveDepthConfig({
+    jobContentDepth: job?.content_depth ?? null,
+    generationDefaultsDepth: extras?.generationDefaultsDepth ?? "deep",
+    jobTargetWordCount: job?.target_word_count ? Number(job.target_word_count) : null,
+    categoryMinWords: extras?.categoryMinWords ?? null,
+    categoryTargetWords: extras?.categoryTargetWords ?? null,
+    settingsMinStandard: settings?.min_word_count_standard ?? DEFAULT_MIN_WORD_COUNT_STANDARD,
+    settingsMinDeep: settings?.min_word_count_deep ?? DEFAULT_MIN_WORD_COUNT_DEEP,
+    promptVersionNumber: extras?.promptVersionNumber ?? null,
+    promptVersionId: extras?.promptVersionId ?? null,
+  });
 
   if (!hasLongArticleCols) {
+    const explicitTarget =
+      job?.target_word_count && Number(job.target_word_count) > 0 ? Number(job.target_word_count) : 0;
+    const legacyMin = explicitTarget > 0 ? Math.max(250, Math.round(explicitTarget * 0.8)) : 250;
     return {
-      effectiveTargetWords,
-      effectiveMinWords: explicitTarget > 0 ? Math.max(250, Math.round(explicitTarget * 0.8)) : 250,
-      contentDepth: profile.key,
-      recommendedSections: profile.sectionCount,
+      effectiveTargetWords: explicitTarget > 0 ? explicitTarget : cfg.targetWords,
+      effectiveMinWords: legacyMin,
+      contentDepth: cfg.depth,
+      recommendedSections: cfg.sectionCount,
+      effectiveConfig: { ...cfg, minWords: legacyMin },
     };
   }
 
-  const settingsMinStd = Math.max(300, Number(settings?.min_word_count_standard ?? DEFAULT_MIN_WORD_COUNT_STANDARD));
-  const settingsMinDeep = Math.max(600, Number(settings?.min_word_count_deep ?? DEFAULT_MIN_WORD_COUNT_DEEP));
-
-  let effectiveMinWords: number;
-  if (explicitTarget > 0) {
-    effectiveMinWords = Math.max(300, Math.round(explicitTarget * MIN_WORD_COUNT_RATIO));
-  } else if (profile.key === "short") {
-    effectiveMinWords = Math.min(profile.minWords, Math.max(profile.minWords, settingsMinStd));
-  } else if (profile.key === "comprehensive") {
-    effectiveMinWords = Math.max(profile.minWords, settingsMinDeep);
-  } else if (profile.key === "detailed") {
-    effectiveMinWords =
-      settingsMinDeep === DEFAULT_MIN_WORD_COUNT_DEEP
-        ? profile.minWords
-        : Math.max(profile.minWords, settingsMinDeep);
-  } else {
-    effectiveMinWords = settingsMinStd;
-  }
-
   return {
-    effectiveTargetWords,
-    effectiveMinWords,
-    contentDepth: profile.key,
-    recommendedSections: profile.sectionCount,
+    effectiveTargetWords: cfg.targetWords,
+    effectiveMinWords: cfg.minWords,
+    contentDepth: cfg.depth,
+    recommendedSections: cfg.sectionCount,
+    effectiveConfig: cfg,
   };
 }
 
@@ -481,6 +503,14 @@ function countWordsInBlocks(blocks: DentalfyBlock[]): number {
 function isFaqOrSummaryHeading(heading: string): boolean {
   const h = String(heading || "").trim().toLowerCase();
   return /سوالات\s+متداول|پرسش‌های\s+متداول|پرسش\s+و\s+پاسخ|\bfaq\b/i.test(h);
+}
+
+function isNonProseAppendixHeading(heading: string): boolean {
+  const h = String(heading || "").trim().toLowerCase();
+  return (
+    isFaqOrSummaryHeading(h) ||
+    /آزمون|خودارزیابی|\bquiz\b|منابع\s+و\s+مراجع|مراجع\s+علمی|فهرست\s+منابع|\breferences\b/i.test(h)
+  );
 }
 
 function splitBlocksByH2Sections(blocks: DentalfyBlock[]): {
@@ -951,6 +981,32 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
   const status: JobStatus = opts.scheduledFor ? "scheduled" : "queued";
   const caps = await getSchemaCapabilities(db);
 
+  let defaultDepth: string = caps.hasMasterFixCols ? "deep" : "standard";
+  let defaultAudience: string = "دانشجویان و دندانپزشکان عمومی";
+  let defaultEnableImages = true;
+  try {
+    const kvRow = await db
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+      .first<{ value_json: string }>();
+    if (kvRow?.value_json) {
+      const parsed = JSON.parse(kvRow.value_json) as Record<string, any>;
+      if (typeof parsed.contentDepth === "string" && parsed.contentDepth.trim()) {
+        defaultDepth = parsed.contentDepth.trim();
+      }
+      if (typeof parsed.targetAudience === "string" && parsed.targetAudience.trim()) {
+        defaultAudience = parsed.targetAudience.trim();
+      }
+      if (typeof parsed.enableImages === "boolean") {
+        defaultEnableImages = parsed.enableImages;
+      }
+    }
+  } catch {
+    // ignore if bot_kv_settings missing in minimal test DB
+  }
+
+  const chosenDepth = opts.contentDepth || defaultDepth || "deep";
+  const enableImages = opts.enableImages !== undefined ? opts.enableImages : defaultEnableImages;
+
   await db
     .prepare(
       `INSERT INTO article_jobs (
@@ -971,11 +1027,11 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
       opts.topicCandidateId || null,
       opts.requestedTopic || null,
       opts.articleFormat || "comprehensive_guide",
-      opts.contentDepth || "standard",
+      chosenDepth,
       opts.targetWordCount || null,
-      opts.targetAudience || "دانشجویان و دندانپزشکان عمومی",
+      opts.targetAudience || defaultAudience,
       opts.additionalInstructions || null,
-      opts.enableImages === false ? 0 : 1,
+      enableImages ? 1 : 0,
       opts.requestedSubmissionStatus === "draft"
         ? "draft"
         : opts.requestedSubmissionStatus === "published"
@@ -2563,6 +2619,7 @@ export async function runArticleJobPipeline(params: {
   isolateSubmissionInvocation?: boolean;
   maxImagesPerInvocation?: number;
   maxSectionsPerHop?: number;
+  strictMasterFixGates?: boolean;
   dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
 }): Promise<{
   status: JobStatus;
@@ -2596,10 +2653,14 @@ export async function runArticleJobPipeline(params: {
     try {
       const parsedOut = job.outline_json ? JSON.parse(job.outline_json) : null;
       if (parsedOut && Array.isArray(parsedOut.sections) && parsedOut.sections.length > 0) {
-        return parsedOut.sections.length;
+        const extra = Array.isArray(parsedOut.extraSections) ? parsedOut.extraSections.length : 0;
+        return parsedOut.sections.length + extra;
       }
     } catch {}
-    return getDepthProfile(job.content_depth).sectionCount;
+    if (!caps.hasMasterFixCols) {
+      return getDepthProfile(job.content_depth || "standard").sectionCount;
+    }
+    return Math.max(10, getDepthProfile(job.content_depth).sectionCount);
   })();
   let knownImageCount = job.enable_images ? 4 : 0;
   const getEffectiveMaxContinuationHops = () =>
@@ -2628,14 +2689,14 @@ export async function runArticleJobPipeline(params: {
     await db
       .prepare(
         `UPDATE article_jobs
-         SET status = ${caps.hasAuditGapsCols ? "'needs_review', needs_review_reason = ?, needs_review_at = ?," : "'failed',"}
+         SET status = 'failed',
              error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
              lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
          WHERE id = ?`
       )
-      .bind(...(caps.hasAuditGapsCols ? [hopErr, new Date().toISOString(), hopErr, jobId] : [hopErr, jobId]))
+      .bind(hopErr, jobId)
       .run();
-    return { status: (caps.hasAuditGapsCols ? "needs_review" : "failed") as JobStatus, error: hopErr };
+    return { status: "failed", error: hopErr };
   }
   const nowIso = new Date().toISOString();
   const leaseResult = caps.hasJobVisibilityCols
@@ -2734,6 +2795,150 @@ export async function runArticleJobPipeline(params: {
     .prepare("SELECT * FROM automation_settings WHERE id = 'default'")
     .first<Record<string, any>>();
 
+  let generationDefaultsDepth: string | null = null;
+  try {
+    const genKv = await db
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
+      .first<{ value_json: string }>();
+    if (genKv?.value_json) {
+      const parsedGen = JSON.parse(genKv.value_json) as { contentDepth?: string };
+      if (parsedGen?.contentDepth) generationDefaultsDepth = parsedGen.contentDepth;
+    }
+  } catch {
+    // ignore missing bot_kv_settings
+  }
+
+  let categoryOverrideRow: { min_words?: number | null; target_words?: number | null } | null = null;
+  if (job.category_name || job.category_id) {
+    try {
+      categoryOverrideRow = await db
+        .prepare("SELECT * FROM categories_config WHERE dentalfy_name = ? OR dentalfy_category_id = ? LIMIT 1")
+        .bind(job.category_name || "", job.category_id || "")
+        .first<{ min_words?: number | null; target_words?: number | null }>();
+    } catch {
+      categoryOverrideRow = null;
+    }
+  }
+
+  let activePromptInfo: { id?: string; version_number?: number } | null = null;
+  try {
+    activePromptInfo = await db
+      .prepare("SELECT id, version_number FROM prompt_versions WHERE is_active = 1 ORDER BY version_number DESC LIMIT 1")
+      .first<{ id?: string; version_number?: number }>();
+  } catch {
+    activePromptInfo = null;
+  }
+
+  const resolvedDepthData = resolveTargetAndMinWords(job, settings, caps.hasLongArticleCols, {
+    generationDefaultsDepth,
+    categoryMinWords: categoryOverrideRow?.min_words ?? null,
+    categoryTargetWords: categoryOverrideRow?.target_words ?? null,
+    promptVersionId: activePromptInfo?.id ?? null,
+    promptVersionNumber: activePromptInfo?.version_number ?? null,
+  });
+
+  if (caps.hasMasterFixCols) {
+    await db
+      .prepare("UPDATE article_jobs SET effective_config_json = ? WHERE id = ?")
+      .bind(JSON.stringify(resolvedDepthData.effectiveConfig), jobId)
+      .run()
+      .catch(() => {});
+  }
+
+  let aiCallEvents: AiCallEvent[] = (() => {
+    try {
+      const parsed = job.ai_call_events_json ? JSON.parse(String(job.ai_call_events_json)) : [];
+      return Array.isArray(parsed) ? (parsed as AiCallEvent[]) : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  let modelDecisions: Array<Record<string, unknown>> = (() => {
+    try {
+      const parsed = job.model_decisions_json ? JSON.parse(String(job.model_decisions_json)) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  const recordStageAiOutcome = async (
+    stage: string,
+    taskType: string,
+    res: {
+      providerId: string;
+      modelId: string;
+      raw?: {
+        latencyMs?: number;
+        promptTokens?: number;
+        completionTokens?: number;
+        finishReason?: string | null;
+        truncated?: boolean;
+      };
+      preferenceMode?: string | null;
+      preferenceRank?: number | null;
+      fallbackUsed?: boolean;
+      fallbackReason?: string | null;
+      skippedPreferredModels?: unknown[];
+      isIndependentReview?: boolean;
+    } | null | undefined,
+    opts?: { sectionHeading?: string; succeeded?: boolean; errorMessage?: string }
+  ) => {
+    if (!res && opts?.succeeded !== false) return;
+    aiCallEvents.push({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      stage,
+      taskType,
+      ...(opts?.sectionHeading ? { sectionHeading: opts.sectionHeading } : {}),
+      providerId: res?.providerId || "unknown",
+      modelId: res?.modelId || "unknown",
+      latencyMs: Number(res?.raw?.latencyMs || 0),
+      promptTokens: Number(res?.raw?.promptTokens || 0),
+      completionTokens: Number(res?.raw?.completionTokens || 0),
+      finishReason: res?.raw?.finishReason ?? null,
+      truncated: Boolean(res?.raw?.truncated),
+      succeeded: opts?.succeeded !== false,
+      ...(opts?.errorMessage ? { errorMessage: opts.errorMessage } : {}),
+    });
+    if (aiCallEvents.length > 120) {
+      aiCallEvents = aiCallEvents.slice(-120);
+    }
+    if (
+      res &&
+      (res.fallbackUsed ||
+        res.preferenceMode ||
+        (res.skippedPreferredModels && res.skippedPreferredModels.length > 0) ||
+        res.isIndependentReview !== undefined)
+    ) {
+      modelDecisions.push({
+        timestamp: new Date().toISOString(),
+        stage,
+        taskType,
+        ...(opts?.sectionHeading ? { sectionHeading: opts.sectionHeading } : {}),
+        selectedProviderId: res.providerId,
+        selectedModelId: res.modelId,
+        preferenceMode: res.preferenceMode ?? null,
+        preferenceRank: res.preferenceRank ?? null,
+        fallbackUsed: Boolean(res.fallbackUsed),
+        fallbackReason: res.fallbackReason ?? null,
+        skippedPreferredModels: res.skippedPreferredModels || [],
+        ...(res.isIndependentReview !== undefined ? { isIndependentReview: res.isIndependentReview } : {}),
+      });
+      if (modelDecisions.length > 80) {
+        modelDecisions = modelDecisions.slice(-80);
+      }
+    }
+    if (caps.hasMasterFixCols) {
+      await db
+        .prepare("UPDATE article_jobs SET ai_call_events_json = ?, model_decisions_json = ? WHERE id = ?")
+        .bind(JSON.stringify(aiCallEvents), JSON.stringify(modelDecisions), jobId)
+        .run()
+        .catch(() => {});
+    }
+  };
+
   const modelsUsed = new Set<string>(
     (() => {
       try {
@@ -2824,15 +3029,15 @@ export async function runArticleJobPipeline(params: {
       await db
         .prepare(
           `UPDATE article_jobs
-           SET status = ${caps.hasAuditGapsCols ? "'needs_review', needs_review_reason = ?, needs_review_at = ?," : "'failed',"}
+           SET status = 'failed',
                error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'MAX_CONTINUATION_HOPS_EXCEEDED'," : ""}
                lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
            WHERE id = ?`
         )
-        .bind(...(caps.hasAuditGapsCols ? [hopErr, new Date().toISOString(), hopErr, jobId] : [hopErr, jobId]))
+        .bind(hopErr, jobId)
         .run();
       leaseReleased = true;
-      return { status: (caps.hasAuditGapsCols ? "needs_review" : "failed") as JobStatus, error: hopErr };
+      return { status: "failed" as JobStatus, error: hopErr };
     }
 
     const nextHop = currentHop + 1;
@@ -3063,6 +3268,22 @@ export async function runArticleJobPipeline(params: {
       const maxRegen = Number(settings?.max_topic_regen_attempts || 3);
       let candidateAccepted = false;
       const rejectedAngles: string[] = [];
+      const allEvaluatedCandidates: Array<{
+        attempt: number;
+        title: string;
+        englishQuery: string;
+        subcategory: string;
+        angle: string;
+        specificityScore: number;
+        specificityPassed: boolean;
+        specificityReason: string;
+        genericPatternsHit: string[];
+        dedupeHighestScore: number;
+        dedupePassed: boolean;
+        combinedScore: number;
+        selected: boolean;
+        rejectionReason?: string;
+      }> = [];
 
       type RawTopicCandidate = {
         title: string;
@@ -3081,7 +3302,7 @@ export async function runArticleJobPipeline(params: {
           categoryInstructions,
           articleInstructions: job.additional_instructions || undefined,
           taskInstructions:
-            "Generate 5 diverse, specific clinical Persian dental education topic candidates (avoid generic 'چیست / مزایا / آشنایی کلی' topics) in JSON: { candidates: [{ title, englishQuery (for PubMed search), subcategory, angle, educationalObjective, searchIntent, keywords (array of 5 Persian/English terms) }] }.",
+            "Generate 5 diverse, narrow, clinically actionable Persian dental education topic candidates with specific procedures/materials/lesions/comparisons (NEVER broad textbook chapter titles like 'مدیریت کامل ... در دندانپزشکی' or generic 'چیست / مزایا / آشنایی کلی') in JSON: { candidates: [{ title, englishQuery (for PubMed search), subcategory, angle, educationalObjective, searchIntent, keywords (array of 5 Persian/English terms) }] }.",
         });
 
         const userPrompt = job.requested_topic
@@ -3105,6 +3326,7 @@ export async function runArticleJobPipeline(params: {
           request: { systemPrompt: sysPrompt, userPrompt, maxOutputTokens: 2000 },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
+        await recordStageAiOutcome("topic_selection", "topic_planning", res);
 
         const rawOutput = res.output as any;
         const normalizedCandidates: RawTopicCandidate[] = (
@@ -3122,6 +3344,7 @@ export async function runArticleJobPipeline(params: {
           specificityScore: number;
           dedupeHighestScore: number;
           combinedScore: number;
+          evalIndex: number;
         }> = [];
 
         for (const candidate of normalizedCandidates) {
@@ -3150,18 +3373,43 @@ export async function runArticleJobPipeline(params: {
             }
           );
 
+          const combinedScore = Number(
+            (specificityCheck.score - dedupeCheck.highestScore * 45).toFixed(2)
+          );
+          const rejectReason =
+            !specificityCheck.passed
+              ? specificityCheck.reason
+              : !dedupeCheck.passed
+              ? dedupeCheck.reason
+              : undefined;
+
+          const evalIndex = allEvaluatedCandidates.length;
+          allEvaluatedCandidates.push({
+            attempt,
+            title: candidate.title,
+            englishQuery: candidate.englishQuery || "",
+            subcategory: candidate.subcategory || "",
+            angle: candidate.angle || "",
+            specificityScore: specificityCheck.score,
+            specificityPassed: specificityCheck.passed,
+            specificityReason: specificityCheck.reason,
+            genericPatternsHit: specificityCheck.genericPatternsHit,
+            dedupeHighestScore: dedupeCheck.highestScore,
+            dedupePassed: dedupeCheck.passed,
+            combinedScore,
+            selected: false,
+            ...(rejectReason ? { rejectionReason: rejectReason } : {}),
+          });
+
           if (specificityCheck.passed && dedupeCheck.passed) {
-            const combinedScore = Number(
-              (specificityCheck.score - dedupeCheck.highestScore * 45).toFixed(2)
-            );
             passingCandidates.push({
               candidate,
               specificityScore: specificityCheck.score,
               dedupeHighestScore: dedupeCheck.highestScore,
               combinedScore,
+              evalIndex,
             });
           } else {
-            const rejectReason = !specificityCheck.passed ? specificityCheck.reason : dedupeCheck.reason;
             rejectedAngles.push(`${candidate.title} (${rejectReason})`);
             await logJob(
               db,
@@ -3190,7 +3438,7 @@ export async function runArticleJobPipeline(params: {
                 candidate.subcategory || "",
                 candidate.title,
                 candidate.angle || "",
-                rejectReason
+                rejectReason || "rejected"
               )
               .run()
               .catch(() => {});
@@ -3204,6 +3452,9 @@ export async function runArticleJobPipeline(params: {
               b.specificityScore - a.specificityScore
           );
           const best = passingCandidates[0];
+          if (allEvaluatedCandidates[best.evalIndex]) {
+            allEvaluatedCandidates[best.evalIndex].selected = true;
+          }
           await logJob(
             db,
             jobId,
@@ -3216,6 +3467,13 @@ export async function runArticleJobPipeline(params: {
             categoryName,
           };
           candidateAccepted = true;
+          if (caps.hasMasterFixCols) {
+            await db
+              .prepare("UPDATE article_jobs SET topic_candidates_json = ? WHERE id = ?")
+              .bind(JSON.stringify(allEvaluatedCandidates), jobId)
+              .run()
+              .catch(() => {});
+          }
           const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_topic_selection", async () => {
             return await markStepCompleted(db, caps, jobId, currentStep, topicResult, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
           });
@@ -3225,6 +3483,13 @@ export async function runArticleJobPipeline(params: {
       }
 
       if (!candidateAccepted || !topicResult) {
+        if (caps.hasMasterFixCols && allEvaluatedCandidates.length > 0) {
+          await db
+            .prepare("UPDATE article_jobs SET topic_candidates_json = ? WHERE id = ?")
+            .bind(JSON.stringify(allEvaluatedCandidates), jobId)
+            .run()
+            .catch(() => {});
+        }
         await markStepFailed(db, caps, jobId, currentStep, "No sufficiently original topic candidate found within max regeneration attempts", {
           ...execCtx,
           executionState: "permanently_failed",
@@ -3289,6 +3554,14 @@ export async function runArticleJobPipeline(params: {
         }, heartbeatIntervalMs);
       }
 
+      const stage2Depth = normalizeContentDepth(job.content_depth);
+      const minRefsForStage2 =
+        caps.hasMasterFixCols &&
+        (stage2Depth === "deep" || stage2Depth === "comprehensive" || stage2Depth === "detailed") &&
+        (!params.researchProviderOverride || Boolean(params.strictMasterFixGates))
+          ? 5
+          : 1;
+
       try {
         researchResult = await runWithStepTimeout(
           async () => {
@@ -3303,12 +3576,30 @@ export async function runArticleJobPipeline(params: {
                   ]),
                 };
             let res = await gatherVerifiedDentalResearch(baseQuery, researchOpts);
-            if (res.references.length === 0) {
-              await logJob(db, jobId, "warn", "research", "Primary query returned 0 scientific references; retrying broader English query");
-              res = await gatherVerifiedDentalResearch(
-                `${topicResult!.subcategory || "dental"} clinical guidelines systematic review`,
+            if (res.references.length < minRefsForStage2) {
+              await logJob(
+                db,
+                jobId,
+                "warn",
+                "research",
+                `Primary query returned ${res.references.length} relevant scientific references (< ${minRefsForStage2} required); retrying broader clinical query`
+              );
+              const broaderQuery = `${baseQuery.split(/\s+/).slice(0, 4).join(" ")} ${topicResult!.subcategory || "dental"} clinical study systematic review`.trim();
+              const broaderRes = await gatherVerifiedDentalResearch(
+                broaderQuery,
                 params.researchProviderOverride
               );
+              const merged = filterAndDedupeDentalReferences(
+                [...res.references, ...broaderRes.references],
+                `${baseQuery} ${broaderQuery}`
+              );
+              res = {
+                ...res,
+                references: merged.references.slice(0, 12),
+                filteredOutCount: (res.filteredOutCount || 0) + (broaderRes.filteredOutCount || 0) + merged.filteredOutCount,
+                insufficientRelevantCount: merged.references.length < minRefsForStage2,
+                sourcesUnavailable: Array.from(new Set([...res.sourcesUnavailable, ...broaderRes.sourcesUnavailable])),
+              };
             }
             return res;
           },
@@ -3319,28 +3610,58 @@ export async function runArticleJobPipeline(params: {
         if (hbTimer) clearInterval(hbTimer);
       }
 
-      if (!researchResult || !Array.isArray(researchResult.references) || researchResult.references.length === 0) {
-        await markStepFailed(db, caps, jobId, currentStep, "Scientific research sources unavailable or returned zero verified references", {
+      const refCount = Array.isArray(researchResult?.references) ? researchResult!.references.length : 0;
+      if (!researchResult || refCount < minRefsForStage2) {
+        const reasonMsg =
+          refCount === 0
+            ? "منبع علمی معتبری از PubMed/Crossref/OpenAlex بازیابی نشد؛ جاب نیاز به بررسی دستی دارد."
+            : `تعداد منابع علمی تاییدشده و مرتبط (${refCount}) کمتر از حداقل ۵ منبع معتبر برای مقاله تخصصی است.`;
+        await markStepFailed(db, caps, jobId, currentStep, reasonMsg, {
           ...execCtx,
-          executionState: "recoverable_failure",
-          errorCode: "RESEARCH_EMPTY",
+          executionState: "waiting_for_review",
+          errorCode: refCount === 0 ? "RESEARCH_EMPTY" : "INSUFFICIENT_VERIFIED_REFERENCES",
         });
         await db
-          .prepare("UPDATE article_jobs SET status = 'failed', error_summary = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?")
-          .bind("Research verification failed: zero verifiable scientific references retrieved.", jobId)
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'needs_review',
+                 ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
+                 error_summary = ?,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            ...(caps.hasAuditGapsCols
+              ? [
+                  refCount === 0 ? "no_verified_references" : "insufficient_verified_references",
+                  new Date().toISOString(),
+                  reasonMsg,
+                  jobId,
+                ]
+              : [reasonMsg, jobId])
+          )
           .run();
         leaseReleased = true;
         await recordActivityLog(db, {
-          severity: "ERROR",
+          severity: "WARNING",
           category: "generation",
-          action: "research_failed",
-          description: "منبع علمی معتبری از PubMed/Crossref/OpenAlex بازیابی نشد؛ جاب متوقف شد.",
-          status: "failed",
+          action: "research_insufficient_needs_review",
+          description: reasonMsg,
+          status: "warning",
           jobId,
-          errorCode: "RESEARCH_EMPTY",
+          errorCode: refCount === 0 ? "RESEARCH_EMPTY" : "INSUFFICIENT_VERIFIED_REFERENCES",
         }).catch(() => {});
-        await createNotification(db, "research_unavailable", "error", "عدم دسترسی به منابع علمی معتبر", "جستجوی PubMed/Crossref/OpenAlex نتیجه‌ای نداشت؛ تولید مقاله متوقف شد.", jobId);
-        return { status: "failed", error: "No verified research sources" };
+        await createNotification(
+          db,
+          "insufficient_verified_references",
+          "warning",
+          "نیاز به بررسی دستی: منابع علمی ناکافی",
+          reasonMsg,
+          jobId
+        );
+        return { status: "needs_review", error: reasonMsg };
       }
 
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_research_output", async () => {
@@ -3441,6 +3762,7 @@ export async function runArticleJobPipeline(params: {
         },
       });
       modelsUsed.add(`${res.providerName}:${res.modelId}`);
+      await recordStageAiOutcome("research_synthesis", "research_synthesis", res);
       synthesis = res.output;
 
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_research_synthesis", async () => {
@@ -3476,14 +3798,10 @@ export async function runArticleJobPipeline(params: {
     const yieldAfterSynthesis = await yieldForContinuationIfBudgetReached("outlining");
     if (yieldAfterSynthesis) return yieldAfterSynthesis;
 
-    const { effectiveTargetWords, effectiveMinWords, contentDepth, recommendedSections } = resolveTargetAndMinWords(
-      job,
-      settings,
-      caps.hasLongArticleCols
-    );
+    const { effectiveTargetWords, effectiveMinWords, contentDepth, recommendedSections } = resolvedDepthData;
 
     // -----------------------------------------------------------------------
-    // STAGE 4: ARTICLE OUTLINING
+    // STAGE 4: ARTICLE OUTLINING (with depth-aware structural validation + retry)
     // -----------------------------------------------------------------------
     currentStep = "outlining";
     type OutlineSectionItem = {
@@ -3494,6 +3812,10 @@ export async function runArticleJobPipeline(params: {
       subQuestions?: string[];
       requiredSpecifics?: string[];
       targetWordCount?: number;
+      targetWords?: number;
+      plannedTables?: number;
+      hasTable?: boolean;
+      role?: string;
       referenceIndices?: number[];
     };
     type OutlinePayload = {
@@ -3502,8 +3824,10 @@ export async function runArticleJobPipeline(params: {
       sections: OutlineSectionItem[];
       extraSections?: OutlineSectionItem[];
       includeTableOrChecklist: boolean;
+      plannedTablesCount?: number;
       includeHypotheticalScenario?: boolean;
       keyTakeaways: string[];
+      outlineValidation?: OutlineValidationResult;
       sectionEvidencePackets?: ReturnType<typeof buildSectionEvidencePackets>;
       reserveSectionEvidencePackets?: ReturnType<typeof buildSectionEvidencePackets>;
     };
@@ -3512,97 +3836,232 @@ export async function runArticleJobPipeline(params: {
     if (!outline) {
       await markStepRunning(db, caps, jobId, currentStep, "outlining", execCtx);
       const perSectionTargetHint = Math.max(260, Math.round(effectiveTargetWords / Math.max(1, recommendedSections)));
+      const sectionCountGuidance =
+        contentDepth === "deep" || contentDepth === "comprehensive"
+          ? `12 to 15 (minimum 12)`
+          : `${recommendedSections}`;
+      const minTablesGuidance =
+        contentDepth === "deep" || contentDepth === "comprehensive"
+          ? 3
+          : contentDepth === "detailed"
+          ? 2
+          : 1;
+
       const sysPrompt = await composeLayeredSystemPrompt({
         db,
         taskType: "article_outlining",
         articleInstructions: job.additional_instructions || undefined,
         taskInstructions:
-          `Design a comprehensive, textbook-grade practical Persian (fa-IR) dental article outline targeting ${recommendedSections} (between 4 and 10) substantive H2 sections aligned with depth "${contentDepth}" and total target ${effectiveTargetWords} words (~${perSectionTargetHint} words per H2). ` +
-          `Each section MUST define 2-3 analytical subheadings (H3), mustInclude (non-negotiable clinical parameters, mechanisms, diagnostic thresholds, or procedural checkpoints), subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete steps, chairside pearls, etiology/classification, material/technique trade-offs, common errors, or a clearly-labelled hypothetical clinical scenario), targetWordCount (at least ${perSectionTargetHint} so sum >= ${effectiveTargetWords}), and referenceIndices (1-based indices into verified references). ` +
+          `Design a comprehensive, textbook-grade practical Persian (fa-IR) dental article outline with ${sectionCountGuidance} substantive H2 sections aligned with depth "${contentDepth}" and total target ${effectiveTargetWords} words (~${perSectionTargetHint} words per H2). ` +
+          `Each section MUST define 2-3 analytical subheadings (H3), role, mustInclude (non-negotiable clinical parameters, mechanisms, diagnostic thresholds, or procedural checkpoints), subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete steps, chairside pearls, etiology/classification, material/technique trade-offs, common errors), targetWordCount (at least ${perSectionTargetHint} so sum >= ${effectiveTargetWords}), plannedTables (number of HTML tables in this section, total >= ${minTablesGuidance} across article), and referenceIndices (1-based indices into verified references). ` +
+          `For depth "${contentDepth}", explicitly cover ALL mandatory clinical roles across sections: (1) clinical hook & learning objectives, (2) definition & pathophysiology/mechanism, (3) etiology, risk factors & classification, (4) differential diagnosis & comparison HTML table, (5) clinical consequences of untreated condition, (6) diagnostic workup & radiography, (7) prevention protocol, (8) step-by-step clinical management protocol, (9) prognosis, limitations & follow-up, (10) common errors & complications, (11) chairside practical tips, (12) clearly labeled hypothetical teaching case study ('سناریوی بالینی فرضی (آموزشی)'), and (13) summary checklist HTML table & conclusion. ` +
           "ALSO define 2 to 3 reserve sections in `extraSections` (using the exact same schema) covering complementary clinical protocols, troubleshooting, or differential comparisons so the pipeline can append them if word count falls short. " +
-          "Include an html comparison table / decision matrix section, a hypothetical clinical scenario ('سناریوی بالینی فرضی (آموزشی)'), an evidence limitations note, and keyTakeaways. " +
           "Use ONLY standard Persian dental orthography (never phonetic corruptions). " +
-          "Return ONLY JSON: { title, learningObjectives: string[], sections: [{ heading, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, referenceIndices: number[] }], extraSections: [{ heading, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, referenceIndices: number[] }], includeTableOrChecklist: boolean, includeHypotheticalScenario: boolean, keyTakeaways: string[] }.",
+          "Return ONLY JSON: { title, learningObjectives: string[], sections: [{ heading, role, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, plannedTables: number, referenceIndices: number[] }], extraSections: [{ heading, role, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, plannedTables: number, referenceIndices: number[] }], includeTableOrChecklist: boolean, plannedTablesCount: number, includeHypotheticalScenario: boolean, keyTakeaways: string[] }.",
       });
       const refsIndexSummary = researchResult.references
         .map((r, idx) => `[${idx + 1}] ${r.title} (${r.year || "n.d."}, ${r.studyType})`)
         .join("\n");
-      const hooks = makeStageAiHooks(currentStep);
-      const res = await executeWithFailover<OutlinePayload>({
-        env,
-        taskType: "article_outlining",
-        jobId,
-        structured: true,
-        adapterFactory,
-        sleepMs: params.sleepMs,
-        maxTotalDurationMs: getStepTimeout(currentStep),
-        heartbeatIntervalMs,
-        onProgress: hooks.onProgress,
-        shouldAbort: hooks.shouldAbort,
-        request: {
-          systemPrompt: sysPrompt,
-          userPrompt:
-            `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth} (recommended ${recommendedSections} H2 sections)\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}`,
-          maxOutputTokens: 4200,
-        },
-      });
-      modelsUsed.add(`${res.providerName}:${res.modelId}`);
-      if (!res.output) {
-        throw new Error("Outlining stage returned empty outline payload");
-      }
-      const rawOutline = res.output;
-      let normalizedSections = Array.isArray(rawOutline.sections) ? [...rawOutline.sections] : [];
-      if (normalizedSections.length > 0) {
-        const currentTargetSum = normalizedSections.reduce(
-          (sum, s) => sum + Math.max(0, Number(s?.targetWordCount || 0)),
-          0
-        );
-        if (currentTargetSum < effectiveTargetWords) {
-          const perSecMin = Math.max(
-            260,
-            Math.round(effectiveTargetWords / Math.max(1, normalizedSections.length))
-          );
+
+      let lastValidation: OutlineValidationResult | null = null;
+      let acceptedRes: Awaited<ReturnType<typeof executeWithFailover<OutlinePayload>>> | null = null;
+      let acceptedOutline: OutlinePayload | null = null;
+      const strictOutlineValidation =
+        caps.hasMasterFixCols &&
+        (Boolean(params.strictMasterFixGates) ||
+          ((contentDepth === "deep" || contentDepth === "comprehensive" || contentDepth === "detailed") &&
+            !params.researchProviderOverride));
+      const maxOutlineAttempts = strictOutlineValidation ? 3 : 1;
+
+      for (let outlineAttempt = 1; outlineAttempt <= maxOutlineAttempts; outlineAttempt++) {
+        const retryFeedback =
+          lastValidation && !lastValidation.valid
+            ? `\n\nPREVIOUS OUTLINE WAS REJECTED FOR STRUCTURAL GAPS (Attempt ${outlineAttempt - 1}). Fix EVERY item below:\n- ${lastValidation.errors.join("\n- ")}`
+            : "";
+        const hooks = makeStageAiHooks(currentStep);
+        const res = await executeWithFailover<OutlinePayload>({
+          env,
+          taskType: "article_outlining",
+          jobId,
+          structured: true,
+          adapterFactory,
+          sleepMs: params.sleepMs,
+          maxTotalDurationMs: getStepTimeout(currentStep),
+          heartbeatIntervalMs,
+          onProgress: hooks.onProgress,
+          shouldAbort: hooks.shouldAbort,
+          request: {
+            systemPrompt: sysPrompt,
+            userPrompt:
+              `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth} (recommended ${recommendedSections}+ H2 sections)\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}${retryFeedback}`,
+            maxOutputTokens: 4800,
+          },
+        });
+        modelsUsed.add(`${res.providerName}:${res.modelId}`);
+        await recordStageAiOutcome("outlining", "article_outlining", res);
+        if (!res.output) {
+          throw new Error("Outlining stage returned empty outline payload");
+        }
+        const rawOutline = res.output;
+        let normalizedSections = Array.isArray(rawOutline.sections) ? [...rawOutline.sections] : [];
+        if (normalizedSections.length > 0) {
           normalizedSections = normalizedSections.map((s) => ({
             ...s,
-            targetWordCount: Math.max(perSecMin, Number(s?.targetWordCount || 0)),
+            targetWordCount: Number(s?.targetWordCount || s?.targetWords || perSectionTargetHint),
           }));
+          const currentTargetSum = normalizedSections.reduce(
+            (sum, s) => sum + Math.max(0, Number(s?.targetWordCount || 0)),
+            0
+          );
+          if (currentTargetSum < effectiveTargetWords) {
+            const perSecMin = Math.max(
+              perSectionTargetHint,
+              Math.round(effectiveTargetWords / Math.max(1, normalizedSections.length))
+            );
+            normalizedSections = normalizedSections.map((s) => ({
+              ...s,
+              targetWordCount: Math.max(perSecMin, Number(s?.targetWordCount || 0)),
+            }));
+          }
         }
-      }
-      let rawExtraSections = Array.isArray(rawOutline.extraSections) ? rawOutline.extraSections : [];
-      if (rawExtraSections.length === 0 && normalizedSections.length > 0 && contentDepth !== "short") {
-        const allRefIdx = researchResult.references.map((_, i) => i + 1).slice(0, 4);
-        rawExtraSections = [
+
+        let rawExtraSections = Array.isArray(rawOutline.extraSections) ? rawOutline.extraSections : [];
+        if (rawExtraSections.length === 0 && normalizedSections.length > 0 && contentDepth !== "short") {
+          const allRefIdx = researchResult.references.map((_, i) => i + 1).slice(0, 4);
+          rawExtraSections = [
+            {
+              heading: `ماتریس تصمیم‌گیری بالینی و تشخیص افتراقی در ${topicResult.subcategory || topicResult.title}`,
+              subheadings: ["مقایسه سناریوهای درمان", "موارد منع مصرف و احتیاط‌ها"],
+              keyPoints: ["تصمیم‌گیری بر پایه شواهد", "ارزیابی ریسک بیمار"],
+              mustInclude: ["معیارهای انتخاب درمان", "جدول مقایسه بالینی"],
+              subQuestions: ["در چه بیمارانی رویکرد محافظه‌کارانه ارجح است؟"],
+              requiredSpecifics: ["چک‌لیست پیش‌ازدرمان", "جدول تصمیم‌گیری"],
+              targetWordCount: perSectionTargetHint,
+              plannedTables: 1,
+              referenceIndices: allRefIdx,
+            },
+            {
+              heading: "مدیریت عوارض احتمالی و پروتکل پیگیری بلندمدت",
+              subheadings: ["علائم هشدار پس از درمان", "زمان‌بندی ویزیت‌های پایش"],
+              keyPoints: ["پیشگیری از شکست درمان", "آموزش مراقبت‌های بیمار"],
+              mustInclude: ["گام‌های رفع عارضه", "فواصل پایش بالینی و رادیوگرافیک"],
+              subQuestions: ["اولین اقدام در مواجهه با شکست بالینی چیست؟"],
+              requiredSpecifics: ["پروتکل مرحله‌ای مدیریت عارضه"],
+              targetWordCount: perSectionTargetHint,
+              referenceIndices: allRefIdx,
+            },
+          ];
+        }
+
+        const validation = validateOutlineStructure(
           {
-            heading: `ماتریس تصمیم‌گیری بالینی و تشخیص افتراقی در ${topicResult.subcategory || topicResult.title}`,
-            subheadings: ["مقایسه سناریوهای درمان", "موارد منع مصرف و احتیاط‌ها"],
-            keyPoints: ["تصمیم‌گیری بر پایه شواهد", "ارزیابی ریسک بیمار"],
-            mustInclude: ["معیارهای انتخاب درمان", "جدول مقایسه بالینی"],
-            subQuestions: ["در چه بیمارانی رویکرد محافظه‌کارانه ارجح است؟"],
-            requiredSpecifics: ["چک‌لیست پیش‌ازدرمان", "جدول تصمیم‌گیری"],
-            targetWordCount: perSectionTargetHint,
-            referenceIndices: allRefIdx,
+            sections: normalizedSections.map((s) => ({
+              heading: s.heading,
+              keyPoints: s.keyPoints,
+              mustInclude: s.mustInclude,
+              targetWords: Number(s.targetWordCount || s.targetWords || 0),
+              plannedTables: s.plannedTables,
+              hasTable: s.hasTable,
+              role: s.role,
+            })),
+            extraSections: rawExtraSections.map((s) => ({
+              heading: s.heading,
+              keyPoints: s.keyPoints,
+              mustInclude: s.mustInclude,
+              targetWords: Number(s.targetWordCount || s.targetWords || 0),
+              role: s.role,
+            })),
+            hasComparisonTable: rawOutline.includeTableOrChecklist,
+            plannedTablesCount: rawOutline.plannedTablesCount,
           },
           {
-            heading: "مدیریت عوارض احتمالی و پروتکل پیگیری بلندمدت",
-            subheadings: ["علائم هشدار پس از درمان", "زمان‌بندی ویزیت‌های پایش"],
-            keyPoints: ["پیشگیری از شکست درمان", "آموزش مراقبت‌های بیمار"],
-            mustInclude: ["گام‌های رفع عارضه", "فواصل پایش بالینی و رادیوگرافیک"],
-            subQuestions: ["اولین اقدام در مواجهه با شکست بالینی چیست؟"],
-            requiredSpecifics: ["پروتکل مرحله‌ای مدیریت عارضه"],
-            targetWordCount: perSectionTargetHint,
-            referenceIndices: allRefIdx,
-          },
-        ];
+            contentDepth,
+            effectiveTargetWords,
+            attempt: outlineAttempt,
+          }
+        );
+        lastValidation = validation;
+
+        const computedPackets = buildSectionEvidencePackets(normalizedSections, researchResult.references);
+        const reservePackets = buildSectionEvidencePackets(rawExtraSections, researchResult.references);
+        const candidateOutline: OutlinePayload = {
+          ...rawOutline,
+          sections: normalizedSections,
+          extraSections: rawExtraSections,
+          outlineValidation: validation,
+          sectionEvidencePackets: computedPackets,
+          reserveSectionEvidencePackets: reservePackets,
+        };
+
+        if (validation.valid || (!strictOutlineValidation && normalizedSections.length > 0)) {
+          acceptedOutline = candidateOutline;
+          acceptedRes = res;
+          if (!validation.valid) {
+            await logJob(
+              db,
+              jobId,
+              "warn",
+              "outlining",
+              `Outline structural advisory (${contentDepth}): ${validation.errors.join(" | ")}`
+            );
+          }
+          break;
+        }
+
+        await logJob(
+          db,
+          jobId,
+          "warn",
+          "outlining",
+          `Outline validation failed (attempt ${outlineAttempt}/${maxOutlineAttempts}): ${validation.errors.join(" | ")}`
+        );
       }
-      const computedPackets = buildSectionEvidencePackets(normalizedSections, researchResult.references);
-      const reservePackets = buildSectionEvidencePackets(rawExtraSections, researchResult.references);
-      outline = {
-        ...rawOutline,
-        sections: normalizedSections,
-        extraSections: rawExtraSections,
-        sectionEvidencePackets: computedPackets,
-        reserveSectionEvidencePackets: reservePackets,
-      };
+
+      if (caps.hasMasterFixCols && lastValidation) {
+        await db
+          .prepare("UPDATE article_jobs SET outline_validation_json = ? WHERE id = ?")
+          .bind(JSON.stringify(lastValidation), jobId)
+          .run()
+          .catch(() => {});
+      }
+
+      if (!acceptedOutline || !acceptedRes || (strictOutlineValidation && !lastValidation?.valid)) {
+        const errMsg = `طرح ساختار مقاله پس از ${maxOutlineAttempts} تلاش با الزامات عمق "${contentDepth}" منطبق نشد: ${(lastValidation?.errors || []).join("؛ ")}`;
+        await markStepFailed(db, caps, jobId, currentStep, errMsg, {
+          ...execCtx,
+          executionState: "waiting_for_review",
+          errorCode: "OUTLINE_VALIDATION_FAILED",
+        });
+        await db
+          .prepare(
+            `UPDATE article_jobs
+             SET status = 'needs_review',
+                 ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
+                 error_summary = ?,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            ...(caps.hasAuditGapsCols
+              ? ["outline_validation_failed", new Date().toISOString(), errMsg, jobId]
+              : [errMsg, jobId])
+          )
+          .run();
+        leaseReleased = true;
+        await createNotification(
+          db,
+          "outline_validation_failed",
+          "warning",
+          "نیاز به بررسی دستی: ساختار طرح مقاله ناقص است",
+          errMsg,
+          jobId
+        );
+        return { status: "needs_review", error: errMsg };
+      }
+
+      outline = acceptedOutline;
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_outline", async () => {
         if (caps.hasJobVisibilityCols) {
           const outRes = await db
@@ -3616,7 +4075,7 @@ export async function runArticleJobPipeline(params: {
             .bind(JSON.stringify(outline), outline!.title || topicResult!.title, jobId)
             .run();
         }
-        return await markStepCompleted(db, caps, jobId, currentStep, outline, res.providerId, res.modelId, res.raw.latencyMs, execCtx);
+        return await markStepCompleted(db, caps, jobId, currentStep, outline, acceptedRes!.providerId, acceptedRes!.modelId, acceptedRes!.raw.latencyMs, execCtx);
       });
       if (!commitRes.committed) return await handleLeaseConflictReturn();
       stepsExecutedThisRun++;
@@ -3829,6 +4288,7 @@ export async function runArticleJobPipeline(params: {
           ? `Write reserve section ${sectionNumber} of ${totalCount}`
           : `Write section ${sectionNumber} of ${totalCount}`;
 
+        const glossaryInjection = formatGlossaryInjection(topicResult.title);
         const sysPrompt = await composeLayeredSystemPrompt({
           db,
           taskType: "article_writing",
@@ -3839,6 +4299,7 @@ export async function runArticleJobPipeline(params: {
               ? `Start with an engaging clinical hook paragraph (1-2 sharp paragraphs introducing the chairside dilemma without clichéd openings like 'در دنیای امروز'), followed immediately by "## ${sec.heading}" and deep analytical clinical prose. `
               : `Do NOT write a general article introduction and do NOT repeat concepts covered in the rolling summary. Start directly with "## ${sec.heading}". `) +
             `Target length for THIS section: ~${secRequestedWords} Persian words (1.3x target). حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف بنویسید. Do NOT write superficial summaries—break the section into 2-3 clear "###" subsections covering mechanisms/biomechanics, exact clinical reasoning, bullet (-) or numbered (1.) chairside protocols, > clinical pearls, and a Markdown table (| col | col |) or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
+            `${glossaryInjection}\n` +
             `STRICT ORTHOGRAPHY: Use canonical Persian dental terms with bilingual English equivalents in parentheses on first mention (e.g., «تیپینگ (Tipping)», «تورک (Torque)», «باکولینگوال (Buccolingual)», «آلوئولار (Alveolar)», «کشیدن دندان (Extraction)»); NEVER emit garbled phonetic spellings («اگزکتراکت»، «بوکولیگوال»، «آوئیولار»، «تپینگ» به‌جای تیپینگ، «مزیوستیر»). ` +
             (job.enable_images
               ? `Optionally insert at most 1 inline clinical image placeholder line as [IMAGE_SLOT: query="specific English dental procedure photo" alt="توضیح فارسی" caption="کپشن علمی کوتاه"] (never use generic words like 'dentist' or 'smiling'). `
@@ -3873,6 +4334,7 @@ export async function runArticleJobPipeline(params: {
           },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
+        await recordStageAiOutcome("drafting", "article_writing", res, { sectionHeading: sec.heading });
         let writerKey = `${res.providerId}::${res.modelId}`;
         let writerModelDisplay = `${res.providerName}/${res.modelId}`;
         if (!cp.writerModelKeys) cp.writerModelKeys = [];
@@ -3907,7 +4369,7 @@ export async function runArticleJobPipeline(params: {
         }
 
         let currentBlocks = initialSecBlocks;
-        let currentWordCount = countWordsInBlocks(currentBlocks);
+        let currentWordCount = countBodyWords(currentBlocks);
         let currentFinishReason: string | null = res.raw?.finishReason ?? null;
         let sectionLatencyMs = Number(res.raw.latencyMs || 0);
         let expansionCount = 0;
@@ -3937,6 +4399,7 @@ export async function runArticleJobPipeline(params: {
               taskInstructions:
                 `Expand and enrich ONLY section "${sec.heading}" in fluent scientific Persian from ${currentWordCount} words to at least ${secRequestedWords} words (` +
                 `حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف). ` +
+                `${glossaryInjection} ` +
                 `Cover EVERY missing point from mustInclude and the section evidence table without fabricating citations or statistics. Return JSON with { title, blocks }. ${BLOCK_FORMAT_INSTRUCTIONS}`,
             });
             const expHooks = makeStageAiHooks(currentStep);
@@ -3965,6 +4428,9 @@ export async function runArticleJobPipeline(params: {
                 maxOutputTokens: 4800,
               },
             });
+            await recordStageAiOutcome("drafting", "article_expansion", expRes, {
+              sectionHeading: sec.heading,
+            });
             let candidateBlocks: DentalfyBlock[] | null = null;
             if (Array.isArray(expRes?.output?.blocks) && expRes.output.blocks.length > 0) {
               candidateBlocks = expRes.output.blocks;
@@ -3987,7 +4453,7 @@ export async function runArticleJobPipeline(params: {
                   checkpointIndex,
                   false
                 ).sectionBlocks;
-                const nextWordCount = countWordsInBlocks(nextSecBlocks);
+                const nextWordCount = countBodyWords(nextSecBlocks);
                 sectionLatencyMs += Number(expRes.raw?.latencyMs || 0);
                 modelsUsed.add(`${expRes.providerName}:${expRes.modelId}`);
                 currentFinishReason = expRes.raw?.finishReason ?? currentFinishReason;
@@ -4122,7 +4588,7 @@ export async function runArticleJobPipeline(params: {
 
       // Phase 6: Append reserve `extraSections` if total drafted word count is still below effectiveMinWords
       while (!cp.reserveEvaluated) {
-        const currentTotalWords = countWordsInBlocks([
+        const currentTotalWords = countBodyWords([
           ...cp.introBlocks,
           ...cp.completedSections.flatMap((cs) => cs.blocks),
         ]);
@@ -4167,7 +4633,7 @@ export async function runArticleJobPipeline(params: {
           isReserveSection: true,
         });
         cp.reserveCursor = cursor + 1;
-        const postWords = countWordsInBlocks([
+        const postWords = countBodyWords([
           ...cp.introBlocks,
           ...cp.completedSections.flatMap((cs) => cs.blocks),
         ]);
@@ -4183,7 +4649,7 @@ export async function runArticleJobPipeline(params: {
         ...cp.completedSections.flatMap((cs) => cs.blocks),
       ];
 
-      // Dedicated SEO metadata call + FAQ generation call for multi-section / Phase 1+ articles
+      // Dedicated SEO metadata call + FAQ + 4-Question Quiz generation for multi-section / Phase 1+ articles
       if (isMultiSectionPlan) {
         try {
           const seoSysPrompt = await composeLayeredSystemPrompt({
@@ -4218,6 +4684,7 @@ export async function runArticleJobPipeline(params: {
               maxOutputTokens: 1200,
             },
           });
+          await recordStageAiOutcome("drafting", "seo_optimization", seoRes);
           if (seoRes?.output?.seoTitle && seoRes?.output?.seoDescription) {
             modelsUsed.add(`${seoRes.providerName}:${seoRes.modelId}`);
             cp.seoTitle = seoRes.output.seoTitle;
@@ -4231,18 +4698,19 @@ export async function runArticleJobPipeline(params: {
               cp.tags = seoRes.output.tags;
             }
           }
-        } catch {
-          // Non-fatal: preserve draft metadata fallback
+        } catch (seoErr: any) {
+          await logJob(db, jobId, "warn", "drafting", `SEO metadata generation fallback used: ${String(seoErr?.message || seoErr)}`);
         }
 
         const alreadyHasFaqHeading = cp.completedSections.some((cs) => isFaqOrSummaryHeading(cs.heading));
         if (!alreadyHasFaqHeading) {
           try {
+            const faqTargetRange = contentDepth === "deep" || contentDepth === "comprehensive" ? "8 to 10 (minimum 8)" : "6 to 8";
             const faqSysPrompt = await composeLayeredSystemPrompt({
               db,
               taskType: "faq_generation",
               taskInstructions:
-                "Generate 6 to 8 deep practical clinical FAQs in Persian answering real chairside diagnostic and decision-making questions dentists or advanced students ask about this topic (3-5 analytical sentences per answer), strictly grounded in the retrieved references (no invented numbers or claims) and using clean standard Persian dental orthography. Return ONLY JSON: { faqs: [{ question: string, answer: string }] }.",
+                `Generate ${faqTargetRange} deep practical clinical FAQs in Persian answering real chairside diagnostic and decision-making questions dentists or advanced students ask about this topic (3-5 analytical sentences per answer), strictly grounded in the retrieved references (no invented numbers or claims) and using clean standard Persian dental orthography. Return ONLY JSON: { faqs: [{ question: string, answer: string }] }.`,
             });
             const faqHooks = makeStageAiHooks(currentStep);
             const faqRes = await executeWithFailover<{
@@ -4261,9 +4729,10 @@ export async function runArticleJobPipeline(params: {
               request: {
                 systemPrompt: faqSysPrompt,
                 userPrompt: `Article Title: ${cp.title || resolvedOutline.title || topicResult.title}\nKey Takeaways: ${JSON.stringify(resolvedOutline.keyTakeaways || [])}\nVerified References:\n${refsFallbackList}`,
-                maxOutputTokens: 2800,
+                maxOutputTokens: 3200,
               },
             });
+            await recordStageAiOutcome("drafting", "faq_generation", faqRes);
             if (Array.isArray(faqRes?.output?.faqs) && faqRes.output.faqs.length > 0) {
               const validFaqs = faqRes.output.faqs.filter(
                 (f) => f && typeof f.question === "string" && typeof f.answer === "string" && f.question.trim() && f.answer.trim()
@@ -4289,20 +4758,194 @@ export async function runArticleJobPipeline(params: {
                 });
               }
             }
-          } catch {
-            // Non-fatal: continue cleanly without FAQ if route fails
+          } catch (faqErr: any) {
+            await logJob(db, jobId, "warn", "drafting", `FAQ generation skipped: ${String(faqErr?.message || faqErr)}`);
           }
         }
+
+        // 4 Self-Test Clinical Quiz Questions (DentalfyBlock type: "quiz") for deep/comprehensive/detailed Master Fix articles
+        const shouldGenerateQuiz =
+          caps.hasMasterFixCols &&
+          (contentDepth === "deep" || contentDepth === "comprehensive" || contentDepth === "detailed") &&
+          (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
+        const alreadyHasQuizBlocks = assembledBlocks.some((b) => b && b.type === "quiz");
+        if (shouldGenerateQuiz && !alreadyHasQuizBlocks) {
+          try {
+            const quizSysPrompt = await composeLayeredSystemPrompt({
+              db,
+              taskType: "faq_generation",
+              taskInstructions:
+                "Generate exactly 4 evidence-based clinical self-test multiple-choice quiz questions in standard Persian (fa-IR) testing diagnostic decision-making and chairside protocol mastery from this dental article. Return ONLY JSON: { questions: [{ question: string, options: string[] (4 distinct choices), correctAnswerIndex: number (0..3), explanation: string }] }.",
+            });
+            const quizHooks = makeStageAiHooks(currentStep);
+            const quizRes = await executeWithFailover<{
+              questions?: Array<{
+                question: string;
+                options: string[];
+                correctAnswerIndex: number;
+                explanation?: string;
+              }>;
+            }>({
+              env,
+              taskType: "faq_generation",
+              jobId,
+              structured: true,
+              skipFailureHealthRecordingOnOutputError: true,
+              adapterFactory,
+              sleepMs: params.sleepMs,
+              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 24_000),
+              heartbeatIntervalMs,
+              onProgress: quizHooks.onProgress,
+              shouldAbort: quizHooks.shouldAbort,
+              request: {
+                systemPrompt: quizSysPrompt,
+                userPrompt: `Article Title: ${cp.title || resolvedOutline.title || topicResult.title}\nHeadings: ${outlineSections.map((s) => s.heading).join(" | ")}\nVerified References:\n${refsFallbackList}`,
+                maxOutputTokens: 2000,
+              },
+            });
+            await recordStageAiOutcome("drafting", "quiz_generation", quizRes);
+            const validQuestions = (Array.isArray(quizRes?.output?.questions) ? quizRes.output.questions : [])
+              .filter(
+                (q) =>
+                  q &&
+                  typeof q.question === "string" &&
+                  q.question.trim().length > 0 &&
+                  Array.isArray(q.options) &&
+                  q.options.length >= 2
+              )
+              .slice(0, 4);
+            if (validQuestions.length > 0) {
+              modelsUsed.add(`${quizRes.providerName}:${quizRes.modelId}`);
+              assembledBlocks.push({
+                id: `h2-quiz-${crypto.randomUUID().slice(0, 6)}`,
+                type: "heading",
+                value: { text: "آزمون کوتاه خودارزیابی بالینی", level: "h2" },
+              });
+              validQuestions.forEach((q, idx) => {
+                const opts = q.options.map((o) => String(o || "").trim()).filter(Boolean).slice(0, 4);
+                while (opts.length < 4) opts.push(`گزینه ${opts.length + 1}`);
+                const ansIdx =
+                  typeof q.correctAnswerIndex === "number" && q.correctAnswerIndex >= 0 && q.correctAnswerIndex < opts.length
+                    ? Math.floor(q.correctAnswerIndex)
+                    : 0;
+                assembledBlocks.push({
+                  id: `quiz-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+                  type: "quiz",
+                  value: {
+                    question: q.question.trim(),
+                    options: opts,
+                    correctAnswerIndex: ansIdx,
+                    explanation: String(q.explanation || "پاسخ بر اساس شواهد علمی متن مقاله تنظیم شده است.").trim(),
+                  },
+                });
+              });
+            }
+          } catch (quizErr: any) {
+            await logJob(db, jobId, "warn", "drafting", `Clinical quiz generation skipped: ${String(quizErr?.message || quizErr)}`);
+          }
+        }
+      }
+
+      // Append formatted clickable Verified References section at end if not already present
+      const alreadyHasRefsHeading = assembledBlocks.some(
+        (b) =>
+          b &&
+          b.type === "heading" &&
+          /^(منابع|مراجع|منابع علمی|references)/i.test(
+            String(typeof b.value === "string" ? b.value : (b.value as any)?.text || "").trim()
+          )
+      );
+      if (!alreadyHasRefsHeading && Array.isArray(researchResult.references) && researchResult.references.length > 0) {
+        assembledBlocks.push({
+          id: `h2-refs-${crypto.randomUUID().slice(0, 6)}`,
+          type: "heading",
+          value: { text: "منابع علمی و مراجع تاییدشده", level: "h2" },
+        });
+        assembledBlocks.push({
+          id: `list-refs-${crypto.randomUUID().slice(0, 6)}`,
+          type: "list",
+          value: {
+            listType: "ordered",
+            items: researchResult.references.map((r) => {
+              const link = r.doi
+                ? `https://doi.org/${r.doi.replace(/^https?:\/\/doi\.org\//i, "")}`
+                : r.url;
+              return `${r.authors ? `${r.authors} ` : ""}(${r.year || "n.d."}). [${r.title}](${link}). ${r.journal || r.sourceProvider}${r.pmid ? ` — PMID: ${r.pmid}` : ""}`;
+            }),
+          },
+        });
+      }
+
+      // Deterministic Persian dental glossary repair & terminology flag check
+      const applyDeterministicGlossaryRepair = (blocks: DentalfyBlock[]): DentalfyBlock[] =>
+        blocks.map((b) => {
+          if (!b) return b;
+          if (b.type === "text" && typeof b.value === "string") {
+            return { ...b, value: repairGarbledPersianDentalTerms(b.value).text };
+          }
+          if (b.type === "heading" && b.value && typeof b.value === "object") {
+            const val = b.value as Record<string, unknown>;
+            if (typeof val.text === "string") {
+              return { ...b, value: { ...val, text: repairGarbledPersianDentalTerms(val.text).text } };
+            }
+          }
+          if (b.type === "list" && b.value && typeof b.value === "object") {
+            const val = b.value as Record<string, unknown>;
+            if (Array.isArray(val.items)) {
+              return {
+                ...b,
+                value: {
+                  ...val,
+                  items: val.items.map((item) =>
+                    typeof item === "string" ? repairGarbledPersianDentalTerms(item).text : item
+                  ),
+                },
+              };
+            }
+          }
+          if (b.type === "quote" && b.value && typeof b.value === "object") {
+            const val = b.value as Record<string, unknown>;
+            if (typeof val.text === "string") {
+              return { ...b, value: { ...val, text: repairGarbledPersianDentalTerms(val.text).text } };
+            }
+          }
+          return b;
+        });
+
+      assembledBlocks = applyDeterministicGlossaryRepair(assembledBlocks);
+      let termValidation = validatePersianDentalTerminology(
+        assembledBlocks.map(extractBlockPlainText).join("\n")
+      );
+      if (caps.hasMasterFixCols) {
+        await db
+          .prepare("UPDATE article_jobs SET terminology_flags_json = ? WHERE id = ?")
+          .bind(JSON.stringify(termValidation.flags), jobId)
+          .run()
+          .catch(() => {});
       }
 
       let imageSlotsSeen = 0;
       assembledBlocks = assembledBlocks.filter((b) => {
         if (b && b.type === "image_slot") {
           imageSlotsSeen++;
-          return imageSlotsSeen <= 4;
+          return imageSlotsSeen <= 5;
         }
         return true;
       });
+      const initialImagePlan = extractImageSlotsFromBlocks(assembledBlocks).map((s) => ({
+        blockId: s.blockId,
+        sectionHeading: findSectionHeadingForBlockIndex(assembledBlocks, s.blockIndex),
+        query: s.query,
+        status: "planned",
+      }));
+      if (caps.hasMasterFixCols) {
+        await db
+          .prepare("UPDATE article_jobs SET inline_images_plan_json = ? WHERE id = ?")
+          .bind(JSON.stringify(initialImagePlan), jobId)
+          .run()
+          .catch(() => {});
+      }
+
       const normalizedDraftBlocks = normalizeAndValidateDentalfyContent(assembledBlocks, {
         allowEmpty: false,
         allowImageSlots: Boolean(job.enable_images),
@@ -4348,7 +4991,7 @@ export async function runArticleJobPipeline(params: {
         reserveSectionsEvaluated: Boolean(cp.reserveEvaluated),
       };
 
-      const draftWordCount = countWordsInBlocks(draftArticle.blocks);
+      const draftWordCount = countBodyWords(draftArticle.blocks);
       const sectionReportsJson = JSON.stringify(sectionReports);
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_draft", async () => {
         if (caps.hasLongArticleCols) {
@@ -4458,7 +5101,7 @@ export async function runArticleJobPipeline(params: {
       const reviewSectionsList =
         parsedDraftSections.sections.length > 0
           ? parsedDraftSections.sections
-              .filter((s) => !isFaqOrSummaryHeading(s.heading))
+              .filter((s) => !isNonProseAppendixHeading(s.heading) && !s.blocks.some((b) => b.type === "quiz"))
               .slice(0, 10)
           : [
               {
@@ -4502,6 +5145,7 @@ export async function runArticleJobPipeline(params: {
       let lastRevProviderId = "review";
       let lastRevModelId = "section_reviewer";
       let totalReviewLatencyMs = 0;
+      let allSectionsIndependent = true;
 
       for (let rIdx = completedSectionReviews.length; rIdx < reviewSectionsList.length; rIdx++) {
         const sec = reviewSectionsList[rIdx];
@@ -4537,6 +5181,12 @@ export async function runArticleJobPipeline(params: {
           },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
+        if (res.isIndependentReview === false) {
+          allSectionsIndependent = false;
+        }
+        await recordStageAiOutcome("independent_review", "medical_evidence_review", res, {
+          sectionHeading: sec.heading,
+        });
         lastRevProviderId = res.providerId;
         lastRevModelId = res.modelId;
         totalReviewLatencyMs += Number(res.raw.latencyMs || 0);
@@ -4583,8 +5233,27 @@ export async function runArticleJobPipeline(params: {
           .map((sr) => Number(sr.rubricScores?.[k]))
           .filter((v) => Number.isFinite(v));
         if (vals.length > 0) {
-          aggregatedRubric[k] = Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
+          const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+          const calibrated = allSectionsIndependent ? avg : Math.max(0, avg - 5);
+          aggregatedRubric[k] = Number(calibrated.toFixed(1));
         }
+      }
+
+      if (caps.hasMasterFixCols) {
+        await db
+          .prepare("UPDATE article_jobs SET is_independent_review = ? WHERE id = ?")
+          .bind(allSectionsIndependent ? 1 : 0, jobId)
+          .run()
+          .catch(() => {});
+      }
+      if (!allSectionsIndependent) {
+        await logJob(
+          db,
+          jobId,
+          "warn",
+          "independent_review",
+          "بازبینی مستقل در دسترس نبود (fallback به مدل نویسنده)؛ جریمه کالیبراسیون محافظه‌کارانه (-۵ امتیاز) اعمال شد."
+        );
       }
 
       const uniq = (arr: string[]) => Array.from(new Set(arr.map((s) => String(s || "").trim()).filter(Boolean)));
@@ -4625,8 +5294,9 @@ export async function runArticleJobPipeline(params: {
         sectionReviews: completedSectionReviews,
         rubricScores: aggregatedRubric,
         summary:
-          uniq(completedSectionReviews.map((sr) => sr.summary)).slice(0, 3).join(" | ") ||
-          "بازبینی علمی و ساختاری در سطح هر بخش انجام شد.",
+          (uniq(completedSectionReviews.map((sr) => sr.summary)).slice(0, 3).join(" | ") ||
+            "بازبینی علمی و ساختاری در سطح هر بخش انجام شد.") +
+          (allSectionsIndependent ? "" : " (هشدار: بازبینی غیرمستقل با جریمه کالیبراسیون ۵-)"),
       };
 
       const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_review", async () => {
@@ -4723,7 +5393,7 @@ export async function runArticleJobPipeline(params: {
           ]);
           const targetIndices = new Set<number>();
           parsedSections.sections.forEach((sec, idx) => {
-            if (isFaqOrSummaryHeading(sec.heading)) return;
+            if (isNonProseAppendixHeading(sec.heading) || sec.blocks.some((b) => b.type === "quiz")) return;
             const normalizedHeading = sec.heading.trim().toLowerCase();
             const isExplicitlyFlagged = Array.from(candidateFlagged).some((flag) => {
               const normFlag = String(flag || "").trim().toLowerCase();
@@ -4733,8 +5403,8 @@ export async function runArticleJobPipeline(params: {
           });
           if (targetIndices.size === 0) {
             const sortedByLength = parsedSections.sections
-              .map((sec, idx) => ({ idx, wordCount: sec.wordCount, heading: sec.heading }))
-              .filter((s) => !isFaqOrSummaryHeading(s.heading))
+              .map((sec, idx) => ({ idx, wordCount: sec.wordCount, heading: sec.heading, blocks: sec.blocks }))
+              .filter((s) => !isNonProseAppendixHeading(s.heading) && !s.blocks.some((b) => b.type === "quiz"))
               .sort((a, b) => a.wordCount - b.wordCount);
             sortedByLength.slice(0, 2).forEach((s) => targetIndices.add(s.idx));
           }
@@ -4811,14 +5481,29 @@ export async function runArticleJobPipeline(params: {
                 maxOutputTokens: 4200,
               },
             });
+            await recordStageAiOutcome("revision", "article_editing", revRes, { sectionHeading: targetSec.heading });
             if (revRes?.output?.blocks) {
               const normSecRev = normalizeAndValidateDentalfyContent(revRes.output.blocks, {
                 allowEmpty: false,
                 allowImageSlots: Boolean(job.enable_images),
               });
               if (normSecRev.ok) {
+                let rawSecBlocks = normSecRev.blocks;
+                const splitRev = splitBlocksByH2Sections(normSecRev.blocks);
+                if (splitRev.sections.length >= 2) {
+                  const normExpected = targetSec.heading.trim().toLowerCase();
+                  const matchedSec =
+                    splitRev.sections.find((s) => s.heading.trim().toLowerCase() === normExpected) ||
+                    splitRev.sections.find((s) => {
+                      const sh = s.heading.trim().toLowerCase();
+                      return sh && (sh.includes(normExpected) || normExpected.includes(sh));
+                    });
+                  if (matchedSec) {
+                    rawSecBlocks = matchedSec.blocks;
+                  }
+                }
                 const candidateSecBlocks = normalizeSectionHeadingBlocks(
-                  normSecRev.blocks,
+                  rawSecBlocks,
                   targetSec.heading,
                   secIdx,
                   false
@@ -4843,6 +5528,14 @@ export async function runArticleJobPipeline(params: {
                     `Rejected shrinking Stage 7 revision for section "${targetSec.heading}" (${targetSec.wordCount} -> ${revisedSecWords} words)`
                   );
                 }
+              } else {
+                await logJob(
+                  db,
+                  jobId,
+                  "warn",
+                  "revision",
+                  `Stage 7 revision produced invalid blocks for section "${targetSec.heading}": ${normSecRev.errors.map((e) => e.message).join("; ")}`
+                );
               }
             }
           }
@@ -4901,6 +5594,7 @@ export async function runArticleJobPipeline(params: {
               maxOutputTokens: 4500,
             },
           });
+          await recordStageAiOutcome("revision", "article_editing", res);
           modelsUsed.add(`${res.providerName}:${res.modelId}`);
           if (!res.output) {
             throw new Error("Revision stage returned empty article payload");
@@ -5157,6 +5851,7 @@ export async function runArticleJobPipeline(params: {
                 maxOutputTokens: 1600,
               },
             });
+            await recordStageAiOutcome("quality_evaluation", "content_review", postRevRes);
             if (postRevRes?.output?.rubricScores) {
               modelsUsed.add(`${postRevRes.providerName}:${postRevRes.modelId}`);
               evalRubricScores = postRevRes.output.rubricScores;
@@ -5173,8 +5868,14 @@ export async function runArticleJobPipeline(params: {
               aiReportedFreshPostRevision = true;
             }
           }
-        } catch {
-          // Non-fatal: fall back cleanly to normalized Stage 6 + post-revision deterministic evaluation
+        } catch (postRevErr: any) {
+          await logJob(
+            db,
+            jobId,
+            "warn",
+            "quality_evaluation",
+            `Post-revision quality review call skipped: ${String(postRevErr?.message || postRevErr)}`
+          );
         }
       }
 
@@ -5270,7 +5971,11 @@ export async function runArticleJobPipeline(params: {
                     );
                     return { idx, heading: s.heading, wordCount: s.wordCount, isThin, isFlagged };
                   })
-                  .filter((s) => !isFaqOrSummaryHeading(s.heading))
+                  .filter(
+                    (s) =>
+                      !isNonProseAppendixHeading(s.heading) &&
+                      !parsedFinalSections.sections[s.idx]?.blocks.some((b) => b.type === "quiz")
+                  )
                   .sort(
                     (a, b) =>
                       Number(b.isThin) - Number(a.isThin) ||
@@ -5320,6 +6025,9 @@ export async function runArticleJobPipeline(params: {
                       maxOutputTokens: 4500,
                     },
                   });
+                  await recordStageAiOutcome("quality_evaluation", taskTypeToRun, secRevRes, {
+                    sectionHeading: sec.heading,
+                  });
                   if (secRevRes?.output?.blocks) {
                     const normSecTarget = normalizeAndValidateDentalfyContent(secRevRes.output.blocks, {
                       allowEmpty: false,
@@ -5332,7 +6040,7 @@ export async function runArticleJobPipeline(params: {
                         sIdx,
                         false
                       ).sectionBlocks;
-                      const secWordsAfter = countWordsInBlocks(nextSecBlocks);
+                      const secWordsAfter = countBodyWords(nextSecBlocks);
                       const allowsAccept = useExpansionTask
                         ? secWordsAfter >= secWordsBefore
                         : secWordsBefore < 60 || secWordsAfter >= Math.round(secWordsBefore * 0.85);
@@ -5424,13 +6132,14 @@ export async function runArticleJobPipeline(params: {
                     maxOutputTokens: 6000,
                   },
                 });
+                await recordStageAiOutcome("quality_evaluation", taskTypeToRun, revRes);
                 if (revRes?.output?.blocks) {
                   const normTarget = normalizeAndValidateDentalfyContent(revRes.output.blocks, {
                     allowEmpty: false,
                     allowImageSlots: Boolean(job.enable_images),
                   });
                   if (normTarget.ok) {
-                    const wordsAfter = countWordsInBlocks(normTarget.blocks);
+                    const wordsAfter = countBodyWords(normTarget.blocks);
                     if (!useExpansionTask || wordsAfter > wordsBefore) {
                       modelsUsed.add(`${revRes.providerName}:${revRes.modelId}`);
                       finalArticle = { ...revRes.output, blocks: normTarget.blocks };
@@ -5467,8 +6176,14 @@ export async function runArticleJobPipeline(params: {
               }
             }
           }
-        } catch {
-          // Non-fatal: proceed to blocking quality gate below if targeted recovery failed
+        } catch (recoveryErr: any) {
+          await logJob(
+            db,
+            jobId,
+            "warn",
+            "quality_evaluation",
+            `Stage 10 bounded recovery expansion failed: ${String(recoveryErr?.message || recoveryErr)}`
+          );
         }
       }
 
@@ -5507,129 +6222,111 @@ export async function runArticleJobPipeline(params: {
       qualityAudit.sectionWordCounts = enrichedSectionCounts;
       const sectionWordCountsJson = JSON.stringify(enrichedSectionCounts);
 
+      if (caps.hasMasterFixCols && qualityAudit.terminologyFlags) {
+        await db
+          .prepare("UPDATE article_jobs SET terminology_flags_json = ? WHERE id = ?")
+          .bind(JSON.stringify(qualityAudit.terminologyFlags), jobId)
+          .run()
+          .catch(() => {});
+      }
+
+      // Deterministic structural gate check for deep / comprehensive / detailed / standard / short
+      const finalSplitSections = splitBlocksByH2Sections(finalArticle.blocks || []);
+      const substantiveH2Count = finalSplitSections.sections.filter(
+        (s) => !isFaqOrSummaryHeading(s.heading) && !/آزمون|خودارزیابی|quiz|منابع|مراجع|references/i.test(s.heading)
+      ).length;
+      const htmlTableCount = (finalArticle.blocks || []).filter(
+        (b) => b && b.type === "html" && /<table/i.test(String((b.value as any)?.code || ""))
+      ).length;
+      const faqSection = finalSplitSections.sections.find((s) => isFaqOrSummaryHeading(s.heading));
+      const faqQuestionCount = faqSection
+        ? faqSection.blocks.filter((b) => b && b.type === "heading" && (b.value as any)?.level === "h3").length
+        : 0;
+      const quizBlockCount = (finalArticle.blocks || []).filter((b) => b && b.type === "quiz").length;
+
+      const enforceStrictDeepContract =
+        caps.hasMasterFixCols &&
+        (contentDepth === "deep" || contentDepth === "comprehensive") &&
+        (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
+      const enforceStrictDetailedContract =
+        caps.hasMasterFixCols &&
+        contentDepth === "detailed" &&
+        (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
+
+      if (enforceStrictDeepContract) {
+        if (substantiveH2Count < 12) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد بخش‌های اصلی H2 (${substantiveH2Count}) کمتر از حداقل ۱۲ بخش برای عمق ${contentDepth} است.`
+          );
+        }
+        if (htmlTableCount < 3) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد جداول مقایسه‌ای/تصمیم‌گیری HTML (${htmlTableCount}) کمتر از حداقل ۳ جدول برای عمق ${contentDepth} است.`
+          );
+        }
+        if (faqQuestionCount < 8) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد پرسش‌های متداول بالینی (${faqQuestionCount}) کمتر از حداقل ۸ سوال برای عمق ${contentDepth} است.`
+          );
+        }
+        if (quizBlockCount < 4) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد سوالات آزمون خودارزیابی (${quizBlockCount}) کمتر از ۴ سوال اجباری برای عمق ${contentDepth} است.`
+          );
+        }
+        if (qualityAudit.verifiedReferencesCount < 5) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد منابع علمی تاییدشده (${qualityAudit.verifiedReferencesCount}) کمتر از حداقل ۵ منبع معتبر است.`
+          );
+        }
+        qualityAudit.passed = qualityAudit.gateFailureReasons.length === 0;
+        if (!qualityAudit.passed && qualityAudit.wordCount < effectiveMinWords) {
+          qualityAudit.overallScore = Math.min(qualityAudit.overallScore, 60);
+        }
+      } else if (enforceStrictDetailedContract) {
+        if (substantiveH2Count < 8) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد بخش‌های اصلی H2 (${substantiveH2Count}) کمتر از حداقل ۸ بخش برای عمق detailed است.`
+          );
+        }
+        if (htmlTableCount < 2) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد جداول HTML (${htmlTableCount}) کمتر از حداقل ۲ جدول برای عمق detailed است.`
+          );
+        }
+        if (qualityAudit.verifiedReferencesCount < 5) {
+          qualityAudit.gateFailureReasons.push(
+            `تعداد منابع علمی تاییدشده (${qualityAudit.verifiedReferencesCount}) کمتر از حداقل ۵ منبع معتبر است.`
+          );
+        }
+        qualityAudit.passed = qualityAudit.gateFailureReasons.length === 0;
+        if (!qualityAudit.passed && qualityAudit.wordCount < effectiveMinWords) {
+          qualityAudit.overallScore = Math.min(qualityAudit.overallScore, 60);
+        }
+      }
+
       if (!qualityAudit.passed) {
         const blockMsg = buildQualityGateFailureMessage(qualityAudit);
         const blockedByLength = hasLengthOrThinFailure();
-        const hasSeriousNonLengthBlocker = qualityAudit.gateFailureReasons.some(
-          (r) =>
-            r.includes("فاقد حتی یک منبع") ||
-            r.includes("منبع نامعتبر") ||
-            r.includes("نسبت متن فارسی") ||
-            r.includes("تکرار پاراگراف") ||
-            r.includes("محتوای کلیشه‌ای") ||
-            r.includes("ایراد بحرانی")
-        );
         const isPureLengthShortfallAfterReserves =
           Boolean(draftArticle?.reserveSectionsEvaluated) &&
           qualityAudit.criticalFailures.length === 0 &&
           qualityAudit.verifiedReferencesCount > 0 &&
           qualityAudit.unverifiedReferencesCount === 0 &&
           qualityAudit.persianRatio >= 0.35 &&
-          !hasSeriousNonLengthBlocker &&
           blockedByLength;
-
-        if (isPureLengthShortfallAfterReserves) {
-          const reviewReason = `طول مقاله پس از بسط بخش‌ها و استفاده از بخش‌های ذخیره (${qualityAudit.wordCount} کلمه) همچنان به حداقل عمق (${effectiveMinWords} کلمه) نرسید و نیازمند بازبینی ویراستار است.`;
-          const reviewAtIso = new Date().toISOString();
-          const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_length_needs_review", async () => {
-            await insertQualityReportRecord(db, caps, jobId, qualityAudit!);
-            await db
-              .prepare("UPDATE job_steps SET output_json = ? WHERE job_id = ? AND step_name = ?")
-              .bind(JSON.stringify(qualityAudit), jobId, currentStep)
-              .run()
-              .catch(() => {});
-
-            await markStepFailed(db, caps, jobId, currentStep, reviewReason, {
-              executionId,
-              workerId,
-              executionState: "waiting_for_review",
-              errorCode: "LENGTH_SHORTFALL_NEEDS_REVIEW",
-              waitingReason: reviewReason,
-            });
-
-            if (caps.hasPhase3DiagnosticsCols) {
-              await db
-                .prepare("UPDATE article_jobs SET section_word_counts_json = ?, word_count = ? WHERE id = ?")
-                .bind(sectionWordCountsJson, qualityAudit!.wordCount, jobId)
-                .run()
-                .catch(() => {});
-            }
-
-            if (caps.hasJobVisibilityCols) {
-              await db
-                .prepare(
-                  `UPDATE article_jobs
-                   SET status = 'needs_review', current_stage = 'quality_evaluation',
-                       quality_score = ?, error_summary = ?,
-                       ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
-                       ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_SHORTFALL_NEEDS_REVIEW', pause_reason = NULL," : ""}
-                       lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
-                       completed_at = NULL, updated_at = datetime('now')
-                   WHERE id = ?`
-                )
-                .bind(
-                  ...(caps.hasAuditGapsCols
-                    ? [qualityAudit!.overallScore, reviewReason.slice(0, 500), reviewReason.slice(0, 500), reviewAtIso, jobId]
-                    : [qualityAudit!.overallScore, reviewReason.slice(0, 500), jobId])
-                )
-                .run();
-            } else {
-              await db
-                .prepare(
-                  `UPDATE article_jobs
-                   SET status = 'needs_review', current_stage = 'quality_evaluation',
-                       quality_score = ?, error_summary = ?,
-                       lease_owner = NULL, lease_expires_at = NULL, completed_at = NULL, updated_at = datetime('now')
-                   WHERE id = ?`
-                )
-                .bind(qualityAudit!.overallScore, reviewReason.slice(0, 500), jobId)
-                .run();
-            }
-            await cancelJobContinuations(db, jobId, "length_shortfall_needs_review");
-            return { committed: true };
-          });
-          if (!commitRes.committed) return await handleLeaseConflictReturn();
-          leaseReleased = true;
-
-          await emitStepEvent({
-            db,
-            jobId,
-            stepKey: "quality_evaluation",
-            event: "LENGTH_SHORTFALL_NEEDS_REVIEW",
-            level: "warn",
-            executionId,
-            workerId,
-            errorCode: "LENGTH_SHORTFALL_NEEDS_REVIEW",
-            message: reviewReason,
-            details: {
-              wordCount: qualityAudit.wordCount,
-              minWordCount: effectiveMinWords,
-              sectionWordCounts: enrichedSectionCounts,
-            },
-          });
-          await recordActivityLog(db, {
-            severity: "WARNING",
-            category: "generation",
-            action: "length_shortfall_needs_review",
-            description: reviewReason,
-            status: "warning",
-            jobId,
-            errorCode: "LENGTH_SHORTFALL_NEEDS_REVIEW",
-          }).catch(() => {});
-          await createNotification(
-            db,
-            "length_shortfall_needs_review",
-            "warning",
-            "نیاز به بازبینی به‌دلیل کوتاه‌ماندن حجم مقاله",
-            reviewReason,
-            jobId
-          );
-          return {
-            status: "needs_review",
-            qualityScore: qualityAudit.overallScore,
-            error: reviewReason,
-          };
-        }
+        const qualityFailureStatus: JobStatus = isPureLengthShortfallAfterReserves
+          ? "needs_review"
+          : "failed_quality_threshold";
+        const errCode = isPureLengthShortfallAfterReserves
+          ? "LENGTH_SHORTFALL_NEEDS_REVIEW"
+          : blockedByLength && qualityAudit.criticalFailures.length === 0 && qualityAudit.overallScore >= 40
+          ? "LENGTH_GATE_BLOCKED"
+          : "QUALITY_THRESHOLD_FAILED";
+        const reviewReason = isPureLengthShortfallAfterReserves
+          ? `طول مقاله پس از بسط بخش‌ها و استفاده از بخش‌های ذخیره (${qualityAudit.wordCount} کلمه) همچنان به حداقل عمق (${effectiveMinWords} کلمه) نرسید و نیازمند بازبینی ویراستار است.`
+          : blockMsg;
+        const reviewAtIso = new Date().toISOString();
 
         const commitRes = await runDatabaseOperation(db, caps, jobId, currentStep, execCtx, "save_quality_gate_block", async () => {
           await insertQualityReportRecord(db, caps, jobId, qualityAudit!);
@@ -5640,12 +6337,12 @@ export async function runArticleJobPipeline(params: {
             .run()
             .catch(() => {});
 
-          await markStepFailed(db, caps, jobId, currentStep, blockMsg, {
+          await markStepFailed(db, caps, jobId, currentStep, reviewReason, {
             executionId,
             workerId,
-            executionState: "permanently_failed",
-            errorCode: blockedByLength ? "LENGTH_GATE_BLOCKED" : "QUALITY_THRESHOLD_FAILED",
-            waitingReason: blockMsg,
+            executionState: isPureLengthShortfallAfterReserves ? "waiting_for_review" : "permanently_failed",
+            errorCode: errCode,
+            waitingReason: isPureLengthShortfallAfterReserves ? reviewReason : undefined,
           });
 
           if (caps.hasPhase3DiagnosticsCols) {
@@ -5660,32 +6357,56 @@ export async function runArticleJobPipeline(params: {
             await db
               .prepare(
                 `UPDATE article_jobs
-                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 SET status = ?, current_stage = 'quality_evaluation',
                      quality_score = ?, error_summary = ?,
-                     ${caps.hasJobContinuationCols ? "last_error_code = 'QUALITY_THRESHOLD_FAILED', pause_reason = NULL," : ""}
+                     ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
+                     ${caps.hasJobContinuationCols ? "last_error_code = ?, pause_reason = NULL," : ""}
                      lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
                      completed_at = NULL, updated_at = datetime('now')
                  WHERE id = ?`
               )
-              .bind(qualityAudit!.overallScore, blockMsg.slice(0, 500), jobId)
+              .bind(
+                ...(caps.hasAuditGapsCols
+                  ? caps.hasJobContinuationCols
+                    ? [
+                        qualityFailureStatus,
+                        qualityAudit!.overallScore,
+                        reviewReason.slice(0, 500),
+                        isPureLengthShortfallAfterReserves ? reviewReason.slice(0, 500) : null,
+                        isPureLengthShortfallAfterReserves ? reviewAtIso : null,
+                        errCode,
+                        jobId,
+                      ]
+                    : [
+                        qualityFailureStatus,
+                        qualityAudit!.overallScore,
+                        reviewReason.slice(0, 500),
+                        isPureLengthShortfallAfterReserves ? reviewReason.slice(0, 500) : null,
+                        isPureLengthShortfallAfterReserves ? reviewAtIso : null,
+                        jobId,
+                      ]
+                  : caps.hasJobContinuationCols
+                  ? [qualityFailureStatus, qualityAudit!.overallScore, reviewReason.slice(0, 500), errCode, jobId]
+                  : [qualityFailureStatus, qualityAudit!.overallScore, reviewReason.slice(0, 500), jobId])
+              )
               .run();
           } else {
             await db
               .prepare(
                 `UPDATE article_jobs
-                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 SET status = ?, current_stage = 'quality_evaluation',
                      quality_score = ?, error_summary = ?,
                      lease_owner = NULL, lease_expires_at = NULL, completed_at = NULL, updated_at = datetime('now')
                  WHERE id = ?`
               )
-              .bind(qualityAudit!.overallScore, blockMsg.slice(0, 500), jobId)
+              .bind(qualityFailureStatus, qualityAudit!.overallScore, reviewReason.slice(0, 500), jobId)
               .run();
           }
           await persistSubmissionEvidence(db, caps, jobId, {
             verificationStatus: "blocked_quality_threshold",
-            errorDetails: blockMsg,
+            errorDetails: reviewReason,
           });
-          await cancelJobContinuations(db, jobId, "quality_threshold_failed");
+          await cancelJobContinuations(db, jobId, errCode.toLowerCase());
           return { committed: true };
         });
         if (!commitRes.committed) return await handleLeaseConflictReturn();
@@ -5696,12 +6417,12 @@ export async function runArticleJobPipeline(params: {
             db,
             jobId,
             stepKey: "quality_evaluation",
-            event: "LENGTH_GATE_BLOCKED",
-            level: "error",
+            event: isPureLengthShortfallAfterReserves ? "LENGTH_SHORTFALL_NEEDS_REVIEW" : "LENGTH_GATE_BLOCKED",
+            level: "warn",
             executionId,
             workerId,
-            errorCode: "LENGTH_GATE_BLOCKED",
-            message: `Article failed length or section depth gate: wordCount=${qualityAudit.wordCount}/${effectiveMinWords}, thinSections=${JSON.stringify(qualityAudit.genericityDiagnostics?.thinSections || [])}`,
+            errorCode: errCode,
+            message: reviewReason,
             details: {
               wordCount: qualityAudit.wordCount,
               minWordCount: effectiveMinWords,
@@ -5719,8 +6440,8 @@ export async function runArticleJobPipeline(params: {
           level: "error",
           executionId,
           workerId,
-          errorCode: "QUALITY_THRESHOLD_FAILED",
-          message: blockMsg,
+          errorCode: errCode,
+          message: reviewReason,
           details: {
             overallScore: qualityAudit.overallScore,
             thresholdUsed: qualityAudit.thresholdUsed,
@@ -5731,13 +6452,13 @@ export async function runArticleJobPipeline(params: {
           },
         });
         await recordActivityLog(db, {
-          severity: "ERROR",
+          severity: isPureLengthShortfallAfterReserves ? "WARNING" : "ERROR",
           category: "generation",
-          action: "quality_gate_blocked",
-          description: blockMsg,
-          status: "failed",
+          action: isPureLengthShortfallAfterReserves ? "length_shortfall_needs_review" : "quality_threshold_failed",
+          description: reviewReason,
+          status: isPureLengthShortfallAfterReserves ? "warning" : "failed",
           jobId,
-          errorCode: "QUALITY_THRESHOLD_FAILED",
+          errorCode: errCode,
           details: {
             overallScore: qualityAudit.overallScore,
             thresholdUsed: qualityAudit.thresholdUsed,
@@ -5748,16 +6469,18 @@ export async function runArticleJobPipeline(params: {
         }).catch(() => {});
         await createNotification(
           db,
-          "quality_threshold_failed",
-          "error",
-          "مسدودسازی ارسال به‌دلیل کیفیت ناکافی",
-          blockMsg,
+          isPureLengthShortfallAfterReserves ? "length_shortfall_needs_review" : "quality_threshold_failed",
+          isPureLengthShortfallAfterReserves ? "warning" : "error",
+          isPureLengthShortfallAfterReserves
+            ? "نیاز به بازبینی دستی: کمبود طول مقاله"
+            : "مسدودسازی ارسال: عدم احراز حد نصاب کیفیت یا ساختار",
+          reviewReason,
           jobId
         );
         return {
-          status: "failed_quality_threshold",
+          status: qualityFailureStatus,
           qualityScore: qualityAudit.overallScore,
-          error: blockMsg,
+          error: reviewReason,
         };
       }
 
@@ -5799,7 +6522,8 @@ export async function runArticleJobPipeline(params: {
           caps.hasJobVisibilityCols
             ? `UPDATE article_jobs
                SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
-                   error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'QUALITY_THRESHOLD_FAILED'," : ""}
+                   error_summary = ?,
+                   ${caps.hasJobContinuationCols ? "last_error_code = 'QUALITY_THRESHOLD_FAILED'," : ""}
                    lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
                    completed_at = NULL, updated_at = datetime('now')
                WHERE id = ?`
@@ -5880,7 +6604,7 @@ export async function runArticleJobPipeline(params: {
         typeof qualityAudit?.minWordCountUsed === "number" &&
         Number(qualityAudit.minWordCountUsed) >= 600
       ) {
-        const preSubmitWordCount = countWordsInBlocks(preSubmissionNorm.blocks);
+        const preSubmitWordCount = countBodyWords(preSubmissionNorm.blocks);
         const preSubmitGen = analyzeSectionSpecificityAndGenericity(preSubmissionNorm.blocks, { minWordsPerH2: 110 });
         if (preSubmitWordCount < effectiveMinWords || preSubmitGen.thinSections.length > 0) {
           const thinDesc = preSubmitGen.thinSections
@@ -5895,14 +6619,14 @@ export async function runArticleJobPipeline(params: {
             workerId,
             executionState: "permanently_failed",
             errorCode: "LENGTH_GATE_BLOCKED",
-            waitingReason: lenMsg,
           });
           await db
             .prepare(
               caps.hasJobVisibilityCols
                 ? `UPDATE article_jobs
                    SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
-                       error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_GATE_BLOCKED', pause_reason = NULL," : ""}
+                       error_summary = ?,
+                       ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_GATE_BLOCKED', pause_reason = NULL," : ""}
                        lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
                        completed_at = NULL, updated_at = datetime('now')
                    WHERE id = ?`
@@ -6522,8 +7246,31 @@ export async function runArticleJobPipeline(params: {
       }
       const normalizedContentBlocks = validationRes.blocks;
       const inlineImagesCount = normalizedContentBlocks.filter((b) => b.type === "image").length;
-      const finalAssembledWordCount = countWordsInBlocks(normalizedContentBlocks);
+      const finalAssembledWordCount = countBodyWords(normalizedContentBlocks);
       const finalAssembledGen = analyzeSectionSpecificityAndGenericity(normalizedContentBlocks, { minWordsPerH2: 110 });
+
+      if (caps.hasMasterFixCols && Array.isArray(mediaCp.slotQueue)) {
+        const inlinePlan = mediaCp.slotQueue.map((slot) => {
+          const resolvedBlock = resolvedMap[slot.blockId];
+          const val = (resolvedBlock?.value || {}) as Record<string, unknown>;
+          const wasDropped = Array.isArray(mediaCp.droppedSlotIds) && mediaCp.droppedSlotIds.includes(slot.blockId);
+          return {
+            blockId: slot.blockId,
+            sectionHeading: slot.sectionHeading,
+            query: slot.query,
+            status: resolvedBlock ? "uploaded" : wasDropped ? "dropped" : "skipped",
+            ...(resolvedBlock && val.url ? { dentalfyUrl: String(val.url) } : {}),
+            ...(resolvedBlock && val.provider ? { provider: String(val.provider) } : {}),
+            ...(wasDropped ? { reason: "no_suitable_candidate" } : {}),
+          };
+        });
+        await db
+          .prepare("UPDATE article_jobs SET inline_images_plan_json = ? WHERE id = ?")
+          .bind(JSON.stringify(inlinePlan), jobId)
+          .run()
+          .catch(() => {});
+      }
+
       const priorSectionReports: SectionWordCountItem[] = [
         ...(Array.isArray(draftArticle?.sectionReports) ? draftArticle.sectionReports : []),
         ...(Array.isArray(qualityAudit?.sectionWordCounts) ? qualityAudit.sectionWordCounts : []),
@@ -6576,7 +7323,7 @@ export async function runArticleJobPipeline(params: {
         await markStepFailed(db, caps, jobId, currentStep, postImageLenMsg, {
           executionId,
           workerId,
-          executionState: "permanently_failed",
+          executionState: "waiting_for_review",
           errorCode: "LENGTH_GATE_BLOCKED",
           waitingReason: postImageLenMsg,
         });
@@ -6584,21 +7331,27 @@ export async function runArticleJobPipeline(params: {
           .prepare(
             caps.hasJobVisibilityCols
               ? `UPDATE article_jobs
-                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 SET status = 'needs_review', current_stage = 'quality_evaluation',
                      word_count = ?, ${caps.hasPhase3DiagnosticsCols ? "section_word_counts_json = ?," : ""}
-                     error_summary = ?, ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_GATE_BLOCKED', pause_reason = NULL," : ""}
+                     error_summary = ?,
+                     ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
+                     ${caps.hasJobContinuationCols ? "last_error_code = 'LENGTH_GATE_BLOCKED', pause_reason = NULL," : ""}
                      lease_owner = NULL, lease_expires_at = NULL, execution_id = NULL, worker_id = NULL,
                      completed_at = NULL, updated_at = datetime('now')
                  WHERE id = ?`
               : `UPDATE article_jobs
-                 SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
+                 SET status = 'needs_review', current_stage = 'quality_evaluation',
                      word_count = ?, error_summary = ?, lease_owner = NULL, lease_expires_at = NULL,
                      completed_at = NULL, updated_at = datetime('now')
                  WHERE id = ?`
           )
           .bind(
             ...(caps.hasJobVisibilityCols
-              ? caps.hasPhase3DiagnosticsCols
+              ? caps.hasAuditGapsCols
+                ? caps.hasPhase3DiagnosticsCols
+                  ? [finalAssembledWordCount, finalSectionWordCountsJson, postImageLenMsg.slice(0, 500), postImageLenMsg.slice(0, 500), new Date().toISOString(), jobId]
+                  : [finalAssembledWordCount, postImageLenMsg.slice(0, 500), postImageLenMsg.slice(0, 500), new Date().toISOString(), jobId]
+                : caps.hasPhase3DiagnosticsCols
                 ? [finalAssembledWordCount, finalSectionWordCountsJson, postImageLenMsg.slice(0, 500), jobId]
                 : [finalAssembledWordCount, postImageLenMsg.slice(0, 500), jobId]
               : [finalAssembledWordCount, postImageLenMsg.slice(0, 500), jobId])
@@ -6623,7 +7376,7 @@ export async function runArticleJobPipeline(params: {
           },
         });
         return {
-          status: "failed_quality_threshold",
+          status: "needs_review",
           qualityScore: qualityAudit.overallScore,
           error: postImageLenMsg,
         };
@@ -7676,7 +8429,8 @@ export async function verifyOrRecoverJobSubmission(
         caps.hasJobContinuationCols
           ? `UPDATE article_jobs
              SET status = 'failed_quality_threshold', current_stage = 'quality_evaluation',
-                 quality_score = ?, error_summary = ?, last_error_code = 'QUALITY_THRESHOLD_FAILED',
+                 quality_score = ?, error_summary = ?,
+                 last_error_code = 'QUALITY_THRESHOLD_FAILED',
                  completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = datetime('now')
              WHERE id = ?`
           : `UPDATE article_jobs
@@ -7701,7 +8455,6 @@ export async function verifyOrRecoverJobSubmission(
       recoveryOverride: true,
       executionState: "permanently_failed",
       errorCode: "QUALITY_THRESHOLD_FAILED",
-      waitingReason: blockMsg,
     });
 
     await emitStepEvent({
@@ -8394,4 +9147,122 @@ export async function retryFeaturedImageForJob(
     message: "تصویر شاخص با موفقیت تهیه و آپلود شد و برای ارسال مقاله آماده است.",
   };
 }
+
+/**
+ * Reopens a needs_review / failed_quality_threshold job for targeted expansion & reserve
+ * section drafting while preserving already drafted primary sections, then re-queues at drafting.
+ */
+export async function prepareJobForExpansionRetry(
+  db: D1DatabaseLike,
+  jobId: string,
+  options?: { now?: Date }
+): Promise<
+  | { ok: true; jobId: string; expansionRetryCount: number; queueId: string | null }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const job = await db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(jobId).first<Record<string, any>>();
+  if (!job) return { ok: false, statusCode: 404, error: "Job not found" };
+  if (["completed", "submitted", "cancelled"].includes(String(job.status))) {
+    return { ok: false, statusCode: 409, error: "Completed, submitted, or cancelled jobs cannot be re-expanded" };
+  }
+
+  const caps = await getSchemaCapabilities(db);
+  const nowIso = (options?.now || new Date()).toISOString();
+  await cancelJobContinuations(db, jobId, "superseded_by_expansion_retry");
+
+  // Reopen drafting checkpoint with reserveEvaluated = false so reserve extraSections can be drafted
+  const draftStep = await db
+    .prepare("SELECT input_json FROM job_steps WHERE job_id = ? AND step_name = 'drafting'")
+    .bind(jobId)
+    .first<{ input_json: string | null }>()
+    .catch(() => null);
+  const rawCp = draftStep?.input_json || (caps.hasLongArticleCols ? job.section_progress_json : null);
+  if (rawCp) {
+    try {
+      const parsed = JSON.parse(String(rawCp));
+      if (parsed && typeof parsed === "object") {
+        parsed.reserveEvaluated = false;
+        const updatedCp = JSON.stringify(parsed);
+        await db
+          .prepare("UPDATE job_steps SET input_json = ?, updated_at = ? WHERE job_id = ? AND step_name = 'drafting'")
+          .bind(updatedCp, nowIso, jobId)
+          .run()
+          .catch(() => {});
+        if (caps.hasLongArticleCols) {
+          await db
+            .prepare("UPDATE article_jobs SET section_progress_json = ? WHERE id = ?")
+            .bind(updatedCp, jobId)
+            .run()
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore malformed checkpoint
+    }
+  }
+
+  const stepsToReopen = [
+    "drafting",
+    "independent_review",
+    "revision",
+    "reference_check",
+    "duplicate_check",
+    "quality_evaluation",
+    "dentalfy_submission",
+  ];
+  for (const stepName of stepsToReopen) {
+    await db
+      .prepare(
+        caps.hasStepVisibilityCols
+          ? `UPDATE job_steps
+             SET status = 'pending', execution_state = 'queued', error_message = NULL, error_code = NULL, waiting_reason = NULL, output_json = NULL, updated_at = ?
+             WHERE job_id = ? AND step_name = ?`
+          : `UPDATE job_steps
+             SET status = 'pending', error_message = NULL, output_json = NULL
+             WHERE job_id = ? AND step_name = ?`
+      )
+      .bind(...(caps.hasStepVisibilityCols ? [nowIso, jobId, stepName] : [jobId, stepName]))
+      .run()
+      .catch(() => {});
+  }
+
+  const nextRetryCount = Number(job.expansion_retry_count || 0) + 1;
+  await db
+    .prepare(
+      `UPDATE article_jobs
+       SET status = 'queued',
+           current_stage = 'drafting',
+           error_summary = NULL,
+           ${caps.hasAuditGapsCols ? "needs_review_reason = NULL, needs_review_at = NULL," : ""}
+           ${caps.hasMasterFixCols ? "expansion_retry_count = ?," : ""}
+           ${caps.hasJobContinuationCols ? "pause_reason = NULL, last_error_code = NULL, continuation_hop = 0," : ""}
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           execution_id = NULL,
+           worker_id = NULL,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    )
+    .bind(...(caps.hasMasterFixCols ? [nextRetryCount, jobId] : [jobId]))
+    .run();
+
+  const queueId = await enqueueContinuationRecord(db, caps, {
+    jobId,
+    stepName: "drafting",
+    triggerSource: "expansion_retry",
+    hop: 1,
+  });
+
+  await emitStepEvent({
+    db,
+    jobId,
+    stepKey: "drafting",
+    event: "job_resumed",
+    message: `Job reopened for content expansion retry #${nextRetryCount}`,
+    details: { queueId, expansionRetryCount: nextRetryCount },
+  });
+
+  return { ok: true, jobId, expansionRetryCount: nextRetryCount, queueId };
+}
+
 

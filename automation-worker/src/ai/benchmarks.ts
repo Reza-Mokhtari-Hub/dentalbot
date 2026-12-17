@@ -1,17 +1,25 @@
-import { detectGarbledPersianDentalTerms } from "../editorial/quality.ts";
+import { validatePersianDentalTerminology } from "../editorial/glossary.ts";
+import { stripMarkupForWordCount } from "../editorial/quality.ts";
 import { redactSensitiveString } from "../logging/logger.ts";
 import { createProviderAdapter, ProviderApiError } from "../providers/adapters.ts";
-import { decryptSecret } from "../security/crypto.ts";
 import type { D1DatabaseLike, ProviderProtocol, WorkerEnv } from "../types.ts";
-import { hasTable } from "./config.ts";
+import { hasColumn, hasTable } from "./config.ts";
 import { isTimestampAfter } from "./health.ts";
 import { resolveOrderedKeysForExecution } from "./keyPool.ts";
 import { computePersianCharacterRatio, type AdapterFactory } from "./orchestrator.ts";
 
 export type BenchmarkStatus = "PASSED" | "PARTIAL" | "FAILED" | "ERROR" | "NOT_RUN";
 
+export const QUICK_WRITER_BENCHMARK_TARGET_WORDS = 350;
 export const LONG_OUTPUT_BENCHMARK_TARGET_WORDS = 600;
 export const LONG_OUTPUT_RANK1_MIN_RATIO = 0.7;
+export const LONG_OUTPUT_FALLBACK_MIN_RATIO = 0.8;
+
+function countPlainWords(text: string): number {
+  const plain = stripMarkupForWordCount(text || "");
+  if (!plain) return 0;
+  return plain.split(/\s+/).filter(Boolean).length;
+}
 
 export interface ModelBenchmarkRecord {
   providerId: string;
@@ -26,6 +34,10 @@ export interface ModelBenchmarkRecord {
   longOutputMaxWords: number;
   longOutputMaxTokens: number;
   longOutputJsonValid: boolean;
+  lengthObedienceRatio: number | null;
+  glossaryAccuracy: number | null;
+  lastFinishReason: string | null;
+  benchmarkLatencyMs: number | null;
   benchmarkStatus: BenchmarkStatus;
   errorSummary: string;
   benchmarkedAt: string;
@@ -93,6 +105,10 @@ function mapBenchmarkRow(row: Record<string, any>, fromCache = true): ModelBench
     status !== "NOT_RUN" && status !== "ERROR"
       ? Number((longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
       : null;
+  const storedLengthRatio =
+    row.length_obedience_ratio !== null && row.length_obedience_ratio !== undefined
+      ? Number(row.length_obedience_ratio)
+      : longOutputLengthRatio;
   return {
     providerId: String(row.provider_id),
     modelId: String(row.model_id),
@@ -107,6 +123,16 @@ function mapBenchmarkRow(row: Record<string, any>, fromCache = true): ModelBench
     longOutputMaxWords: Number(row.long_output_max_words || 0),
     longOutputMaxTokens: Number(row.long_output_max_tokens || 0),
     longOutputJsonValid: Boolean(row.long_output_json_valid),
+    lengthObedienceRatio: status !== "NOT_RUN" && status !== "ERROR" ? storedLengthRatio : null,
+    glossaryAccuracy:
+      row.glossary_accuracy !== null && row.glossary_accuracy !== undefined
+        ? Number(row.glossary_accuracy)
+        : null,
+    lastFinishReason: row.last_finish_reason ? String(row.last_finish_reason) : null,
+    benchmarkLatencyMs:
+      row.benchmark_latency_ms !== null && row.benchmark_latency_ms !== undefined
+        ? Number(row.benchmark_latency_ms)
+        : null,
     benchmarkStatus: status,
     errorSummary: String(row.error_summary || ""),
     benchmarkedAt: String(row.benchmarked_at || ""),
@@ -172,6 +198,60 @@ async function resolveTargetApiKey(
 
 async function persistBenchmarkRecord(db: D1DatabaseLike, rec: ModelBenchmarkRecord): Promise<void> {
   if (!(await hasTable(db, "model_benchmarks"))) return;
+  const hasMasterCols = await hasColumn(db, "model_benchmarks", "length_obedience_ratio");
+  if (hasMasterCols) {
+    await db
+      .prepare(
+        `INSERT INTO model_benchmarks (
+           provider_id, model_id, persian_ratio, persian_sample_words, persian_passed,
+           long_output_ok, long_output_words, long_output_max_words, long_output_max_tokens,
+           long_output_json_valid, length_obedience_ratio, glossary_accuracy,
+           last_finish_reason, benchmark_latency_ms, benchmark_status, error_summary,
+           benchmarked_at, expires_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(provider_id, model_id) DO UPDATE SET
+           persian_ratio = excluded.persian_ratio,
+           persian_sample_words = excluded.persian_sample_words,
+           persian_passed = excluded.persian_passed,
+           long_output_ok = excluded.long_output_ok,
+           long_output_words = excluded.long_output_words,
+           long_output_max_words = MAX(model_benchmarks.long_output_max_words, excluded.long_output_max_words),
+           long_output_max_tokens = MAX(model_benchmarks.long_output_max_tokens, excluded.long_output_max_tokens),
+           long_output_json_valid = excluded.long_output_json_valid,
+           length_obedience_ratio = excluded.length_obedience_ratio,
+           glossary_accuracy = excluded.glossary_accuracy,
+           last_finish_reason = excluded.last_finish_reason,
+           benchmark_latency_ms = excluded.benchmark_latency_ms,
+           benchmark_status = excluded.benchmark_status,
+           error_summary = excluded.error_summary,
+           benchmarked_at = excluded.benchmarked_at,
+           expires_at = excluded.expires_at,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        rec.providerId,
+        rec.modelId,
+        rec.persianRatio,
+        rec.persianSampleWords,
+        rec.persianPassed ? 1 : 0,
+        rec.longOutputOk ? 1 : 0,
+        rec.longOutputWords,
+        rec.longOutputMaxWords,
+        rec.longOutputMaxTokens,
+        rec.longOutputJsonValid ? 1 : 0,
+        rec.lengthObedienceRatio,
+        rec.glossaryAccuracy,
+        rec.lastFinishReason,
+        rec.benchmarkLatencyMs,
+        rec.benchmarkStatus,
+        rec.errorSummary.slice(0, 350),
+        rec.benchmarkedAt,
+        rec.expiresAt
+      )
+      .run();
+    return;
+  }
+
   await db
     .prepare(
       `INSERT INTO model_benchmarks (
@@ -272,31 +352,45 @@ export async function benchmarkSingleModel(
   let longOutputMaxWords = prevMaxWords;
   let longOutputMaxTokens = prevMaxTokens;
   let longOutputJsonValid = false;
+  let glossaryAccuracy: number | null = null;
+  let lastFinishReason: string | null = null;
+  let benchmarkLatencyMs: number | null = null;
+  let longAttempted = false;
   const errors: string[] = [];
   let quotaOrRateLimited = false;
 
-  // Benchmark 1: Persian Output Quality (~300 words)
+  // Benchmark 1: 350-word structured Persian clinical section prose + dental glossary compliance
   try {
     const persianRes = await adapter.generateText(target.modelId, {
       systemPrompt:
-        "شما متخصص دندانپزشکی ترمیمی هستید. فقط به زبان فارسی علمی و روان بنویسید و از نوشتن کلمات انگلیسی غیرضروری خودداری کنید.",
+        "شما متخصص دندانپزشکی ترمیمی هستید. فقط به زبان فارسی علمی و معیار بنویسید و از نوشتن آوانگاری‌های مخدوش یا کلمات انگلیسی غیرضروری خودداری کنید.",
       userPrompt:
-        "یک متن علمی بالینی دقیق حدود ۳۰۰ کلمه درباره حفاظت از حیات پالپ در ترمیم پوسیدگی‌های عمیق عاج، انتخاب ماده پوشش‌دهنده زیست‌سازگار و کنترل ریزنشت بنویسید.",
-      maxOutputTokens: 900,
+        "یک بخش علمی بالینی ساختاریافته دقیقاً در حدود ۳۵۰ کلمه درباره حفاظت از حیات پالپ (Vital Pulp Therapy) در ترمیم پوسیدگی‌های عمیق عاج، انتخاب ماده بیوسرامیک (Bioceramic) و کنترل ریزنشت با رابردم (Rubber Dam) بنویسید.",
+      maxOutputTokens: 1600,
       temperature: 0.3,
       jsonMode: false,
       timeoutMs: 25_000,
+      thinkingBudget: 0,
     });
     const text = String(persianRes.text || "").trim();
-    persianSampleWords = countBenchmarkWords(text);
+    persianSampleWords = countPlainWords(text);
     persianRatio = Number(computePersianCharacterRatio(text).toFixed(4));
-    const persianGarbled = detectGarbledPersianDentalTerms(text);
-    if (persianGarbled.length > 0) {
+    const termCheck = validatePersianDentalTerminology(text);
+    glossaryAccuracy = termCheck.glossaryAccuracy;
+    lastFinishReason = persianRes.finishReason ? String(persianRes.finishReason) : null;
+    if (Number.isFinite(Number(persianRes.latencyMs)) && Number(persianRes.latencyMs) > 0) {
+      benchmarkLatencyMs = Math.round(Number(persianRes.latencyMs));
+    }
+    if (termCheck.errorCount > 0) {
       errors.push(
-        `persian_garbled_terms: ${persianGarbled.map((g) => g.matched).slice(0, 4).join(", ")}`
+        `persian_garbled_terms: ${termCheck.flags
+          .filter((f) => f.kind === "garbled_spelling")
+          .map((g) => g.term)
+          .slice(0, 4)
+          .join(", ")}`
       );
     }
-    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120 && persianGarbled.length < 2;
+    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120 && termCheck.errorCount < 2;
   } catch (err: any) {
     const cl = err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || ""));
     errors.push(`persian_sample: ${cl.category} — ${redactSensitiveString(cl.message).slice(0, 120)}`);
@@ -314,26 +408,52 @@ export async function benchmarkSingleModel(
 
   // Benchmark 2: Long-Output Ability (>= 600-word Persian section as valid JSON)
   if (!quotaOrRateLimited) {
+    longAttempted = true;
     try {
       const longRes = await adapter.generateStructuredOutput<Record<string, unknown>>(target.modelId, {
         systemPrompt:
           "You are a Persian clinical dentistry author. Respond STRICTLY with valid JSON only, containing fluent scientific Persian prose.",
         userPrompt:
-          "یک بخش کامل بالینی دندانپزشکی درباره تشخیص افتراقی، ایزولاسیون و تکنیک گام‌به‌گام ترمیم کامپوزیتی کلاس پنج بنویسید که متن فارسی داخل بلوک‌ها حداقل ۶۰۰ کلمه باشد. خروجی را فقط به صورت JSON معتبر برگردانید: {\"title\": \"...\", \"blocks\": [{\"type\": \"heading\", \"value\": \"...\"}, {\"type\": \"paragraph\", \"value\": \"...\"}]}",
+          "یک بخش کامل بالینی دندانپزشکی درباره تشخیص افتراقی، ایزولاسیون با رابردم (Rubber Dam) و تکنیک گام‌به‌گام ترمیم کامپوزیتی کلاس پنج بنویسید که متن فارسی داخل بلوک‌ها حداقل ۶۰۰ کلمه باشد. خروجی را فقط به صورت JSON معتبر برگردانید: {\"title\": \"...\", \"blocks\": [{\"type\": \"heading\", \"value\": \"...\"}, {\"type\": \"paragraph\", \"value\": \"...\"}]}",
         maxOutputTokens: 3200,
         temperature: 0.3,
         jsonMode: target.supportsJson,
         timeoutMs: 40_000,
+        thinkingBudget: 0,
       });
       const extracted = extractTextFromJsonOutput(longRes.data);
       longOutputJsonValid = extracted.validJsonObject;
-      longOutputWords = extracted.validJsonObject ? countBenchmarkWords(extracted.text) : 0;
+      longOutputWords = extracted.validJsonObject ? countPlainWords(extracted.text) : 0;
       const longPersianRatio = extracted.text ? computePersianCharacterRatio(extracted.text) : 0;
-      const longGarbled = extracted.text ? detectGarbledPersianDentalTerms(extracted.text) : [];
-      if (longGarbled.length >= 2) {
-        errors.push(`long_output_garbled_terms: ${longGarbled.map((g) => g.matched).slice(0, 4).join(", ")}`);
+      const longTermCheck = extracted.text ? validatePersianDentalTerminology(extracted.text) : null;
+      if (longTermCheck) {
+        glossaryAccuracy =
+          glossaryAccuracy !== null
+            ? Number(Math.min(glossaryAccuracy, longTermCheck.glossaryAccuracy).toFixed(3))
+            : longTermCheck.glossaryAccuracy;
+        if (longTermCheck.errorCount >= 2) {
+          errors.push(
+            `long_output_garbled_terms: ${longTermCheck.flags
+              .filter((f) => f.kind === "garbled_spelling")
+              .map((g) => g.term)
+              .slice(0, 4)
+              .join(", ")}`
+          );
+        }
       }
-      longOutputOk = longOutputJsonValid && longOutputWords >= 600 && longPersianRatio >= 0.65 && longGarbled.length < 3;
+      if (longRes.raw.finishReason) {
+        lastFinishReason = String(longRes.raw.finishReason);
+      }
+      const longLat = Number(longRes.raw.latencyMs || 0);
+      if (Number.isFinite(longLat) && longLat > 0) {
+        benchmarkLatencyMs =
+          benchmarkLatencyMs !== null ? Math.round((benchmarkLatencyMs + longLat) / 2) : Math.round(longLat);
+      }
+      longOutputOk =
+        longOutputJsonValid &&
+        longOutputWords >= 600 &&
+        longPersianRatio >= 0.65 &&
+        (longTermCheck ? longTermCheck.errorCount < 3 : true);
       longOutputMaxWords = Math.max(longOutputMaxWords, longOutputWords);
       longOutputMaxTokens = Math.max(longOutputMaxTokens, Number(longRes.raw.completionTokens || 0));
     } catch (err: any) {
@@ -366,9 +486,13 @@ export async function benchmarkSingleModel(
       ? now.getTime() + 15 * 60 * 1000
       : now.getTime() + ttlHours * 3600 * 1000;
 
+  const b1Ratio = persianSampleWords / QUICK_WRITER_BENCHMARK_TARGET_WORDS;
+  const b2Ratio = longOutputJsonValid ? longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS : 0;
   const longOutputLengthRatio =
+    benchmarkStatus !== "ERROR" ? Number(b2Ratio.toFixed(2)) : null;
+  const lengthObedienceRatio =
     benchmarkStatus !== "ERROR"
-      ? Number((longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
+      ? Number((longAttempted ? Math.min(b1Ratio, b2Ratio) : b1Ratio).toFixed(2))
       : null;
 
   const record: ModelBenchmarkRecord = {
@@ -384,6 +508,10 @@ export async function benchmarkSingleModel(
     longOutputMaxWords,
     longOutputMaxTokens,
     longOutputJsonValid,
+    lengthObedienceRatio,
+    glossaryAccuracy,
+    lastFinishReason,
+    benchmarkLatencyMs,
     benchmarkStatus,
     errorSummary: errors.join(" | "),
     benchmarkedAt: nowIso,

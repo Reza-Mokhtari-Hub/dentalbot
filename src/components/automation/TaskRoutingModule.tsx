@@ -551,10 +551,19 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                   {(autoReport.tasks || []).map((t: any) => {
                     const top = t.recommended?.[0];
                     const backups = (t.recommended || []).slice(1);
-                    const hasBm = top && top.benchmarkStatus && top.benchmarkStatus !== "NOT_RUN";
+                    const hasBm =
+                      top &&
+                      !top.isUnbenchmarked &&
+                      top.benchmarkStatus &&
+                      top.benchmarkStatus !== "NOT_RUN" &&
+                      top.benchmarkStatus !== "ERROR";
                     const persianPct =
                       hasBm && top.persianQualityRatio !== null && top.persianQualityRatio !== undefined
                         ? Math.round(Number(top.persianQualityRatio) * 100)
+                        : null;
+                    const glossaryPct =
+                      hasBm && top.glossaryAccuracy !== null && top.glossaryAccuracy !== undefined
+                        ? Math.round(Number(top.glossaryAccuracy) * 100)
                         : null;
                     return (
                       <tr key={t.taskKey} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 align-top">
@@ -580,7 +589,7 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                         <td className="py-2.5 px-3 min-w-[220px] space-y-1">
                           {top ? (
                             <div>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-mono text-[11px] font-bold text-slate-900 dark:text-slate-100" dir="ltr">
                                   #1 {top.modelId}
                                 </span>
@@ -598,11 +607,13 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 min-w-[200px] text-[11px] tabular-nums">
+                        <td className="py-2.5 px-3 min-w-[210px] text-[11px] tabular-nums">
                           {hasBm ? (() => {
                             const reqWords = Number(top.longOutputRequestedWords || 600);
                             const rawRatio =
-                              top.longOutputLengthRatio !== null && top.longOutputLengthRatio !== undefined
+                              top.lengthObedienceRatio !== null && top.lengthObedienceRatio !== undefined
+                                ? Number(top.lengthObedienceRatio)
+                                : top.longOutputLengthRatio !== null && top.longOutputLengthRatio !== undefined
                                 ? Number(top.longOutputLengthRatio)
                                 : Number(top.longOutputWords || 0) / Math.max(1, reqWords);
                             const ratioPct = Math.round(rawRatio * 100);
@@ -613,16 +624,21 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                                   فارسی:{" "}
                                   {persianPct !== null ? `${persianPct.toLocaleString("fa-IR")}٪` : "—"}
                                   {top.persianSampleWords ? ` (${Number(top.persianSampleWords).toLocaleString("fa-IR")} کلمه)` : ""}
+                                  {glossaryPct !== null ? ` · واژگان: ${glossaryPct.toLocaleString("fa-IR")}٪` : ""}
                                 </div>
                                 <div className={ratioCompliant ? "text-emerald-700 dark:text-emerald-400 font-semibold" : "text-rose-600 dark:text-rose-400 font-semibold"}>
                                   {top.longOutputJsonValid
-                                    ? `نسبت طول به هدف: ${ratioPct.toLocaleString("fa-IR")}٪ (${Number(top.longOutputWords || 0).toLocaleString("fa-IR")}/${reqWords.toLocaleString("fa-IR")})`
-                                    : "نسبت طول به هدف: ۰٪ (JSON نامعتبر)"}
+                                    ? `نسبت پایبندی به طول: ${ratioPct.toLocaleString("fa-IR")}٪ (${Number(top.longOutputWords || 0).toLocaleString("fa-IR")}/${reqWords.toLocaleString("fa-IR")})`
+                                    : "نسبت پایبندی به طول: ۰٪ (JSON نامعتبر)"}
                                 </div>
                               </div>
                             );
-                          })() : (
-                            <span className="text-slate-400">سنجش‌نشده</span>
+                          })() : top ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                              تست‌نشده (امتیاز پایه خنثی ۷۰)
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-left tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
@@ -1014,30 +1030,66 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {candidatePlan.candidates.slice(0, 8).map((c: any, idx: number) => (
-                    <div
-                      key={`${c.providerId}-${c.modelId}`}
-                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="space-y-0.5 min-w-0">
-                        <p className="font-bold flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 tabular-nums">
-                            #{idx + 1}
+                  {candidatePlan.candidates.slice(0, 8).map((c: any, idx: number) => {
+                    const lengthPct =
+                      c.lengthObedienceRatio !== null && c.lengthObedienceRatio !== undefined
+                        ? Math.round(Number(c.lengthObedienceRatio) * 100)
+                        : null;
+                    const glossaryPct =
+                      c.glossaryAccuracy !== null && c.glossaryAccuracy !== undefined
+                        ? Math.round(Number(c.glossaryAccuracy) * 100)
+                        : null;
+                    return (
+                      <div
+                        key={`${c.providerId}-${c.modelId}`}
+                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="font-bold flex flex-wrap items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 tabular-nums">
+                              #{idx + 1}
+                            </span>
+                            <span dir="ltr" className="font-mono">{c.modelId}</span>
+                            {c.isUnbenchmarked ? (
+                              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                                تست‌نشده (امتیاز پایه ۷۰)
+                              </span>
+                            ) : (
+                              <>
+                                {lengthPct !== null && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                                      lengthPct >= 80
+                                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                                        : lengthPct >= 70
+                                        ? "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                                        : "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                                    }`}
+                                  >
+                                    طول: {lengthPct.toLocaleString("fa-IR")}٪
+                                  </span>
+                                )}
+                                {glossaryPct !== null && (
+                                  <span className="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold tabular-nums">
+                                    واژگان: {glossaryPct.toLocaleString("fa-IR")}٪
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {c.providerName} · سلامت: {c.healthStatus} · سازگاری: {c.compatibilityStatus} · سهمیه: {c.quotaState}
+                            {c.preferenceMode ? ` · ترجیح: ${PREFERENCE_MODE_LABELS[c.preferenceMode] || c.preferenceMode}` : ""}
+                          </p>
+                        </div>
+                        <div className="text-left shrink-0 tabular-nums">
+                          <span className="text-sm font-black text-emerald-700 dark:text-emerald-400">
+                            {Number(c.selectionScore || 0).toFixed(1)} امتیاز
                           </span>
-                          <span dir="ltr" className="font-mono">{c.modelId}</span>
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {c.providerName} · سلامت: {c.healthStatus} · سازگاری: {c.compatibilityStatus} · سهمیه: {c.quotaState}
-                          {c.preferenceMode ? ` · ترجیح: ${PREFERENCE_MODE_LABELS[c.preferenceMode] || c.preferenceMode}` : ""}
-                        </p>
+                        </div>
                       </div>
-                      <div className="text-left shrink-0 tabular-nums">
-                        <span className="text-sm font-black text-emerald-700 dark:text-emerald-400">
-                          {Number(c.selectionScore || 0).toFixed(1)} امتیاز
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1045,12 +1097,25 @@ export function TaskRoutingModule({ onRefreshOverview, showToast }: TaskRoutingM
                 <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
                   <p className="text-[11px] font-extrabold text-slate-500">مدل‌های حذف‌شده از انتخاب فعلی و علت رد:</p>
                   <div className="max-h-40 overflow-y-auto space-y-1 text-[11px]">
-                    {candidatePlan.rejectedCandidates.slice(0, 15).map((r: any, idx: number) => (
-                      <div key={idx} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/60">
-                        <span dir="ltr" className="font-mono truncate">{r.providerId} / {r.modelId}</span>
-                        <span dir="ltr" className="font-mono text-rose-600 dark:text-rose-400 shrink-0">{r.reasonDetail || r.reasonCode}</span>
-                      </div>
-                    ))}
+                    {candidatePlan.rejectedCandidates.slice(0, 15).map((r: any, idx: number) => {
+                      const code = String(r.reasonCode || "");
+                      const friendlyHint =
+                        code === "BENCHMARK_LENGTH_BELOW_70_PERCENT"
+                          ? "حذف از رتبه ۱: پایبندی به طول کمتر از ۷۰٪"
+                          : code === "BENCHMARK_LENGTH_BELOW_80_PERCENT"
+                          ? "مسدود برای جایگزین (Fallback): پایبندی به طول کمتر از ۸۰٪"
+                          : null;
+                      return (
+                        <div key={idx} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/60">
+                          <span dir="ltr" className="font-mono truncate">{r.providerId} / {r.modelId}</span>
+                          <span className="text-rose-600 dark:text-rose-400 shrink-0 text-[11px]">
+                            {friendlyHint ? `${friendlyHint} (${r.reasonDetail || code})` : (
+                              <span dir="ltr" className="font-mono">{r.reasonDetail || code}</span>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

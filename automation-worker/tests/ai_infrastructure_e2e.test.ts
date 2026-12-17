@@ -695,7 +695,8 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
     const jobId = await createArticleJob(env.DB, {
       triggerType: "manual",
       categoryName: "اندودنتیکس",
-      requestedTopic: "درمان ریشه دندان مولر",
+      requestedTopic: "پروتکل شستشوی اولتراسونیک کانال ریشه در درمان مولر",
+      contentDepth: "short",
     });
 
     const failingFactory: AdapterFactory = () =>
@@ -750,7 +751,7 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
           const sp = req.systemPrompt;
           if (sp.includes("topic_planning")) {
             return {
-              title: "اصول علمی درمان ریشه دندان مولر در دندانپزشکی",
+              title: "پروتکل شستشوی اولتراسونیک کانال ریشه در درمان مولر",
               englishQuery: "endodontic molar root canal disinfection",
               subcategory: "Endodontics",
               angle: "Evidence-based clinical protocol",
@@ -769,7 +770,7 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
           }
           if (sp.includes("article_outlining")) {
             return {
-              title: "اصول علمی درمان ریشه دندان مولر در دندانپزشکی",
+              title: "پروتکل شستشوی اولتراسونیک کانال ریشه در درمان مولر",
               learningObjectives: ["درک آناتومی کانال ریشه", "انتخاب پروتکل ضدعفونی"],
               sections: [{ heading: "تشخیص و آماده‌سازی", subheadings: ["ارزیابی بالینی"], keyPoints: ["رابردم"] }],
               includeTableOrChecklist: false,
@@ -778,7 +779,7 @@ describe("AI Infrastructure Comprehensive 55-Scenario E2E Suite", () => {
           }
           if (sp.includes("article_writing") || sp.includes("article_editing")) {
             return {
-              title: "اصول علمی درمان ریشه دندان مولر در دندانپزشکی",
+              title: "پروتکل شستشوی اولتراسونیک کانال ریشه در درمان مولر",
               slug: "endodontic-molar-disinfection-guide",
               summary: "مروری کاربردی بر پروتکل‌های نوین درمان ریشه دندان‌های خلفی بر اساس شواهد بالینی.",
               seoTitle: "درمان ریشه دندان مولر | راهنمای بالینی",

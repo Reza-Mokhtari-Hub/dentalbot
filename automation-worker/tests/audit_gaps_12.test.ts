@@ -582,7 +582,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
       assert.ok(ratio >= 0.8, `${key}: minWords (${profile.minWords}) / targetWords (${profile.targetWords}) = ${ratio.toFixed(2)} < 0.80`);
       assert.equal(getDepthProfile(key).key, key);
     }
-    assert.equal(getDepthProfile("deep").key, "detailed");
+    assert.equal(getDepthProfile("deep").key, "deep");
     assert.equal(getDepthProfile("comprehensive").key, "comprehensive");
 
     const { db } = await setupSeededEnvWithProviders([]);
@@ -591,7 +591,7 @@ describe("12-Item Comprehensive Honest Audit Verification Suite", () => {
       .first<{ min_word_count_standard: number; min_word_count_deep: number }>();
     assert.ok(row);
     assert.ok(row.min_word_count_standard >= 1600, `min_word_count_standard must be >= 1600 (80% of 2000), got ${row.min_word_count_standard}`);
-    assert.ok(row.min_word_count_deep >= 2560, `min_word_count_deep must be >= 2560 (80% of 3200), got ${row.min_word_count_deep}`);
+    assert.ok(row.min_word_count_deep >= 2800, `min_word_count_deep must be >= 2800 (80% of 3500), got ${row.min_word_count_deep}`);
   });
 
   it("Item 5: Master Prompt v2 omits precision-over-length phrase on fresh seed AND preserves custom v2+ prompts on re-seed", async () => {

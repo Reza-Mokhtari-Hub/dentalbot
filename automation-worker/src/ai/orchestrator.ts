@@ -90,6 +90,7 @@ export interface OrchestratedExecutionResult<T = string> {
   skippedPreferredModels: SkippedPreferredModelInfo[];
   selectedCandidates: Array<{ providerId: string; modelId: string; score: number }>;
   rejectedCandidates: RejectedCandidateInfo[];
+  isIndependentReview: boolean;
 }
 
 export class AllProvidersUnavailableError extends Error {
@@ -150,6 +151,10 @@ export function validateStructuredTaskOutput(
       (canonicalTask === "topic_planning" || canonicalTask === "topic_selection") &&
       Array.isArray(obj.candidates) &&
       obj.candidates.length > 0;
+    const isQuizPayload =
+      canonicalTask === "faq_generation" &&
+      Array.isArray(obj.questions) &&
+      obj.questions.length > 0;
     if (isMultiTopicCandidates) {
       const validCand = (obj.candidates as unknown[]).some(
         (cand) =>
@@ -164,6 +169,23 @@ export function validateStructuredTaskOutput(
         return {
           ok: false,
           reason: `Candidates array missing required keys (${spec.requiredJsonKeys.join(", ")}) for task "${canonicalTask}"`,
+        };
+      }
+    } else if (isQuizPayload) {
+      const validQuiz = (obj.questions as unknown[]).some(
+        (q) =>
+          q &&
+          typeof q === "object" &&
+          !Array.isArray(q) &&
+          typeof (q as Record<string, unknown>).question === "string" &&
+          String((q as Record<string, unknown>).question).trim().length > 0 &&
+          Array.isArray((q as Record<string, unknown>).options) &&
+          ((q as Record<string, unknown>).options as unknown[]).length >= 2
+      );
+      if (!validQuiz) {
+        return {
+          ok: false,
+          reason: `Questions array invalid for quiz payload under task "${canonicalTask}"`,
         };
       }
     } else {
@@ -333,8 +355,12 @@ async function persistJobOrchestrationState(params: {
 }
 
 const EDITORIAL_LOW_THINKING_TASKS = new Set<string>([
+  "topic_selection",
   "topic_planning",
+  "research",
+  "research_synthesis",
   "article_outline",
+  "article_outlining",
   "article_writing",
   "article_drafting",
   "article_expansion",
@@ -342,14 +368,24 @@ const EDITORIAL_LOW_THINKING_TASKS = new Set<string>([
   "article_editing",
   "medical_evidence_review",
   "medical_accuracy_review",
-  "seo_optimization",
-  "faq_generation",
-  "research_synthesis",
+  "quality_evaluation",
+  "content_review",
+  "fact_checking",
+  "duplicate_detection",
+  "reference_validation",
   "reference_verification",
+  "persian_language_review",
+  "final_article_validation",
+  "seo_optimization",
+  "seo_metadata",
+  "faq_generation",
   "readability_editing",
   "title_generation",
+  "meta_description",
   "summary_generation",
   "category_classification",
+  "image_query_generation",
+  "image_relevance_check",
 ]);
 
 export async function orchestrateAiTask<T = string>(params: {
@@ -408,7 +444,8 @@ export async function orchestrateAiTask<T = string>(params: {
     excludeKeys: hardExcludeSet,
   });
 
-  if (preferExcludeSet && preferExcludeSet.size > 0 && plan.candidates.length > 1) {
+  let isIndependentReview = true;
+  if (preferExcludeSet && preferExcludeSet.size > 0) {
     const independentCandidates = plan.candidates.filter(
       (c) => !preferExcludeSet.has(`${c.providerId}::${c.modelId}`)
     );
@@ -432,6 +469,25 @@ export async function orchestrateAiTask<T = string>(params: {
             plan.candidates[0]?.modelId || "none",
             `مدل‌های نویسنده مقاله (${Array.from(preferExcludeSet).join(", ")}) برای تضمین استقلال بازبینی علمی (${canonicalTask}) کنار گذاشته شدند و مدل مستقل ${plan.candidates[0]?.providerId}/${plan.candidates[0]?.modelId} انتخاب شد.`,
             JSON.stringify({ excluded_writer_models: Array.from(preferExcludeSet), selected: `${plan.candidates[0]?.providerId}::${plan.candidates[0]?.modelId}` })
+          )
+          .run()
+          .catch(() => {});
+      }
+    } else if (plan.candidates.length > 0) {
+      isIndependentReview = false;
+      if (jobId) {
+        await db
+          .prepare(
+            `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+             VALUES (?, ?, 'warn', 'model_selection', ?, ?, 'non_independent_review', ?, ?)`
+          )
+          .bind(
+            crypto.randomUUID(),
+            jobId,
+            plan.candidates[0]?.providerId || "none",
+            plan.candidates[0]?.modelId || "none",
+            `non-independent review: هیچ مدل مستقلی غیر از مدل نویسنده برای ${canonicalTask} در دسترس نبود و ناچار از مدل ${plan.candidates[0]?.providerId}/${plan.candidates[0]?.modelId} استفاده شد.`,
+            JSON.stringify({ writer_models: Array.from(preferExcludeSet), selected: `${plan.candidates[0]?.providerId}::${plan.candidates[0]?.modelId}` })
           )
           .run()
           .catch(() => {});
@@ -722,7 +778,7 @@ export async function orchestrateAiTask<T = string>(params: {
           const resolvedThinkingBudget =
             request.thinkingBudget !== undefined
               ? request.thinkingBudget
-              : EDITORIAL_LOW_THINKING_TASKS.has(canonicalTask)
+              : EDITORIAL_LOW_THINKING_TASKS.has(canonicalTask) || EDITORIAL_LOW_THINKING_TASKS.has(String(taskType))
               ? 0
               : undefined;
           const nextMaxTokens = boostMaxTokens
@@ -981,6 +1037,7 @@ export async function orchestrateAiTask<T = string>(params: {
             skippedPreferredModels,
             selectedCandidates: selectedSummary,
             rejectedCandidates: plan.rejectedCandidates,
+            isIndependentReview,
           };
         } catch (err: any) {
           if (hbTimer) clearInterval(hbTimer);

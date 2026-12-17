@@ -17,11 +17,148 @@ export interface ResearchQueryResult {
   query: string;
   subQueries?: string[];
   references: VerifiedReference[];
+  filteredOutCount?: number;
+  insufficientRelevantCount?: boolean;
   sectionEvidencePackets?: SectionEvidencePacket[];
   sourcesQueried: string[];
   sourcesUnavailable: string[];
   hasConflictingEvidence: boolean;
   conflictSummary: string;
+}
+
+const NON_MEDICAL_OR_BUSINESS_JOURNAL_RX =
+  /\b(business|finance|financial|economics|marketing|management\s+review|supply\s+chain|sustainability|agriculture|agronomy|veterinary|equine|canine|bovine|fisheries|aquaculture|petroleum|metallurgy|computer\s+science|accounting|banking|insurance|real\s+estate)\b/i;
+
+const TECHNICAL_ISO_STANDARD_RX =
+  /\b(ISO\s*\d+|IEC\s*\d+|number\s+coding\s+system|technical\s+specification|standard\s+designation|dental\s+rotary\s+instruments\.\s*number\s+coding|vocabulary\s*[—\-]\s*part|conformity\s+assessment|test\s+method\s+for\s+rotary)\b/i;
+
+const DENTAL_OR_ORAL_DOMAIN_RX =
+  /\b(dent(?:al|istry|in|ist|ure)?|oral|endodont(?:ic|ics)?|periodont(?:al|ics|ology)?|orthodont(?:ic|ics)?|prosthodont(?:ic|ics)?|implant|pulp(?:al|itis|otomy)?|root\s+canal|canal\s+ledge|obturation|gutta[-\s]?percha|enamel|caries|molar|premolar|incisor|canine|gingiv(?:a|al|itis)?|alveolar|occlus(?:ion|al)|composite|adhesive|cementation|zirconia|ceramic|bracket|archwire|torque|tipping|bioceramic|sodium\s+hypochlorite|naocl|edta|mta|biodentine|cbct|maxillofacial|periapical|resorption|perforation|extraction|mandib|maxill)\b/i;
+
+const QUERY_STOPWORDS = new Set([
+  "dental", "dentistry", "oral", "tooth", "teeth", "clinical", "patient", "patients",
+  "study", "studies", "review", "systematic", "meta", "analysis", "trial", "randomized",
+  "controlled", "outcomes", "technique", "protocol", "management", "treatment", "therapy",
+  "guide", "approach", "failure", "complications", "comparison", "versus", "between",
+  "using", "with", "from", "after", "effect", "effects", "factors", "role", "case",
+]);
+
+export function extractRelevantTopicTokens(query: string): string[] {
+  const rawTokens = String(query || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !QUERY_STOPWORDS.has(t));
+  return Array.from(new Set(rawTokens));
+}
+
+export function normalizeReferenceTitleForDedupe(title: string): string {
+  return String(title || "")
+    .toLowerCase()
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[^a-z0-9\u0600-\u06ff]+/g, "")
+    .slice(0, 96);
+}
+
+export function normalizeDoiForDedupe(doi?: string): string {
+  return String(doi || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
+    .replace(/[.,;)]+$/, "");
+}
+
+export function isReferenceRelevantAndValid(
+  ref: VerifiedReference,
+  topicTokens: string[]
+): { relevant: boolean; reason?: string } {
+  const title = String(ref.title || "").trim();
+  const journal = String(ref.journal || "").trim();
+  const haystack = `${title} ${ref.abstractSnippet || ""} ${journal}`.toLowerCase();
+
+  if (!title || title.length < 8) {
+    return { relevant: false, reason: "empty_or_short_title" };
+  }
+  if (TECHNICAL_ISO_STANDARD_RX.test(title)) {
+    return { relevant: false, reason: "iso_or_technical_standard" };
+  }
+  if (NON_MEDICAL_OR_BUSINESS_JOURNAL_RX.test(journal)) {
+    return { relevant: false, reason: "non_medical_or_business_journal" };
+  }
+  if (!DENTAL_OR_ORAL_DOMAIN_RX.test(haystack)) {
+    return { relevant: false, reason: "non_dental_domain" };
+  }
+  if (topicTokens.length > 0) {
+    const overlapCount = topicTokens.reduce((acc, tok) => (haystack.includes(tok) ? acc + 1 : acc), 0);
+    if (overlapCount === 0) {
+      return { relevant: false, reason: "zero_topic_keyword_overlap" };
+    }
+  }
+  return { relevant: true };
+}
+
+export function filterAndDedupeDentalReferences(
+  refs: VerifiedReference[],
+  query: string
+): { references: VerifiedReference[]; filteredOutCount: number } {
+  const topicTokens = extractRelevantTopicTokens(query);
+  let filteredOutCount = 0;
+  const dedupedByKey = new Map<string, VerifiedReference>();
+  const seenNormalizedTitles = new Map<string, string>();
+
+  for (const ref of refs) {
+    const rel = isReferenceRelevantAndValid(ref, topicTokens);
+    if (!rel.relevant) {
+      filteredOutCount++;
+      continue;
+    }
+
+    const normDoi = normalizeDoiForDedupe(ref.doi);
+    const normPmid = String(ref.pmid || "").trim();
+    const normTitle = normalizeReferenceTitleForDedupe(ref.title);
+
+    const existingKeyByTitle = normTitle ? seenNormalizedTitles.get(normTitle) : undefined;
+    const primaryKey =
+      (normDoi ? `doi:${normDoi}` : "") ||
+      (normPmid ? `pmid:${normPmid}` : "") ||
+      `title:${normTitle}`;
+    const resolvedKey =
+      (dedupedByKey.has(primaryKey) ? primaryKey : undefined) ||
+      (normPmid && dedupedByKey.has(`pmid:${normPmid}`) ? `pmid:${normPmid}` : undefined) ||
+      existingKeyByTitle ||
+      primaryKey;
+
+    const existing = dedupedByKey.get(resolvedKey);
+    if (!existing) {
+      dedupedByKey.set(resolvedKey, {
+        ...ref,
+        doi: normDoi || ref.doi,
+      });
+      if (normTitle) seenNormalizedTitles.set(normTitle, resolvedKey);
+      continue;
+    }
+
+    const preferNew =
+      (ref.abstractSnippet?.length || 0) > (existing.abstractSnippet?.length || 0) ||
+      ref.evidenceRank > existing.evidenceRank;
+    dedupedByKey.set(resolvedKey, {
+      ...(preferNew ? ref : existing),
+      pmid: ref.pmid || existing.pmid,
+      pmcid: ref.pmcid || existing.pmcid,
+      doi: normalizeDoiForDedupe(ref.doi || existing.doi) || existing.doi,
+      isOpenAccess: Boolean(ref.isOpenAccess || existing.isOpenAccess),
+      abstractSnippet:
+        (ref.abstractSnippet?.length || 0) >= (existing.abstractSnippet?.length || 0)
+          ? ref.abstractSnippet || existing.abstractSnippet
+          : existing.abstractSnippet,
+      fullTextExcerpt: ref.fullTextExcerpt || existing.fullTextExcerpt,
+      evidenceRank: Math.max(ref.evidenceRank, existing.evidenceRank),
+    });
+  }
+
+  return {
+    references: Array.from(dedupedByKey.values()),
+    filteredOutCount,
+  };
 }
 
 function decodeXmlEntities(input: string): string {
@@ -645,35 +782,13 @@ export async function gatherVerifiedDentalResearch(
     });
   }
 
-  // Deduplicate by DOI, PMID, or normalized title, preferring richer abstracts/OA metadata
-  const deduped = new Map<string, VerifiedReference>();
-  for (const ref of combined) {
-    const key = ref.doi?.toLowerCase() || ref.pmid || ref.title.toLowerCase().slice(0, 80);
-    const existing = deduped.get(key);
-    if (!existing) {
-      deduped.set(key, ref);
-      continue;
-    }
-    const preferNew =
-      (ref.abstractSnippet?.length || 0) > (existing.abstractSnippet?.length || 0) ||
-      ref.evidenceRank > existing.evidenceRank;
-    deduped.set(key, {
-      ...(preferNew ? ref : existing),
-      pmid: ref.pmid || existing.pmid,
-      pmcid: ref.pmcid || existing.pmcid,
-      doi: ref.doi || existing.doi,
-      isOpenAccess: Boolean(ref.isOpenAccess || existing.isOpenAccess),
-      abstractSnippet:
-        (ref.abstractSnippet?.length || 0) >= (existing.abstractSnippet?.length || 0)
-          ? ref.abstractSnippet || existing.abstractSnippet
-          : existing.abstractSnippet,
-      fullTextExcerpt: ref.fullTextExcerpt || existing.fullTextExcerpt,
-      evidenceRank: Math.max(ref.evidenceRank, existing.evidenceRank),
-    });
-  }
+  const { references: relevantUniqueRefs, filteredOutCount } = filterAndDedupeDentalReferences(
+    combined,
+    [englishResearchQuery, ...queriesToRun].join(" ")
+  );
 
   const maxRefs = Math.max(4, Math.min(16, options?.maxReferences ?? MAX_RESEARCH_REFERENCES));
-  const ranked = Array.from(deduped.values())
+  const ranked = relevantUniqueRefs
     .sort((a, b) => {
       const absBonusA = a.abstractSnippet ? 4 : 0;
       const absBonusB = b.abstractSnippet ? 4 : 0;
@@ -707,6 +822,8 @@ export async function gatherVerifiedDentalResearch(
     query: englishResearchQuery,
     subQueries: queriesToRun,
     references: ranked,
+    filteredOutCount,
+    insufficientRelevantCount: ranked.length < 5,
     sourcesQueried,
     sourcesUnavailable: Array.from(unavailableSet),
     hasConflictingEvidence: hasConflictIndicators,

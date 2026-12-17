@@ -87,20 +87,30 @@ function buildSectionProse(topicPhrase: string, wordTarget: number, includeTable
   for (let i = 0; i < topicPhrase.length; i++) {
     seed = (seed * 31 + topicPhrase.charCodeAt(i)) % 997;
   }
+  const sectionMarkers = [
+    "مقاومت برشی باند عاجی",
+    "تغییرات هیستومورفولوژیک توبول",
+    "کاهش ریزنشت مارجینال سرویکال",
+    "پایداری هیدرولیتیک لایه هیبرید",
+    "تطبیق اکلوژن و توزیع تنش",
+    "بهبود استحکام پیوند مینایی",
+    "کنترل رطوبت و حلال ادهزیو",
+  ];
+  const secMarker = sectionMarkers[seed % sectionMarkers.length];
 
   const paragraphs: string[] = [];
   let count = 0;
   let idx = 0;
   while (count < wordTarget) {
     const f1 = clinicalFocus[(idx + seed) % clinicalFocus.length];
-    const p1 = proceduralDetails[(idx * 3 + seed) % proceduralDetails.length];
-    const e1 = evidenceAngles[(idx * 5 + seed) % evidenceAngles.length];
-    const f2 = clinicalFocus[(idx + 4 + seed) % clinicalFocus.length];
-    const p2 = proceduralDetails[(idx * 7 + 2 + seed) % proceduralDetails.length];
-    const az = anatomicalZones[(idx + seed) % anatomicalZones.length];
+    const p1 = proceduralDetails[(idx * 3 + seed * 2) % proceduralDetails.length];
+    const e1 = evidenceAngles[(idx * 5 + seed * 3) % evidenceAngles.length];
+    const f2 = clinicalFocus[(idx + 4 + seed * 5) % clinicalFocus.length];
+    const p2 = proceduralDetails[(idx * 7 + 2 + seed * 7) % proceduralDetails.length];
+    const az = anatomicalZones[(idx + seed * 3) % anatomicalZones.length];
     const templateKind = (idx + seed) % 6;
 
-    const stepTag = `در نوبت ارزیابی بالینی ${(idx + 1).toLocaleString("fa-IR")} با شاخص عددی ${(idx * 17 + 11).toLocaleString("fa-IR")}`;
+    const stepTag = `در نوبت ارزیابی بالینی ${(idx + 1 + (seed % 50)).toLocaleString("fa-IR")} با شاخص عددی ${(idx * 17 + 11 + seed).toLocaleString("fa-IR")} پیرامون ${secMarker}`;
     let chunk = "";
     if (templateKind === 0) {
       chunk = `در ارزیابی نخست ${topicPhrase} پیرامون ${az} (${stepTag})، معیار کلیدی اجرای ${f1} است. یافته‌های ${e1} نشان می‌دهد وقتی ${p1}، میزان ریزنشت باکتریایی کاهش یافته و تداوم حیات بافت حفظ می‌گردد.`;
@@ -824,16 +834,16 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
       .prepare("UPDATE automation_settings SET min_word_count_standard = 900, quality_threshold = 75 WHERE id = 'default'")
       .run();
 
-    const jobId = await createArticleJob(db, { triggerType: "manual", categoryName: "ترمیمی و زیبایی" });
+    const jobId = await createArticleJob(db, { triggerType: "manual", categoryName: "ترمیمی و زیبایی", contentDepth: "standard" });
     const fourH2DraftBlocks: DentalfyBlock[] = [
       { id: "h2-a", type: "heading", value: { text: "بخش قوی اول", level: "h2" } },
-      ...buildSectionProse("بخش قوی اول", 300, true),
+      ...buildSectionProse("بخش قوی اول", 420, true),
       { id: "h2-b", type: "heading", value: { text: "بخش ضعیف و کلیشه‌ای", level: "h2" } },
       { id: "p-b-weak", type: "text", value: "در دنیای امروز اهمیت باندینگ واضح است و باید دقت شود." },
       { id: "h2-c", type: "heading", value: { text: "بخش قوی سوم", level: "h2" } },
-      ...buildSectionProse("بخش قوی سوم", 300, false, true),
+      ...buildSectionProse("بخش قوی سوم", 420, false, true),
       { id: "h2-d", type: "heading", value: { text: "بخش قوی چهارم", level: "h2" } },
-      ...buildSectionProse("بخش قوی چهارم", 300),
+      ...buildSectionProse("بخش قوی چهارم", 420),
     ];
 
     const refsPool: VerifiedReference[] = [
@@ -927,7 +937,7 @@ describe("Phase 1: Rich Research, Master Prompt v2, Section-by-Section Drafting 
               title: "بخش ضعیف و کلیشه‌ای",
               blocks: [
                 { id: "h2-b-fixed", type: "heading", value: { text: "بخش ضعیف و کلیشه‌ای", level: "h2" } },
-                ...buildSectionProse("پروتکل تخصصی اصلاح باندینگ", 280),
+                ...buildSectionProse("پروتکل تخصصی اصلاح باندینگ", 420),
               ],
             } as any,
             raw: { text: "{}", promptTokens: 30, completionTokens: 90, totalTokens: 120, latencyMs: 10, estimatedCostUsd: 0, isCostEstimated: true },

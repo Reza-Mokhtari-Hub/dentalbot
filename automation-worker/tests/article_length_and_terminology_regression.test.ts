@@ -517,14 +517,30 @@ describe("Regression: Short Article Score Inflation, Garbled Persian Dental Term
       .run();
     await db.prepare(`INSERT INTO model_health (provider_id, model_id, health_status, circuit_state, health_score, quota_state, avg_latency_ms, updated_at) VALUES ('p-cf', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'healthy', 'closed', 92, 'AVAILABLE', 1200, datetime('now'))`).run();
     await db.prepare(`INSERT INTO model_health (provider_id, model_id, health_status, circuit_state, health_score, quota_state, avg_latency_ms, updated_at) VALUES ('p-gem', 'gemini-2.5-flash', 'healthy', 'closed', 92, 'AVAILABLE', 1200, datetime('now'))`).run();
+    const bmNow = new Date().toISOString();
+    const bmExp = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    await db
+      .prepare(
+        `INSERT INTO model_benchmarks (
+           provider_id, model_id, persian_ratio, persian_sample_words, persian_passed,
+           long_output_ok, long_output_words, long_output_max_words, long_output_max_tokens,
+           long_output_json_valid, benchmark_status, length_obedience_ratio, glossary_accuracy,
+           benchmark_latency_ms, benchmarked_at, expires_at
+         ) VALUES
+           ('p-cf', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', 0.90, 290, 1, 1, 460, 460, 1200, 1, 'PASSED', 0.77, 0.84, 1500, ?, ?),
+           ('p-gem', 'gemini-2.5-flash', 0.97, 360, 1, 1, 580, 580, 1600, 1, 'PASSED', 0.97, 0.98, 900, ?, ?)`
+      )
+      .bind(bmNow, bmExp, bmNow, bmExp)
+      .run();
 
     const report = await analyzeAutoModelAssignments(db, {
       taskKeys: ["article_drafting", "medical_accuracy_review", "persian_language_review"],
       workersAiAvailable: true,
+      runBenchmarks: false,
     });
     for (const tk of ["article_drafting", "medical_accuracy_review", "persian_language_review"]) {
       const task = report.tasks.find((t) => t.taskKey === tk)!;
-      assert.equal(task.recommended[0].modelId, "gemini-2.5-flash", `Expected gemini-2.5-flash Rank 1 for ${tk}, got ${task.recommended[0].modelId}`);
+      assert.equal(task.recommended[0].modelId, "gemini-2.5-flash", `Expected gemini-2.5-flash Rank 1 for ${tk} based on measured benchmark, got ${task.recommended[0].modelId}`);
     }
 
     // Benchmark check: garbled Persian dental terms fail persianPassed

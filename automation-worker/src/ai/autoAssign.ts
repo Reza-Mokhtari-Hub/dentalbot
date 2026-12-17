@@ -8,6 +8,7 @@ import {
 import {
   getCachedBenchmarksMap,
   LONG_OUTPUT_BENCHMARK_TARGET_WORDS,
+  LONG_OUTPUT_FALLBACK_MIN_RATIO,
   LONG_OUTPUT_RANK1_MIN_RATIO,
   runModelBenchmarksBatch,
   type BenchmarkTargetModel,
@@ -71,6 +72,11 @@ export interface AutoAssignRecommendedModel {
   longOutputLengthRatio?: number | null;
   longOutputMaxWords?: number | null;
   longOutputJsonValid?: boolean | null;
+  lengthObedienceRatio?: number | null;
+  glossaryAccuracy?: number | null;
+  benchmarkLatencyMs?: number | null;
+  lastFinishReason?: string | null;
+  isUnbenchmarked?: boolean | null;
   benchmarkStatus?: string | null;
   benchmarkedAt?: string | null;
   benchmarkFromCache?: boolean | null;
@@ -135,7 +141,20 @@ const LONG_PERSIAN_WRITING_TASKS = new Set<CanonicalTaskType>([
 const LONG_OUTPUT_RANK1_TASKS = new Set<CanonicalTaskType>([
   "article_drafting",
   "article_expansion",
+  "article_rewriting",
+  "article_outline",
 ]);
+
+function getMeasuredLengthRatio(bm?: ModelBenchmarkRecord | null): number | null {
+  if (!bm || bm.benchmarkStatus === "NOT_RUN" || bm.benchmarkStatus === "ERROR") {
+    return null;
+  }
+  return bm.lengthObedienceRatio !== null && bm.lengthObedienceRatio !== undefined
+    ? bm.lengthObedienceRatio
+    : bm.longOutputLengthRatio !== null && bm.longOutputLengthRatio !== undefined
+      ? bm.longOutputLengthRatio
+      : bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS;
+}
 
 export function isModelDisqualifiedFromRank1ByLength(
   taskKey: CanonicalTaskType,
@@ -146,11 +165,21 @@ export function isModelDisqualifiedFromRank1ByLength(
     return false;
   }
   if (!bm.longOutputJsonValid) return true;
-  const ratio =
-    bm.longOutputLengthRatio !== null && bm.longOutputLengthRatio !== undefined
-      ? bm.longOutputLengthRatio
-      : bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS;
-  return ratio < LONG_OUTPUT_RANK1_MIN_RATIO;
+  const ratio = getMeasuredLengthRatio(bm);
+  return ratio !== null && ratio < LONG_OUTPUT_RANK1_MIN_RATIO;
+}
+
+export function isModelBlockedFromFallbackByLength(
+  taskKey: CanonicalTaskType,
+  bm?: ModelBenchmarkRecord | null
+): boolean {
+  if (!LONG_OUTPUT_RANK1_TASKS.has(taskKey)) return false;
+  if (!bm || bm.benchmarkStatus === "NOT_RUN" || bm.benchmarkStatus === "ERROR") {
+    return false;
+  }
+  if (!bm.longOutputJsonValid) return true;
+  const ratio = getMeasuredLengthRatio(bm);
+  return ratio !== null && ratio < LONG_OUTPUT_FALLBACK_MIN_RATIO;
 }
 
 const HEAVY_CLINICAL_TASKS = new Set<CanonicalTaskType>([
@@ -189,65 +218,60 @@ function getTaskTierLabelFa(tier: TaskCapabilityTier): string {
   }
 }
 
-export function inferModelProfile(
-  modelId: string,
-  protocol: ProviderProtocol,
-  contextWindow: number | null
+const NEUTRAL_UNBENCHMARKED_QUALITY_PRIOR = 70;
+
+function evaluateMeasuredModelProfile(
+  bm: ModelBenchmarkRecord | undefined,
+  avgLatencyMs: number | null,
+  compatQualityScore: unknown
 ): {
   tier: ModelCapabilityTier;
   isFast: boolean;
-  strongPersian: boolean;
   baseQuality: number;
+  isUnbenchmarked: boolean;
 } {
-  const lower = String(modelId || "").toLowerCase();
+  const isUnbenchmarked = !bm || bm.benchmarkStatus === "NOT_RUN" || bm.benchmarkStatus === "ERROR";
+  const effectiveLatency =
+    avgLatencyMs !== null && Number.isFinite(avgLatencyMs) && avgLatencyMs > 0
+      ? avgLatencyMs
+      : bm?.benchmarkLatencyMs ?? null;
+  const isFast = effectiveLatency !== null && effectiveLatency <= 1500;
+  const explicitCompat = Number(compatQualityScore);
 
-  const isExplicitLight =
-    /(?:^|[-_/:])(nano|tiny|mini|lite|haiku|small|1b|3b|4b|7b|8b|9b)(?:[-_/:.]|$)/.test(lower) ||
-    lower.includes("flash-lite") ||
-    lower.includes("8b-instant");
+  if (isUnbenchmarked || !bm) {
+    return {
+      tier: "balanced",
+      isFast,
+      baseQuality:
+        Number.isFinite(explicitCompat) && explicitCompat > 0
+          ? explicitCompat
+          : NEUTRAL_UNBENCHMARKED_QUALITY_PRIOR,
+      isUnbenchmarked: true,
+    };
+  }
 
-  const isExplicitHeavy =
-    !isExplicitLight &&
-    (lower.includes("-pro") ||
-      lower.includes("/pro") ||
-      lower.includes("gemini-2.5-pro") ||
-      lower.includes("gemini-3") ||
-      lower.includes("gemini-4") ||
-      /(?:^|[-_/:])(70b|72b|90b|120b|405b|opus|sonnet|o1|o3|gpt-4o|gpt-4\.1|deepseek-r1|deepseek-v3)(?:[-_/:.]|$)/.test(
-        lower
-      ) ||
-      (lower.includes("2.5") && !lower.includes("flash")) ||
-      lower.includes("qwen-2.5-72b") ||
-      lower.includes("llama-3.3-70b") ||
-      lower.includes("llama-3.1-70b"));
+  const ratio = Math.min(1, Math.max(0, getMeasuredLengthRatio(bm) ?? 0));
+  const persian = Math.min(1, Math.max(0, bm.persianRatio ?? 0.5));
+  const glossary = Math.min(1, Math.max(0, bm.glossaryAccuracy ?? (bm.persianPassed ? 0.9 : 0.6)));
+  const jsonBonus = bm.longOutputJsonValid ? 10 : 0;
+  const measuredQuality = Math.round(Math.max(10, Math.min(100, ratio * 40 + persian * 30 + glossary * 20 + jsonBonus)));
 
-  const tier: ModelCapabilityTier = isExplicitHeavy
-    ? "heavy"
-    : isExplicitLight
-      ? "light"
-      : "balanced";
+  const tier: ModelCapabilityTier =
+    bm.longOutputOk && bm.persianPassed && ratio >= 0.85
+      ? "heavy"
+      : !bm.longOutputJsonValid || ratio < LONG_OUTPUT_RANK1_MIN_RATIO
+        ? "light"
+        : "balanced";
 
-  const isFast =
-    isExplicitLight ||
-    lower.includes("flash") ||
-    lower.includes("instant") ||
-    lower.includes("turbo") ||
-    lower.includes("fast");
-
-  const strongPersian =
-    lower.includes("gemini") ||
-    lower.includes("gpt-4") ||
-    lower.includes("claude") ||
-    lower.includes("qwen") ||
-    lower.includes("deepseek") ||
-    lower.includes("command-r") ||
-    lower.includes("mistral-large") ||
-    protocol === "gemini";
-
-  let baseQuality = tier === "heavy" ? 90 : tier === "balanced" ? 80 : 66;
-  if (contextWindow && contextWindow >= 64000) baseQuality = Math.min(100, baseQuality + 4);
-
-  return { tier, isFast, strongPersian, baseQuality };
+  return {
+    tier,
+    isFast,
+    baseQuality:
+      Number.isFinite(explicitCompat) && explicitCompat > 0
+        ? Math.round(measuredQuality * 0.65 + explicitCompat * 0.35)
+        : measuredQuality,
+    isUnbenchmarked: false,
+  };
 }
 
 function isAudioOrNonEditorialModel(modelId: string, supportsTextOutput: unknown, supportsEmbeddings: unknown): boolean {
@@ -277,7 +301,7 @@ function isKnownFreeModel(isFreeTier: unknown, billingTier: string): boolean {
   return false;
 }
 
-function computeSpeedScore(avgLatencyMs: number | null, isFastHint: boolean): number {
+function computeSpeedScore(avgLatencyMs: number | null): number {
   if (avgLatencyMs !== null && Number.isFinite(avgLatencyMs) && avgLatencyMs > 0) {
     if (avgLatencyMs <= 1200) return 96;
     if (avgLatencyMs <= 2500) return 86;
@@ -285,7 +309,7 @@ function computeSpeedScore(avgLatencyMs: number | null, isFastHint: boolean): nu
     if (avgLatencyMs <= 9000) return 56;
     return 36;
   }
-  return isFastHint ? 86 : 64;
+  return 70;
 }
 
 function computeCostScore(isFreeTier: unknown, billingTier: string): number {
@@ -343,11 +367,11 @@ function buildRationaleFa(params: {
     if (params.benchmark.persianRatio !== null) {
       parts.push(`فارسی ${Math.round(params.benchmark.persianRatio * 100)}٪`);
     }
+    if (params.benchmark.glossaryAccuracy !== null) {
+      parts.push(`دقت واژگان ${Math.round(params.benchmark.glossaryAccuracy * 100)}٪`);
+    }
     if (params.benchmark.longOutputJsonValid) {
-      const pct = Math.round(
-        (params.benchmark.longOutputLengthRatio ??
-          params.benchmark.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS) * 100
-      );
+      const pct = Math.round((getMeasuredLengthRatio(params.benchmark) ?? 0) * 100);
       parts.push(
         params.benchmark.longOutputOk
           ? `خروجی بلند ${params.benchmark.longOutputMaxWords} کلمه (${pct}٪ هدف)`
@@ -356,6 +380,8 @@ function buildRationaleFa(params: {
     } else {
       parts.push("خروجی بلند JSON نامعتبر");
     }
+  } else {
+    parts.push("تست‌نشده (امتیاز پایه خنثی ۷۰)");
   }
   if (params.isFree) parts.push("سهمیه رایگان");
   if (params.contextWindow && params.contextWindow >= 64000) {
@@ -379,6 +405,10 @@ function computeLongWritingBenchmarkAdjustment(bm: ModelBenchmarkRecord | undefi
     else if (bm.persianRatio < 0.55) adj -= 20;
     else adj -= 10;
   }
+  if (bm.glossaryAccuracy !== null) {
+    if (bm.glossaryAccuracy >= 0.9) adj += 4;
+    else if (bm.glossaryAccuracy < 0.7) adj -= 12;
+  }
   if (bm.longOutputOk) {
     adj += 14;
     if (bm.longOutputMaxWords >= 800) adj += 3;
@@ -393,10 +423,8 @@ function computeLongWritingBenchmarkAdjustment(bm: ModelBenchmarkRecord | undefi
 }
 
 function buildBenchmarkFields(bm: ModelBenchmarkRecord | undefined) {
-  const ratio =
-    bm && bm.benchmarkStatus !== "NOT_RUN" && bm.benchmarkStatus !== "ERROR"
-      ? bm.longOutputLengthRatio ?? Number((bm.longOutputWords / LONG_OUTPUT_BENCHMARK_TARGET_WORDS).toFixed(2))
-      : null;
+  const ratio = getMeasuredLengthRatio(bm);
+  const isUnbenchmarked = !bm || bm.benchmarkStatus === "NOT_RUN" || bm.benchmarkStatus === "ERROR";
   return {
     persianQualityRatio: bm?.persianRatio ?? null,
     persianSampleWords: bm ? bm.persianSampleWords : null,
@@ -404,9 +432,14 @@ function buildBenchmarkFields(bm: ModelBenchmarkRecord | undefined) {
     longOutputOk: bm ? bm.longOutputOk : null,
     longOutputWords: bm ? bm.longOutputWords : null,
     longOutputRequestedWords: bm ? bm.longOutputRequestedWords ?? LONG_OUTPUT_BENCHMARK_TARGET_WORDS : null,
-    longOutputLengthRatio: ratio,
+    longOutputLengthRatio: ratio !== null ? Number(ratio.toFixed(2)) : null,
     longOutputMaxWords: bm ? bm.longOutputMaxWords : null,
     longOutputJsonValid: bm ? bm.longOutputJsonValid : null,
+    lengthObedienceRatio: isUnbenchmarked ? null : bm?.lengthObedienceRatio ?? (ratio !== null ? Number(ratio.toFixed(2)) : null),
+    glossaryAccuracy: isUnbenchmarked ? null : bm?.glossaryAccuracy ?? null,
+    benchmarkLatencyMs: isUnbenchmarked ? null : bm?.benchmarkLatencyMs ?? null,
+    lastFinishReason: isUnbenchmarked ? null : bm?.lastFinishReason ?? null,
+    isUnbenchmarked,
     benchmarkStatus: bm?.benchmarkStatus ?? null,
     benchmarkedAt: bm?.benchmarkedAt ?? null,
     benchmarkFromCache: bm ? bm.fromCache : null,
@@ -669,6 +702,7 @@ export async function analyzeAutoModelAssignments(
       modelTier: ModelCapabilityTier;
       isFast: boolean;
       suitabilityScore: number;
+      rawSuitabilityScore: number;
       healthStatus: string;
       compatibilityStatus: string;
       avgLatencyMs: number | null;
@@ -833,7 +867,12 @@ export async function analyzeAutoModelAssignments(
 
       eligiblePoolKeys.add(modelKey);
 
-      const profile = inferModelProfile(row.modelId, protocol, contextWindow);
+      const bm = benchmarkMap.get(modelKey);
+      const rawAvgLatencyMs =
+        mh?.avg_latency_ms !== null && mh?.avg_latency_ms !== undefined
+          ? Number(mh.avg_latency_ms)
+          : usage?.avgLatency ?? bm?.benchmarkLatencyMs ?? null;
+      const profile = evaluateMeasuredModelProfile(bm, rawAvgLatencyMs, compat?.quality_score);
       const mhScore = mh
         ? Number(mh.health_score ?? 68)
         : row.providerHealthStatus === "healthy"
@@ -849,59 +888,24 @@ export async function analyzeAutoModelAssignments(
               : 58;
       const reliabilityScore =
         usage && usage.total > 0 ? Math.round((usage.ok / usage.total) * 100) : 76;
-      const avgLatencyMs =
-        mh?.avg_latency_ms !== null && mh?.avg_latency_ms !== undefined
-          ? Number(mh.avg_latency_ms)
-          : usage?.avgLatency ?? null;
-      const speedScore = computeSpeedScore(avgLatencyMs, profile.isFast);
+      const avgLatencyMs = rawAvgLatencyMs;
+      const speedScore = computeSpeedScore(avgLatencyMs);
       const costScore = computeCostScore(row.isFreeTier ?? null, String(row.billingTier || "unknown"));
-      const compatQuality = compat?.quality_score ? Number(compat.quality_score) : profile.baseQuality;
+      const compatQuality = profile.baseQuality;
 
-      // Task-tier suitability fit
+      // Capability & measured-benchmark fit (zero model/provider name heuristics)
       let tierFitScore = compatQuality;
-      if (taskTier === "heavy_clinical") {
-        if (profile.tier === "heavy") tierFitScore = Math.min(100, compatQuality + 12);
-        else if (profile.tier === "balanced") tierFitScore = Math.min(90, compatQuality - 4);
-        else tierFitScore = Math.max(30, compatQuality - 26);
-      } else if (taskTier === "balanced_bilingual") {
-        if (profile.tier === "heavy") tierFitScore = Math.min(98, compatQuality + 4);
-        else if (profile.tier === "balanced") tierFitScore = Math.min(96, compatQuality + 8);
-        else tierFitScore = Math.max(40, compatQuality - 12);
-      } else {
-        // fast_utility
-        if (profile.isFast && (profile.tier === "balanced" || profile.tier === "light")) {
-          tierFitScore = Math.min(100, 90 + (isFree ? 6 : 0));
-        } else if (profile.tier === "balanced") {
-          tierFitScore = 82;
+      if (taskTier === "heavy_clinical" && !profile.isUnbenchmarked) {
+        if (profile.tier === "heavy") tierFitScore = Math.min(100, compatQuality + 10);
+        else if (profile.tier === "light") tierFitScore = Math.max(25, compatQuality - 20);
+      } else if (taskTier === "fast_utility") {
+        if (profile.isFast) {
+          tierFitScore = Math.min(100, 88 + (isFree ? 6 : 0));
         } else {
-          // Conserve heavy flagship quota for drafting & medical accuracy
-          tierFitScore = 66;
+          tierFitScore = Math.max(60, compatQuality);
         }
       }
 
-      const isQuantizedOrCfWeakPersian =
-        !profile.strongPersian &&
-        (protocol === "cloudflare_ai" ||
-          lowerModel.includes("fp8") ||
-          lowerModel.includes("int8") ||
-          lowerModel.includes("int4") ||
-          lowerModel.includes("awq") ||
-          lowerModel.includes("gptq"));
-      const isPersianClinicalTask =
-        LONG_PERSIAN_WRITING_TASKS.has(taskKey) ||
-        taskKey === "medical_accuracy_review" ||
-        taskKey === "persian_language_review" ||
-        taskKey === "content_review" ||
-        taskKey === "fact_checking" ||
-        taskKey === "article_outline";
-
-      if (spec.requiresPersian && profile.strongPersian) {
-        tierFitScore = Math.min(100, tierFitScore + (isPersianClinicalTask ? 14 : 6));
-      } else if (isPersianClinicalTask && isQuantizedOrCfWeakPersian) {
-        tierFitScore = Math.max(15, tierFitScore - 24);
-      } else if (isPersianClinicalTask && !profile.strongPersian) {
-        tierFitScore = Math.max(25, tierFitScore - 10);
-      }
       if (spec.requiresVision) {
         const inferredVision =
           row.supportsVision === 1 ||
@@ -922,11 +926,11 @@ export async function analyzeAutoModelAssignments(
             : Math.max(25, tierFitScore - 15);
       }
       if (taskTier === "heavy_clinical" && contextWindow && contextWindow >= 64000) {
-        tierFitScore = Math.min(100, tierFitScore + 5);
+        tierFitScore = Math.min(100, tierFitScore + 4);
       }
 
-      const bm = benchmarkMap.get(modelKey);
-      const isLongWritingTask = LONG_PERSIAN_WRITING_TASKS.has(taskKey);
+      const isLongWritingTask =
+        LONG_PERSIAN_WRITING_TASKS.has(taskKey) || taskKey === "article_outline";
       const benchmarkAdj = isLongWritingTask ? computeLongWritingBenchmarkAdjustment(bm) : 0;
       if (isLongWritingTask && benchmarkAdj !== 0) {
         tierFitScore = Math.max(10, Math.min(100, tierFitScore + benchmarkAdj));
@@ -941,7 +945,7 @@ export async function analyzeAutoModelAssignments(
         speedScore * (taskTier === "fast_utility" ? Math.max(w.speed, 0.14) : w.speed) +
         costScore * w.cost;
 
-      // Normalize softly into intuitive 0..100+ range & add compatibility bonus
+      // Normalize softly into intuitive 0..100+ range & add measured compatibility bonus
       const normalizedScore =
         baseWeighted /
         (w.health +
@@ -953,33 +957,15 @@ export async function analyzeAutoModelAssignments(
 
       const compatBonus = compatStatus === "PASSED" ? 6 : 0;
       const tierAdjustment =
-        taskTier === "heavy_clinical"
+        taskTier === "heavy_clinical" && !profile.isUnbenchmarked
           ? profile.tier === "heavy"
-            ? isQuantizedOrCfWeakPersian
-              ? -8
-              : 8
+            ? 6
             : profile.tier === "light"
               ? -12
-              : profile.strongPersian
-                ? 4
-                : 0
-          : taskTier === "fast_utility"
-            ? profile.isFast
-              ? 8
-              : profile.tier === "heavy"
-                ? -6
-                : 0
-            : profile.tier === "balanced"
-              ? 4
-              : 0;
-
-      const persianRankAdj = isPersianClinicalTask
-        ? profile.strongPersian
-          ? 6
-          : isQuantizedOrCfWeakPersian
-            ? -12
-            : -4
-        : 0;
+              : 0
+          : taskTier === "fast_utility" && profile.isFast
+            ? 8
+            : 0;
 
       const isManualPinned =
         Boolean(manualPinnedPref) &&
@@ -988,11 +974,11 @@ export async function analyzeAutoModelAssignments(
 
       const benchmarkScoreDelta = isLongWritingTask ? Math.round(benchmarkAdj * 0.7) : 0;
 
+      const rawSuitabilityScore = Number(
+        Math.max(1, normalizedScore + compatBonus + tierAdjustment + benchmarkScoreDelta).toFixed(2)
+      );
       const suitabilityScore = Number(
-        Math.max(
-          1,
-          Math.min(100, normalizedScore + compatBonus + tierAdjustment + persianRankAdj + benchmarkScoreDelta)
-        ).toFixed(1)
+        Math.max(1, Math.min(100, rawSuitabilityScore)).toFixed(1)
       );
 
       scored.push({
@@ -1007,6 +993,7 @@ export async function analyzeAutoModelAssignments(
         modelTier: profile.tier,
         isFast: profile.isFast,
         suitabilityScore,
+        rawSuitabilityScore,
         healthStatus: String(mh?.health_status || row.providerHealthStatus || "unknown"),
         compatibilityStatus: compatStatus,
         avgLatencyMs,
@@ -1025,9 +1012,7 @@ export async function analyzeAutoModelAssignments(
     for (const item of remaining) {
       if (isModelDisqualifiedFromRank1ByLength(taskKey, item.benchmark)) {
         const pct = item.benchmark?.longOutputJsonValid
-          ? Math.round(
-              ((item.benchmark?.longOutputWords ?? 0) / LONG_OUTPUT_BENCHMARK_TARGET_WORDS) * 100
-            )
+          ? Math.round((getMeasuredLengthRatio(item.benchmark) ?? 0) * 100)
           : 0;
         skipped.push({
           providerId: item.providerId,
@@ -1035,6 +1020,15 @@ export async function analyzeAutoModelAssignments(
           modelId: item.modelId,
           reasonCode: "BENCHMARK_LENGTH_BELOW_70_PERCENT",
           reasonFa: `طول خروجی بنچمارک (${pct}٪ هدف) کمتر از ۷۰٪ است و مجاز به رتبه ۱ نیست`,
+        });
+      } else if (isModelBlockedFromFallbackByLength(taskKey, item.benchmark)) {
+        const pct = Math.round((getMeasuredLengthRatio(item.benchmark) ?? 0) * 100);
+        skipped.push({
+          providerId: item.providerId,
+          providerName: item.providerName,
+          modelId: item.modelId,
+          reasonCode: "BENCHMARK_LENGTH_BELOW_80_PERCENT",
+          reasonFa: `طول خروجی بنچمارک (${pct}٪ هدف) کمتر از ۸۰٪ است و برای جایگاه پشتیبان مسدود است`,
         });
       }
     }
@@ -1083,6 +1077,9 @@ export async function analyzeAutoModelAssignments(
       }
     }
 
+    const tierRankValue = (tier: ModelCapabilityTier): number =>
+      tier === "heavy" ? 3 : tier === "balanced" ? 2 : 1;
+
     let nextAssignedRank = chosen.length + 1;
     while (chosen.length < maxPerTask && remaining.length > 0) {
       remaining.sort((a, b) => {
@@ -1094,20 +1091,64 @@ export async function analyzeAutoModelAssignments(
         if (b.suitabilityScore !== a.suitabilityScore) {
           return b.suitabilityScore - a.suitabilityScore;
         }
+        if (b.rawSuitabilityScore !== a.rawSuitabilityScore) {
+          return b.rawSuitabilityScore - a.rawSuitabilityScore;
+        }
+        const aLen = getMeasuredLengthRatio(a.benchmark) ?? 0.7;
+        const bLen = getMeasuredLengthRatio(b.benchmark) ?? 0.7;
+        if (Math.abs(bLen - aLen) > 0.005) {
+          return bLen - aLen;
+        }
+        const aPersian = a.benchmark?.persianRatio ?? 0.7;
+        const bPersian = b.benchmark?.persianRatio ?? 0.7;
+        if (Math.abs(bPersian - aPersian) > 0.005) {
+          return bPersian - aPersian;
+        }
+        const aGloss = a.benchmark?.glossaryAccuracy ?? 0.7;
+        const bGloss = b.benchmark?.glossaryAccuracy ?? 0.7;
+        if (Math.abs(bGloss - aGloss) > 0.005) {
+          return bGloss - aGloss;
+        }
+        const tierDiff = tierRankValue(b.modelTier) - tierRankValue(a.modelTier);
+        if (tierDiff !== 0) {
+          return tierDiff;
+        }
+        const aLat = a.avgLatencyMs ?? 999999;
+        const bLat = b.avgLatencyMs ?? 999999;
+        if (aLat !== bLat) {
+          return aLat - bLat;
+        }
         return a.modelId.localeCompare(b.modelId);
       });
 
       let pickIdx = 0;
       if (nextAssignedRank === 1) {
-        const eligibleRank1Idx = remaining.findIndex(
-          (candidate) => !isModelDisqualifiedFromRank1ByLength(taskKey, candidate.benchmark)
+        const preferredRank1Idx = remaining.findIndex(
+          (candidate) =>
+            !isModelDisqualifiedFromRank1ByLength(taskKey, candidate.benchmark) &&
+            !isModelBlockedFromFallbackByLength(taskKey, candidate.benchmark)
         );
+        const eligibleRank1Idx =
+          preferredRank1Idx >= 0
+            ? preferredRank1Idx
+            : remaining.findIndex(
+                (candidate) => !isModelDisqualifiedFromRank1ByLength(taskKey, candidate.benchmark)
+              );
         if (eligibleRank1Idx >= 0) {
           pickIdx = eligibleRank1Idx;
         } else {
-          // No compliant model for Rank 1 — demote remaining candidates to fallback (rank >= 2)
-          nextAssignedRank = 2;
+          // No model meets Rank 1 (>= 70%) — fallback only allows >= 80%, so no auto pick remains
           rank1DisqualifiedNotice = true;
+          break;
+        }
+      } else {
+        const eligibleFallbackIdx = remaining.findIndex(
+          (candidate) => !isModelBlockedFromFallbackByLength(taskKey, candidate.benchmark)
+        );
+        if (eligibleFallbackIdx >= 0) {
+          pickIdx = eligibleFallbackIdx;
+        } else {
+          break;
         }
       }
 

@@ -58,6 +58,7 @@ export interface RoutedExecutionResult<T = string> {
     reasonCode: string;
     reasonDetail: string;
   }>;
+  isIndependentReview?: boolean;
 }
 
 export async function getEligibleRoutesForTask(
@@ -133,6 +134,7 @@ export async function executeWithFailover<T = string>(params: {
     fallbackUsed: res.fallbackUsed,
     fallbackReason: res.fallbackReason,
     skippedPreferredModels: res.skippedPreferredModels,
+    isIndependentReview: res.isIndependentReview,
   };
 }
 

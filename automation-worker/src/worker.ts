@@ -57,8 +57,8 @@ export default {
         await runArticleJobPipeline({
           env,
           jobId,
-          maxStepsPerInvocation: 3,
-          maxInvocationDurationMs: 45_000,
+          maxStepsPerInvocation: 2,
+          maxInvocationDurationMs: 24_000,
           triggerSource: "cloudflare_queue",
           queueRecordId: msg.body?.queueId || null,
         });

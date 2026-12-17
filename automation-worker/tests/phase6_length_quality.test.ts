@@ -1038,7 +1038,45 @@ describe("Phase 6: Article Length & Quality Guarantee Suite", () => {
       env,
       jobId,
       adapterFactory,
-      researchProviderOverride: makeResearchOverride(),
+      researchProviderOverride: {
+        providers: {
+          pubmed: async () => [
+            {
+              title: "Digital Implant Impression and Moisture Control in Anterior Maxilla",
+              authors: "Moradi S et al.",
+              journal: "Int J Oral Maxillofac Implants",
+              year: "2025",
+              doi: "10.11607/jomi.2025.091",
+              pmid: "39400123",
+              url: "https://pubmed.ncbi.nlm.nih.gov/39400123/",
+              sourceProvider: "pubmed",
+              studyType: "Randomized Controlled Trial",
+              evidenceRank: 95,
+              verified: true,
+              abstractSnippet: "Digital intraoral scanning for anterior maxilla implants requires gingival moisture control.",
+            },
+            ...makeVerifiedRefs(),
+          ],
+          europePmc: async () => [
+            {
+              title: "Accuracy of Digital Implant Impression Under Bleeding and Moisture Control in Anterior Maxilla",
+              authors: "Hosseini F et al.",
+              journal: "Clin Oral Implants Res",
+              year: "2024",
+              doi: "10.1111/clr.14210",
+              pmid: "39200456",
+              url: "https://pubmed.ncbi.nlm.nih.gov/39200456/",
+              sourceProvider: "europe_pmc",
+              studyType: "Systematic Review",
+              evidenceRank: 92,
+              verified: true,
+              abstractSnippet: "Hemostatic retraction improves digital implant impression accuracy in anterior maxilla.",
+            },
+          ],
+          crossref: async () => [],
+          openalex: async () => [],
+        },
+      },
     });
 
     assert.equal(res.status, "completed");
@@ -1117,15 +1155,23 @@ describe("Phase 6: Article Length & Quality Guarantee Suite", () => {
 
     assert.equal(drafting.recommended[0].modelId, "gemini-2.5-pro", "Model < 70% must NEVER be Rank 1 for article_drafting");
     assert.equal(drafting.recommended[0].longOutputLengthRatio, 0.85);
-    assert.equal(drafting.recommended[1].modelId, "fast-writer-short");
-    assert.equal(drafting.recommended[1].longOutputLengthRatio, 0.58);
-    assert.ok(drafting.skippedSample.some((s) => s.reasonCode === "BENCHMARK_LENGTH_BELOW_70_PERCENT" && s.modelId === "fast-writer-short"));
+    assert.ok(
+      !drafting.recommended.some((r) => r.modelId === "fast-writer-short"),
+      "Model < 80% long-output length ratio must be blocked even from fallback on article_drafting"
+    );
+    assert.ok(
+      drafting.skippedSample.some(
+        (s) =>
+          (s.reasonCode === "BENCHMARK_LENGTH_BELOW_70_PERCENT" || s.reasonCode === "BENCHMARK_LENGTH_BELOW_80_PERCENT") &&
+          s.modelId === "fast-writer-short"
+      )
+    );
 
     assert.equal(expansion.recommended[0].modelId, "gemini-2.5-pro", "Model < 70% must NEVER be Rank 1 for article_expansion");
     // Fast utility task should still allow fast-writer-short
     assert.equal(seo.recommended[0].modelId, "fast-writer-short");
 
-    // When ALL models are < 70%, Rank 1 must be withheld (preferred_model_id = NULL)
+    // When ALL models fail >= 80% / >= 70% length benchmark, Rank 1 & preferred_model_id must be withheld (NULL)
     await db
       .prepare("UPDATE model_benchmarks SET long_output_words = 300, long_output_ok = 0, benchmark_status = 'PARTIAL' WHERE provider_id = 'p-long'")
       .run();
@@ -1133,7 +1179,10 @@ describe("Phase 6: Article Length & Quality Guarantee Suite", () => {
     const applied = await applyAutoModelAssignments(db, { env, runBenchmarks: false });
     const draftAfterAllShort = applied.analysis.tasks.find((t) => t.taskKey === "article_drafting");
     assert.ok(draftAfterAllShort);
-    assert.ok(draftAfterAllShort.recommended.every((r) => r.rank >= 2 && r.preferenceMode === "fallback"));
+    assert.ok(
+      draftAfterAllShort.recommended.length === 0 ||
+        draftAfterAllShort.recommended.every((r) => r.rank >= 2 && r.preferenceMode === "fallback")
+    );
 
     const cfgRow = await db
       .prepare("SELECT preferred_provider_id, preferred_model_id FROM ai_task_configs WHERE task_key = 'article_drafting'")

@@ -1441,7 +1441,16 @@ export function ProvidersAndModelsModule({
 
           {quickWriterResult && (() => {
             const isShortFail = !quickWriterResult.meetsThreshold80 || Number(quickWriterResult.generatedWords || 0) < 280;
-            const ratioPct = Math.round(Number(quickWriterResult.lengthRatio || 0) * 100);
+            const effectiveRatio = quickWriterResult.lengthObedienceRatio ?? quickWriterResult.lengthRatio ?? 0;
+            const ratioPct = Math.round(Number(effectiveRatio) * 100);
+            const glossaryPct =
+              typeof quickWriterResult.glossaryAccuracy === "number"
+                ? Math.round(quickWriterResult.glossaryAccuracy * 100)
+                : null;
+            const termErrCount = Number(quickWriterResult.terminologyErrorCount ?? 0);
+            const termFlags = Array.isArray(quickWriterResult.terminologyFlags)
+              ? quickWriterResult.terminologyFlags
+              : [];
             return (
               <div
                 className={`p-4 rounded-xl border space-y-3 text-xs ${
@@ -1471,6 +1480,15 @@ export function ProvidersAndModelsModule({
                       تولیدشده: {Number(quickWriterResult.generatedWords || 0).toLocaleString("fa-IR")} از{" "}
                       {Number(quickWriterResult.requestedWords || 350).toLocaleString("fa-IR")} کلمه ({ratioPct.toLocaleString("fa-IR")}٪)
                     </span>
+                    {glossaryPct !== null && (
+                      <>
+                        <span className="text-slate-400">·</span>
+                        <span className={glossaryPct >= 80 ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-300"}>
+                          دقت واژگان تخصصی: {glossaryPct.toLocaleString("fa-IR")}٪
+                          {termErrCount > 0 ? ` (${termErrCount.toLocaleString("fa-IR")} هشدار)` : ""}
+                        </span>
+                      </>
+                    )}
                     <span className="text-slate-400">·</span>
                     <span>زمان: {Number(quickWriterResult.durationMs || 0).toLocaleString("fa-IR")}ms</span>
                     <span className="text-slate-400">·</span>
@@ -1479,6 +1497,21 @@ export function ProvidersAndModelsModule({
                     </span>
                   </div>
                 </div>
+
+                {termFlags.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-1 text-[11px] text-amber-900 dark:text-amber-200">
+                    <p className="font-bold">هشدارهای نگارش و واژگان تخصصی دندانپزشکی ({termFlags.length.toLocaleString("fa-IR")}):</p>
+                    <ul className="list-disc pr-4 space-y-0.5">
+                      {termFlags.slice(0, 6).map((fl, fIdx) => (
+                        <li key={fIdx}>
+                          <span className="font-bold">{fl.term || fl.english || "اصطلاح"}</span>
+                          {fl.issue ? ` — ${fl.issue}` : ""}
+                          {fl.suggestion ? ` (پیشنهاد: ${fl.suggestion})` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {quickWriterResult.error && (
                   <p className="text-[11px] text-rose-700 dark:text-rose-300 font-bold">

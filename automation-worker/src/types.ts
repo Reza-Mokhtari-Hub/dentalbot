@@ -252,7 +252,68 @@ export type ArticleFormat =
   | "student_resource"
   | "technology_explanation";
 
-export type ArticleLength = "short" | "standard" | "detailed" | "comprehensive";
+export type ArticleLength = "short" | "standard" | "detailed" | "deep" | "comprehensive";
+
+export type EffectiveConfigValueSource =
+  | "job_override"
+  | "category_override"
+  | "settings_override"
+  | "depth_profile:short"
+  | "depth_profile:standard"
+  | "depth_profile:detailed"
+  | "depth_profile:deep"
+  | "depth_profile:comprehensive";
+
+export interface EffectiveDepthConfig {
+  depth: ArticleLength;
+  targetWords: number;
+  minWords: number;
+  sectionCount: number;
+  sources: {
+    depth: EffectiveConfigValueSource;
+    targetWords: EffectiveConfigValueSource;
+    minWords: EffectiveConfigValueSource;
+    sectionCount: EffectiveConfigValueSource;
+  };
+  promptVersionNumber?: number | null;
+  promptVersionId?: string | null;
+}
+
+export interface AiCallEvent {
+  id: string;
+  timestamp: string;
+  stage: string;
+  taskType: string;
+  sectionHeading?: string;
+  providerId: string;
+  modelId: string;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  finishReason?: string | null;
+  truncated?: boolean;
+  succeeded: boolean;
+  errorMessage?: string;
+}
+
+export interface TerminologyFlag {
+  term: string;
+  kind: "garbled_spelling" | "missing_english_equivalent" | "inconsistent_usage";
+  severity: "moderate" | "serious";
+  suggestion: string;
+  sentenceSnippet?: string;
+}
+
+export interface OutlineValidationResult {
+  valid: boolean;
+  h2Count: number;
+  tableCount: number;
+  extraSectionsCount: number;
+  plannedTotalWords: number;
+  missingRoles: string[];
+  errors: string[];
+  attempt: number;
+}
 
 export interface QualityWeights {
   scientificAccuracy: number;

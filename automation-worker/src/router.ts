@@ -83,6 +83,7 @@ import {
 import { ensureAutomationSeedData } from "./db/d1.ts";
 import { computeCategoryBalance } from "./editorial/balancing.ts";
 import { evaluateDuplicateContent } from "./editorial/dedupe.ts";
+import { validatePersianDentalTerminology } from "./editorial/glossary.ts";
 import {
   DEFAULT_MIN_WORD_COUNT_DEEP,
   DEFAULT_MIN_WORD_COUNT_STANDARD,
@@ -101,6 +102,7 @@ import {
   detectAndRecoverStalledJobs,
   isJobStalled,
   prepareJobForCheckpointRetry,
+  prepareJobForExpansionRetry,
   processQueuedJobs,
   retryFeaturedImageForJob,
   runArticleJobPipeline,
@@ -173,7 +175,15 @@ function isPersistableWorkerOrigin(rawOrigin: string): boolean {
     const parsed = new URL(rawOrigin);
     if (parsed.protocol !== "https:") return false;
     const host = parsed.hostname.toLowerCase();
-    if (!host || host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) {
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host === "example.com" ||
+      host.endsWith(".example.com")
+    ) {
       return false;
     }
     return true;
@@ -489,7 +499,8 @@ export async function handleWorkerRequest(
       jobId: contJobId,
       adapterFactory: options?.adapterFactory,
       researchProviderOverride: options?.researchProviderOverride,
-      maxInvocationDurationMs: 45_000,
+      maxStepsPerInvocation: 2,
+      maxInvocationDurationMs: 24_000,
       triggerSource: `continue:${triggerSource}`,
       queueRecordId: queueId,
       dispatchContinuation,
@@ -2011,8 +2022,8 @@ export async function handleWorkerRequest(
         .first<{ value_json: string }>();
       let generationDefaults = {
         defaultFormat: "comprehensive_guide",
-        defaultDepth: "standard",
-        defaultWordCount: 2000,
+        defaultDepth: "deep",
+        defaultWordCount: 3500,
         defaultAudience: "دانشجویان دندانپزشکی و دندانپزشکان عمومی",
         enableImages: true,
         requireClinicalDisclaimer: true,
@@ -2453,6 +2464,22 @@ export async function handleWorkerRequest(
           : String(imageWorkflow?.status || (j.enable_images ? "missing" : "disabled"));
         const imageError = !coverImage && imageWorkflow?.errorMessage ? String(imageWorkflow.errorMessage) : null;
 
+        let listEffectiveConfig: Record<string, any> | null = null;
+        try {
+          if (j.effective_config_json) listEffectiveConfig = JSON.parse(String(j.effective_config_json));
+        } catch {
+          // ignore
+        }
+        let listTerminologyFlags: any[] | null = null;
+        try {
+          if (j.terminology_flags_json) {
+            const parsed = JSON.parse(String(j.terminology_flags_json));
+            if (Array.isArray(parsed)) listTerminologyFlags = parsed;
+          }
+        } catch {
+          // ignore
+        }
+
         return {
           ...j,
           coverImage,
@@ -2464,6 +2491,11 @@ export async function handleWorkerRequest(
           mediaPreflight,
           sectionWordCounts,
           inlineImagesCount,
+          effectiveConfig: listEffectiveConfig,
+          terminologyFlags: listTerminologyFlags,
+          isIndependentReview:
+            j.is_independent_review === 1 ? true : j.is_independent_review === 0 ? false : null,
+          expansionRetryCount: Number(j.expansion_retry_count || 0),
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
@@ -2515,7 +2547,7 @@ export async function handleWorkerRequest(
         hasTable(db, "job_continuation_queue"),
         hasTable(db, "submission_attempts"),
       ]);
-      const [job, steps, logs, qualityReport, orchestrationState, failureHistory, continuationQueue, submissionAttempts] = await Promise.all([
+      const [job, steps, logs, qualityReport, orchestrationState, failureHistory, continuationQueue, submissionAttempts, activePromptRow] = await Promise.all([
         db.prepare("SELECT * FROM article_jobs WHERE id = ?").bind(id).first<Record<string, any>>(),
         db.prepare("SELECT * FROM job_steps WHERE job_id = ? ORDER BY step_order ASC").bind(id).all<Record<string, any>>(),
         db.prepare("SELECT * FROM job_logs WHERE job_id = ? ORDER BY created_at DESC LIMIT 100").bind(id).all(),
@@ -2532,6 +2564,10 @@ export async function handleWorkerRequest(
         hasSubAttemptsTbl
           ? db.prepare("SELECT * FROM submission_attempts WHERE job_id = ? ORDER BY attempt_number DESC, attempted_at DESC LIMIT 20").bind(id).all()
           : Promise.resolve({ results: [] }),
+        db
+          .prepare("SELECT id, version_number, change_summary, approved_at FROM prompt_versions WHERE is_active = 1 LIMIT 1")
+          .first<{ id: string; version_number: number; change_summary: string | null; approved_at: string | null }>()
+          .catch(() => null),
       ]);
       if (!job) return respond({ success: false, error: "Job not found" }, 404);
       const now = new Date();
@@ -2631,6 +2667,22 @@ export async function handleWorkerRequest(
         ? "uploaded"
         : String(imageWorkflow?.status || (job.enable_images ? "missing" : "disabled"));
 
+      const safeParseJson = <T,>(raw: unknown): T | null => {
+        if (!raw) return null;
+        try {
+          return JSON.parse(String(raw)) as T;
+        } catch {
+          return null;
+        }
+      };
+      const effectiveConfig = safeParseJson<Record<string, any>>(job.effective_config_json);
+      const terminologyFlags = safeParseJson<any[]>(job.terminology_flags_json);
+      const modelDecisions = safeParseJson<any[]>(job.model_decisions_json);
+      const aiCallEvents = safeParseJson<any[]>(job.ai_call_events_json);
+      const topicCandidates = safeParseJson<any[]>(job.topic_candidates_json);
+      const outlineValidation = safeParseJson<Record<string, any>>(job.outline_validation_json);
+      const inlineImagesPlan = safeParseJson<any[]>(job.inline_images_plan_json);
+
       return respond({
         success: true,
         job: {
@@ -2644,6 +2696,24 @@ export async function handleWorkerRequest(
           mediaPreflight: detailMediaPreflight,
           sectionWordCounts: detailSectionWordCounts,
           inlineImagesCount: detailInlineImagesCount,
+          effectiveConfig,
+          isIndependentReview:
+            job.is_independent_review === 1 ? true : job.is_independent_review === 0 ? false : null,
+          terminologyFlags: Array.isArray(terminologyFlags) ? terminologyFlags : null,
+          modelDecisions: Array.isArray(modelDecisions) ? modelDecisions : null,
+          aiCallEvents: Array.isArray(aiCallEvents) ? aiCallEvents : null,
+          topicCandidates: Array.isArray(topicCandidates) ? topicCandidates : null,
+          outlineValidation,
+          inlineImagesPlan: Array.isArray(inlineImagesPlan) ? inlineImagesPlan : null,
+          expansionRetryCount: Number(job.expansion_retry_count || 0),
+          activePromptVersion: activePromptRow
+            ? {
+                id: activePromptRow.id,
+                versionNumber: Number(activePromptRow.version_number),
+                changeSummary: activePromptRow.change_summary || null,
+                approvedAt: activePromptRow.approved_at || null,
+              }
+            : null,
           isStalled: stallInfo.stalled,
           stalledReason: stallInfo.reason,
           stalledStepKey: stallInfo.stalledStepKey,
@@ -2713,7 +2783,7 @@ export async function handleWorkerRequest(
           : body.requestedSubmissionStatus === "published"
           ? "published"
           : "pending";
-      const resolvedDepth = body.contentDepth || manualDefaults.defaultDepth || "standard";
+      const resolvedDepth = body.contentDepth || manualDefaults.defaultDepth || "deep";
       const resolvedTargetWordCount = body.targetWordCount
         ? Number(body.targetWordCount)
         : manualDefaults.defaultWordCount && Number(manualDefaults.defaultWordCount) > 0
@@ -2755,14 +2825,18 @@ export async function handleWorkerRequest(
         return respond({ success: true, jobId, status: "queued", dispatchedVia: "queue" }, 202);
       }
 
+      const canSelfDispatchContinuation = Boolean(
+        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
+      );
       const runPromise = runArticleJobPipeline({
         env,
         jobId,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
-        maxInvocationDurationMs: options?.waitUntil ? 45_000 : undefined,
+        maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
         triggerSource: "manual_generate",
-        dispatchContinuation,
+        dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
       if (options?.waitUntil) {
         options.waitUntil(runPromise);
@@ -2904,19 +2978,97 @@ export async function handleWorkerRequest(
         return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "queue" });
       }
 
+      const canSelfDispatchContinuation = Boolean(
+        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
+      );
       const runPromise = runArticleJobPipeline({
         env,
         jobId: id,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
-        maxInvocationDurationMs: options?.waitUntil ? 45_000 : undefined,
+        maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
         triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
         queueRecordId: prep.queueId,
-        dispatchContinuation,
+        dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
       if (options?.waitUntil) options.waitUntil(runPromise);
       else void runPromise;
       return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "background" });
+    }
+
+    const retryExpansionMatch = /^\/api\/v1\/jobs\/([^/]+)\/retry-expansion$/.exec(path);
+    if (retryExpansionMatch && method === "POST") {
+      const id = retryExpansionMatch[1];
+      const prep = await prepareJobForExpansionRetry(db, id);
+      if (prep.ok === false) {
+        return respond({ success: false, error: prep.error }, prep.statusCode);
+      }
+
+      await recordActivityLog(db, {
+        severity: "INFO",
+        category: "retry",
+        action: "job_expansion_retry",
+        description: `کار ${id} برای تلاش مجدد با بسط محتوا و بخش‌های ذخیره (#${prep.expansionRetryCount}) در صف قرار گرفت.`,
+        status: "info",
+        jobId: id,
+      }).catch(() => {});
+
+      const dispatchContinuation = buildContinuationDispatcher();
+
+      if (body.waitForCompletion) {
+        const result = await runArticleJobPipeline({
+          env,
+          jobId: id,
+          adapterFactory: options?.adapterFactory,
+          researchProviderOverride: options?.researchProviderOverride,
+          triggerSource: "manual_expansion_retry",
+        });
+        return respond({
+          success: true,
+          jobId: id,
+          expansionRetryCount: prep.expansionRetryCount,
+          queueId: prep.queueId,
+          result,
+        });
+      }
+
+      if (env.ARTICLE_QUEUE) {
+        await env.ARTICLE_QUEUE.send({ jobId: id, checkpointRetry: true, queueId: prep.queueId });
+        return respond({
+          success: true,
+          jobId: id,
+          expansionRetryCount: prep.expansionRetryCount,
+          queueId: prep.queueId,
+          status: "queued",
+          dispatchedVia: "queue",
+        });
+      }
+
+      const canSelfDispatchContinuation = Boolean(
+        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
+      );
+      const runPromise = runArticleJobPipeline({
+        env,
+        jobId: id,
+        adapterFactory: options?.adapterFactory,
+        researchProviderOverride: options?.researchProviderOverride,
+        maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
+        triggerSource: "manual_expansion_retry",
+        queueRecordId: prep.queueId,
+        dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
+      });
+      if (options?.waitUntil) options.waitUntil(runPromise);
+      else void runPromise;
+      return respond({
+        success: true,
+        jobId: id,
+        expansionRetryCount: prep.expansionRetryCount,
+        queueId: prep.queueId,
+        status: "queued",
+        dispatchedVia: "background",
+      });
     }
 
     // -----------------------------------------------------------------------
@@ -4044,6 +4196,9 @@ export async function handleWorkerRequest(
           preferenceMode: c.preferenceMode || null,
           preferenceRank: c.preferenceRank || null,
           preferenceAssignedBy: c.preferenceAssignedBy || null,
+          lengthObedienceRatio: c.lengthObedienceRatio ?? null,
+          glossaryAccuracy: c.glossaryAccuracy ?? null,
+          isUnbenchmarked: c.isUnbenchmarked ?? true,
           source: c.source,
         })),
         rejectedCandidates: plan.rejectedCandidates,
@@ -4171,6 +4326,7 @@ export async function handleWorkerRequest(
           const lengthRatio = Number((generatedWords / requestedWords).toFixed(2));
           const meetsThreshold80 = generatedWords >= minAcceptableWords;
           const finishReason = genRes.finishReason ?? null;
+          const termCheck = validatePersianDentalTerminology(outputText);
 
           return respond({
             success: true,
@@ -4184,6 +4340,10 @@ export async function handleWorkerRequest(
             minAcceptableWords,
             generatedWords,
             lengthRatio,
+            lengthObedienceRatio: lengthRatio,
+            glossaryAccuracy: termCheck.glossaryAccuracy,
+            terminologyErrorCount: termCheck.errorCount,
+            terminologyFlags: termCheck.flags,
             meetsThreshold80,
             durationMs,
             finishReason,
@@ -4640,7 +4800,7 @@ export async function runScheduledCronTick(
     .first<{ value_json: string }>()
     .catch(() => null);
   let scheduledEnableImages = true;
-  let scheduledDepth: ArticleLength = "standard";
+  let scheduledDepth: ArticleLength = "deep";
   let scheduledTargetWordCount: number | undefined;
   let scheduledFormat: ArticleFormat = "comprehensive_guide";
   let scheduledAudience: string | undefined;
@@ -4656,7 +4816,7 @@ export async function runScheduledCronTick(
       if (parsedGen.enableImages === false) scheduledEnableImages = false;
       if (
         typeof parsedGen.defaultDepth === "string" &&
-        ["short", "standard", "detailed", "comprehensive"].includes(parsedGen.defaultDepth.trim())
+        ["short", "standard", "detailed", "deep", "comprehensive"].includes(parsedGen.defaultDepth.trim())
       ) {
         scheduledDepth = parsedGen.defaultDepth.trim() as ArticleLength;
       }
@@ -4717,7 +4877,8 @@ export async function runScheduledCronTick(
     await runArticleJobPipeline({
       env,
       jobId,
-      maxInvocationDurationMs: 35_000,
+      maxStepsPerInvocation: 2,
+      maxInvocationDurationMs: 24_000,
       triggerSource: "scheduled_cron",
       dispatchContinuation: effectiveDispatchContinuation,
     });

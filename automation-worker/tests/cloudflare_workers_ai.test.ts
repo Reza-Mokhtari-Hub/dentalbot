@@ -106,9 +106,9 @@ describe("Cloudflare Workers AI Auth, Configuration Missing Isolation & Failover
     });
 
     assert.equal(result.providerId, "p_cf");
-    assert.equal(result.modelId, "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    assert.ok(result.modelId.startsWith("@cf/"), `Expected a discovered @cf/ Workers AI model, got ${result.modelId}`);
     assert.equal(result.output.summary, "ok");
-    assert.equal(calledModels[0], "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    assert.equal(calledModels[0], result.modelId);
   });
 
   it("2. Workers AI supports REST credentials (DB encrypted & runtime secrets) and classifies invalid REST key as auth_invalid", async () => {
