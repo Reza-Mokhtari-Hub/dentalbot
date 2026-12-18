@@ -365,6 +365,9 @@ export interface WorkerEnv {
   ARTICLE_QUEUE?: {
     send(body: unknown): Promise<void>;
   };
+  SELF?: {
+    fetch: typeof fetch;
+  };
   ENCRYPTION_MASTER_KEY?: string;
   WORKER_ADMIN_HMAC_SECRET?: string;
   BOT_ADMIN_USERNAME?: string;

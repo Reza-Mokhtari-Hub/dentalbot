@@ -435,7 +435,7 @@ export function validateOutlineStructure(
       ? DEEP_REQUIRED_OUTLINE_ROLES
       : depth === "detailed"
       ? DEEP_REQUIRED_OUTLINE_ROLES.filter((r) =>
-          ["hook_objectives", "differential_diagnosis_table", "step_by_step_management", "complications_and_errors", "teaching_case_study", "summary_checklist_conclusion"].includes(r.id)
+          ["hook_objectives", "differential_diagnosis_table", "step_by_step_management", "common_errors_complications", "teaching_case_study", "summary_checklist_conclusion"].includes(r.id)
         )
       : DEEP_REQUIRED_OUTLINE_ROLES.filter((r) =>
           ["step_by_step_management", "summary_checklist_conclusion"].includes(r.id)
@@ -703,7 +703,7 @@ const DENTAL_TERMINOLOGY_PATTERNS: Array<{
 ];
 
 const NON_BODY_SECTION_HEADING_RX =
-  /^(?:منابع(?:\s+و\s+مآخذ)?|فهرست\s+منابع(?:\s+علمی(?:\s+تاییدشده)?)?|مراجع|references|سوالات\s+متداول(?:\s+بالینی)?|پرسش‌های\s+متداول(?:\s+بالینی)?|پرسش\s+و\s+پاسخ|faq|آزمون\s+خودآزمایی|خودآزمایی|آزمون\s+کوتاه|سوالات\s+آزمون|self[\s-]*test|quiz|سلب\s+مسئولیت(?:\s+پزشکی)?|تذکر\s+قانونی|disclaimer)\b/i;
+  /^(?:منابع(?:\s+و\s+مآخذ|\s+علمی(?:\s+و\s+مراجع.*)?)?|فهرست\s+منابع(?:\s+علمی(?:\s+تاییدشده)?)?|مراجع(?:\s+علمی)?|references|سوالات\s+متداول(?:\s+بالینی)?|پرسش‌های\s+متداول(?:\s+بالینی)?|پرسش\s+و\s+پاسخ|faq|آزمون\s*(?:کوتاه\s*)?خودارزیابی(?:\s+بالینی)?|آزمون\s+خودآزمایی|خودآزمایی|آزمون\s+کوتاه|س[وؤ]الات\s+(?:آزمون|خودارزیابی)|self[\s-]*test|quiz|سلب\s+مسئولیت(?:\s+پزشکی)?|تذکر\s+قانونی|disclaimer)(?=$|\s|:|—|-|\()/i;
 
 const BOILERPLATE_DISCLAIMER_TEXT_RX =
   /این\s+(?:مقاله|مطلب)\s+صرفاً\s+جنبه\s+آموزش(?:ی|\s+علمی)\s+دارد\s+و\s+جایگزین\s+تشخیص/i;
@@ -1164,6 +1164,9 @@ const UNCONDITIONAL_GARBLED_PERSIAN_PATTERNS: Array<{
   { rx: /اندودانتیستری|پریودانتیستری|ارتودانتیستری/g, replacement: "اندودنتیکس / پریودنتیکس / ارتودنسی", severity: "moderate" },
   { rx: /سمان‌?تاسیون/g, replacement: "سمان‌کردن (سمانتاسیون)", severity: "moderate" },
   { rx: /اپیکالیت(?![\u0600-\u06FF])/g, replacement: "اپیکال", severity: "moderate" },
+  { rx: /پری[\s\u200c]*آمیکال|پری[\s\u200c]*آپیکالیت/g, replacement: "پری‌اپیکال", severity: "serious" },
+  { rx: /پر[هه‌][\s\u200c]*پرپریشن|پر[هه‌][\s\u200c]*پریشن/g, replacement: "آماده‌سازی کانال (پرپریشن)", severity: "serious" },
+  { rx: /او?وربروز/g, replacement: "کاربرد بیش‌ازحد / سایش (ابریژن)", severity: "serious" },
 ];
 
 const ORTHO_CONTEXT_RX = /ارتودنسی|براکت|آرچ‌?وایر|تورک|تاج\s+و\s+ریشه|باکولینگوال|کنترل\s+ریشه|تیپینگ/i;
@@ -1171,7 +1174,7 @@ const GARBLED_ORTHO_TIPPING_RX = /تپینگ(?![\s\u200c]*(?:تست|دق|صدا|
 
 /**
  * Detects phonetic hallucinations and garbled Persian transliterations of dental terms
- * (e.g., «اگزکتراکت» instead of «کشیدن دندان/اکسترکشن», «تپینگ» instead of «تیپینگ» in ortho context).
+ * (e.g., «اگزکتراکت», «تپینگ» in ortho, «پری‌آمیکال», «پره‌پرپریشن», «اوربروز»).
  */
 export function detectGarbledPersianDentalTerms(fullText: string): GarbledPersianTermHit[] {
   const text = String(fullText || "");
@@ -1198,6 +1201,21 @@ export function detectGarbledPersianDentalTerms(fullText: string): GarbledPersia
         matched: "تپینگ",
         replacement: "تیپینگ (Tipping / خم‌شدن تاج دندان)",
         severity: "serious",
+      });
+    }
+  }
+
+  // Merge any additional garbled spellings detected by canonical glossary.ts
+  const glossaryRes = validatePersianDentalTerminology(text);
+  for (const flag of glossaryRes.flags) {
+    if (flag.kind !== "garbled_spelling") continue;
+    const m = flag.term.trim();
+    if (m && !seenMatched.has(m)) {
+      seenMatched.add(m);
+      hits.push({
+        matched: m,
+        replacement: flag.suggestion,
+        severity: flag.severity === "serious" ? "serious" : "moderate",
       });
     }
   }
@@ -1415,8 +1433,25 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
   const words = fullText.split(/\s+/).filter(Boolean);
   const persianRatio = computePersianCharacterRatio(fullText);
   const terminology = analyzeDentalTerminology(fullText);
+  const provisionalMinWords = Math.max(100, Number(input.minWordCount ?? 250) || 250);
+  const effectiveDepth: ContentDepthKey = input.contentDepth
+    ? normalizeContentDepth(input.contentDepth)
+    : provisionalMinWords >= 2400
+    ? "deep"
+    : provisionalMinWords >= 2000
+    ? "detailed"
+    : "standard";
+  const depthProfile = getDepthProfile(effectiveDepth);
+  const effectiveMinWordCount =
+    input.minWordCount !== undefined && input.minWordCount !== null
+      ? Math.max(100, Number(input.minWordCount) || 250)
+      : input.contentDepth === "deep" || input.contentDepth === "comprehensive" || input.contentDepth === "detailed"
+      ? depthProfile.minWords
+      : 250;
   const garbledPersianHits = detectGarbledPersianDentalTerms(fullText);
-  const terminologyValidation = validatePersianDentalTerminology(fullText, { blockingErrorThreshold: 2 });
+  const terminologyValidation = validatePersianDentalTerminology(fullText, {
+    blockingErrorThreshold: effectiveDepth === "deep" || effectiveDepth === "comprehensive" ? 1 : 2,
+  });
 
   const headingsCount = input.blocks.filter((b) => b.type === "heading").length;
   const hasChecklistOrTable = input.blocks.some((b) => {
@@ -1441,8 +1476,6 @@ export function evaluateArticleQuality(input: QualityEvaluationInput): QualityAu
     safetyFlags.push(`${refValidation.unverifiedCount} unverified or mismatched citation(s) detected and flagged.`);
   }
 
-  const effectiveMinWordCount = Math.max(100, Number(input.minWordCount ?? 250) || 250);
-  const depthProfile = getDepthProfile(input.contentDepth || "standard");
   const inferredTargetWords =
     input.targetWordCount ??
     (effectiveMinWordCount >= 600 ? depthProfile.targetWords : null);

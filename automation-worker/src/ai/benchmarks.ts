@@ -390,7 +390,7 @@ export async function benchmarkSingleModel(
           .join(", ")}`
       );
     }
-    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120 && termCheck.errorCount < 2;
+    persianPassed = persianRatio >= 0.72 && persianSampleWords >= 120 && termCheck.errorCount === 0;
   } catch (err: any) {
     const cl = err instanceof ProviderApiError ? err.classified : adapter.classifyError(null, String(err?.message || ""));
     errors.push(`persian_sample: ${cl.category} — ${redactSensitiveString(cl.message).slice(0, 120)}`);
@@ -431,7 +431,7 @@ export async function benchmarkSingleModel(
           glossaryAccuracy !== null
             ? Number(Math.min(glossaryAccuracy, longTermCheck.glossaryAccuracy).toFixed(3))
             : longTermCheck.glossaryAccuracy;
-        if (longTermCheck.errorCount >= 2) {
+        if (longTermCheck.errorCount >= 1) {
           errors.push(
             `long_output_garbled_terms: ${longTermCheck.flags
               .filter((f) => f.kind === "garbled_spelling")
@@ -453,7 +453,7 @@ export async function benchmarkSingleModel(
         longOutputJsonValid &&
         longOutputWords >= 600 &&
         longPersianRatio >= 0.65 &&
-        (longTermCheck ? longTermCheck.errorCount < 3 : true);
+        (longTermCheck ? longTermCheck.errorCount <= 1 : true);
       longOutputMaxWords = Math.max(longOutputMaxWords, longOutputWords);
       longOutputMaxTokens = Math.max(longOutputMaxTokens, Number(longRes.raw.completionTokens || 0));
     } catch (err: any) {

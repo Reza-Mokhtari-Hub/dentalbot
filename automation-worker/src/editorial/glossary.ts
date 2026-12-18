@@ -103,10 +103,37 @@ export const PERSIAN_DENTAL_GLOSSARY: DentalGlossaryEntry[] = [
     id: "apical",
     canonicalPersian: "اپیکال",
     english: "Apical",
-    englishAliases: ["Periapical", "Apical Constriction", "Apical Foramen"],
-    acceptedVariants: ["اپیکال", "پری‌اپیکال", "انتهای ریشه"],
+    englishAliases: ["Apical Constriction", "Apical Foramen"],
+    acceptedVariants: ["اپیکال", "انتهای ریشه"],
     wrongVariants: ["اپیکالیت"],
     domain: "endodontics",
+  },
+  {
+    id: "periapical",
+    canonicalPersian: "پری‌اپیکال",
+    english: "Periapical",
+    englishAliases: ["Periapical Tissue", "Periapical Lesion", "Periapical Radiograph"],
+    acceptedVariants: ["پری‌اپیکال", "پری اپیکال"],
+    wrongVariants: ["پری‌آمیکال", "پری آمیکال", "پری‌آپیکالیت", "پری اپیکالیت"],
+    domain: "endodontics",
+    checkEnglishOnFirstUse: true,
+  },
+  {
+    id: "canal_preparation",
+    canonicalPersian: "آماده‌سازی کانال (پرپریشن)",
+    english: "Canal Preparation",
+    englishAliases: ["Root Canal Preparation", "Chemo-mechanical Preparation", "Over-preparation"],
+    acceptedVariants: ["آماده‌سازی کانال", "آماده سازی کانال", "پرپریشن"],
+    wrongVariants: ["پره‌پرپریشن", "پره پرپریشن", "پره‌پریشن", "پره پریشن"],
+    domain: "endodontics",
+  },
+  {
+    id: "garbled_overuse_abrasion",
+    canonicalPersian: "کاربرد بیش‌ازحد / سایش (ابریژن)",
+    english: "Overuse / Abrasion",
+    acceptedVariants: ["کاربرد بیش‌ازحد", "استفاده بیش‌ازحد", "ابریژن", "سایش دندانی"],
+    wrongVariants: ["اوربروز", "اووربروز"],
+    domain: "general",
   },
   {
     id: "cementation",
@@ -255,6 +282,10 @@ const DIRECT_GARBLED_FIXES: Array<{ rx: RegExp; replacement: string; contextRx?:
   { rx: /اندودانتیستری|اندودنتیستری|اندودونتیستری/g, replacement: "اندودنتیکس" },
   { rx: /پریودانتیستری|پریودنتیستری/g, replacement: "پریودنتیکس" },
   { rx: /ارتودانتیستری|اورتودانتیک/g, replacement: "ارتودنسی" },
+  { rx: /پری[\s\u200c]*آمیکال/g, replacement: "پری‌اپیکال" },
+  { rx: /پری[\s\u200c]*آپیکالیت/g, replacement: "پری‌اپیکال" },
+  { rx: /پر[هه‌][\s\u200c]*پرپریشن|پر[هه‌][\s\u200c]*پریشن/g, replacement: "آماده‌سازی کانال (پرپریشن)" },
+  { rx: /او?وربروز/g, replacement: "کاربرد بیش‌ازحد" },
   { rx: /اپیکالیت(?![\u0600-\u06FF])/g, replacement: "اپیکال" },
   { rx: /سمان‌?تاسیون|سمنتیشن/g, replacement: "سمان‌کردن (سمانتاسیون)" },
   { rx: /گوتاپرچا|گوتا\s+پرچا/g, replacement: "گوتاپرکا" },
@@ -292,7 +323,11 @@ function extractSentenceAround(text: string, index: number): string {
 export function formatGlossaryInjection(topicContext?: string): string {
   const ctx = String(topicContext || "").toLowerCase();
   const preferredDomains = new Set<DentalGlossaryEntry["domain"]>(["general"]);
-  if (/اندو|پالپ|کانال|پله|لج|فایل|گوتاپرکا|ریشه|endo|pulp|ledge|obturation|canal/.test(ctx)) {
+  if (
+    /اندو|پالپ|کانال|پله|لج|فایل|گوتاپرکا|ریشه|اپکس|کلسیفیده|تحلیل|پری‌?اپیکال|پرفوراسیون|طول\s*کارکرد|آماده‌سازی|endo|pulp|ledge|obturation|canal|apex|calcif|resorp|locator|perforat|periapical|working\s*length/.test(
+      ctx
+    )
+  ) {
     preferredDomains.add("endodontics");
   }
   if (/ارتودنسی|براکت|تورک|تیپینگ|انکوریج|ortho|torque|tipping|bracket/.test(ctx)) {
@@ -310,7 +345,7 @@ export function formatGlossaryInjection(topicContext?: string): string {
 
   const selected = PERSIAN_DENTAL_GLOSSARY.filter(
     (e) => preferredDomains.has(e.domain) || preferredDomains.size <= 1
-  ).slice(0, 14);
+  ).slice(0, 24);
 
   const lines = selected.map(
     (e) =>

@@ -121,23 +121,37 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
           })
         )
         .run();
-      await db
-        .prepare(
-          `INSERT OR IGNORE INTO bot_kv_settings (key, value_json)
-           VALUES ('generation_defaults', ?)`
-        )
-        .bind(
-          JSON.stringify({
-            defaultDepth: "deep",
-            defaultWordCount: 3500,
-            minWords: 2800,
-            defaultFormat: "comprehensive_guide",
-            enableImages: true,
-          })
-        )
-        .run();
     }
   } catch {}
+
+  const colsInfo = await db
+    .prepare("PRAGMA table_info('automation_settings')")
+    .all<{ name: string }>()
+    .catch(() => ({ results: [] as Array<{ name: string }> }));
+  const hasMinCols = (colsInfo.results || []).some((c) => c.name === "min_word_count_standard");
+
+  if (hasMinCols) {
+    try {
+      const kvCheck = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='bot_kv_settings'").first();
+      if (kvCheck) {
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO bot_kv_settings (key, value_json)
+             VALUES ('generation_defaults', ?)`
+          )
+          .bind(
+            JSON.stringify({
+              defaultDepth: "deep",
+              defaultWordCount: 3500,
+              minWords: 2800,
+              defaultFormat: "comprehensive_guide",
+              enableImages: true,
+            })
+          )
+          .run();
+      }
+    } catch {}
+  }
 
   const existingSettings = await db
     .prepare("SELECT id FROM automation_settings WHERE id = ?")
@@ -146,11 +160,6 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
 
   if (!existingSettings) {
     const nextReview = new Date(Date.now() + 14 * 86400000).toISOString();
-    const colsInfo = await db
-      .prepare("PRAGMA table_info('automation_settings')")
-      .all<{ name: string }>()
-      .catch(() => ({ results: [] as Array<{ name: string }> }));
-    const hasMinCols = (colsInfo.results || []).some((c) => c.name === "min_word_count_standard");
     if (hasMinCols) {
       await db
         .prepare(
@@ -306,6 +315,196 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
         .run();
     }
   }
+}
+
+const RUNTIME_SCHEMA_READY_CACHE = new WeakMap<object, Promise<void>>();
+
+async function ensureAdditiveColumns(
+  db: D1DatabaseLike,
+  table: string,
+  columns: Array<{ name: string; sqlDef: string }>
+): Promise<void> {
+  const tableExists = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+    .bind(table)
+    .first()
+    .catch(() => null);
+  if (!tableExists) return;
+  const info = await db
+    .prepare(`PRAGMA table_info('${table}')`)
+    .all<{ name: string }>()
+    .catch(() => ({ results: [] as Array<{ name: string }> }));
+  const existing = new Set((info.results || []).map((c) => c.name));
+  for (const col of columns) {
+    if (!existing.has(col.name)) {
+      await db
+        .prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.sqlDef}`)
+        .run()
+        .catch(() => {});
+    }
+  }
+}
+
+/**
+ * Self-heals live Cloudflare D1 schemas on Worker boot if migrations 0011..0018 were not yet applied,
+ * ensuring deep generation defaults and Master Prompt v3 are active without breaking legacy tests.
+ */
+export async function ensureWorkerRuntimeSchemaAndPrompt(
+  db: D1DatabaseLike,
+  defaults?: { dentalfyBaseUrl?: string; defaultLanguage?: string; defaultTimezone?: string }
+): Promise<void> {
+  if (typeof db === "object" && db !== null) {
+    const cached = RUNTIME_SCHEMA_READY_CACHE.get(db);
+    if (cached) return cached;
+  }
+
+  const run = (async () => {
+    try {
+      await ensureAutomationSeedData(db, defaults);
+    } catch {
+      return;
+    }
+
+    await ensureAdditiveColumns(db, "automation_settings", [
+      { name: "min_word_count_standard", sqlDef: "INTEGER NOT NULL DEFAULT 1600" },
+      { name: "min_word_count_deep", sqlDef: "INTEGER NOT NULL DEFAULT 2800" },
+    ]);
+    await db
+      .prepare(
+        `UPDATE automation_settings
+         SET min_word_count_standard = CASE WHEN min_word_count_standard IS NULL OR min_word_count_standard < 1600 THEN 1600 ELSE min_word_count_standard END,
+             min_word_count_deep = CASE WHEN min_word_count_deep IS NULL OR min_word_count_deep < 2800 THEN 2800 ELSE min_word_count_deep END
+         WHERE id = 'default'`
+      )
+      .run()
+      .catch(() => {});
+
+    await ensureAdditiveColumns(db, "article_jobs", [
+      { name: "word_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "outline_json", sqlDef: "TEXT" },
+      { name: "references_json", sqlDef: "TEXT" },
+      { name: "section_progress_json", sqlDef: "TEXT" },
+      { name: "section_word_counts_json", sqlDef: "TEXT" },
+      { name: "effective_config_json", sqlDef: "TEXT" },
+      { name: "is_independent_review", sqlDef: "INTEGER" },
+      { name: "terminology_flags_json", sqlDef: "TEXT" },
+      { name: "model_decisions_json", sqlDef: "TEXT" },
+      { name: "ai_call_events_json", sqlDef: "TEXT" },
+      { name: "topic_candidates_json", sqlDef: "TEXT" },
+      { name: "outline_validation_json", sqlDef: "TEXT" },
+      { name: "inline_images_plan_json", sqlDef: "TEXT" },
+      { name: "expansion_retry_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+    ]);
+
+    await ensureAdditiveColumns(db, "category_configs", [
+      { name: "min_words", sqlDef: "INTEGER" },
+      { name: "target_words", sqlDef: "INTEGER" },
+    ]);
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS model_benchmarks (
+           provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+           model_id TEXT NOT NULL,
+           persian_ratio REAL,
+           persian_sample_words INTEGER NOT NULL DEFAULT 0,
+           persian_passed INTEGER NOT NULL DEFAULT 0,
+           long_output_ok INTEGER NOT NULL DEFAULT 0,
+           long_output_words INTEGER NOT NULL DEFAULT 0,
+           long_output_max_words INTEGER NOT NULL DEFAULT 0,
+           long_output_max_tokens INTEGER NOT NULL DEFAULT 0,
+           long_output_json_valid INTEGER NOT NULL DEFAULT 0,
+           benchmark_status TEXT NOT NULL DEFAULT 'NOT_RUN',
+           error_summary TEXT DEFAULT '',
+           benchmarked_at TEXT NOT NULL DEFAULT (datetime('now')),
+           expires_at TEXT NOT NULL DEFAULT (datetime('now', '+7 days')),
+           updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+           PRIMARY KEY (provider_id, model_id)
+         )`
+      )
+      .run()
+      .catch(() => {});
+
+    await ensureAdditiveColumns(db, "model_benchmarks", [
+      { name: "length_obedience_ratio", sqlDef: "REAL" },
+      { name: "glossary_accuracy", sqlDef: "REAL" },
+      { name: "last_finish_reason", sqlDef: "TEXT" },
+      { name: "benchmark_latency_ms", sqlDef: "INTEGER" },
+    ]);
+
+    // Ensure generation_defaults exists with deep depth
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO bot_kv_settings (key, value_json)
+         VALUES ('generation_defaults', '{"defaultDepth":"deep","defaultWordCount":3500,"minWords":2800,"defaultFormat":"comprehensive_guide","enableImages":true}')`
+      )
+      .run()
+      .catch(() => {});
+
+    // Upgrade obsolete active prompts (<= v2 or precision-over-length clause) to Master Prompt v3
+    try {
+      const activePrompt = await db
+        .prepare("SELECT id, version_number, master_prompt FROM prompt_versions WHERE is_active = 1 ORDER BY version_number DESC LIMIT 1")
+        .first<{ id: string; version_number: number; master_prompt?: string }>();
+      if (
+        !activePrompt ||
+        Number(activePrompt.version_number || 0) <= 2 ||
+        String(activePrompt.master_prompt || "").includes("بر طول مقاله اولویت دارد")
+      ) {
+        await db
+          .prepare(
+            `UPDATE prompt_versions
+             SET is_active = 0,
+                 approval_status = CASE WHEN approval_status = 'approved' THEN 'superseded' ELSE approval_status END
+             WHERE is_active = 1`
+          )
+          .run()
+          .catch(() => {});
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO prompt_versions (
+               id, version_number, master_prompt, seo_instructions, clinical_safety_notes,
+               style_guidelines, target_audience, language, change_summary, editor_name,
+               approval_status, is_active, proposed_by_ai, approved_at
+             ) SELECT
+               'prompt-master-v3',
+               COALESCE((SELECT MAX(version_number) FROM prompt_versions), 0) + 1,
+               ?, ?, ?, ?, ?, 'fa-IR', ?, 'Dentalfy System', 'approved', 1, 0, datetime('now')
+             WHERE NOT EXISTS (SELECT 1 FROM prompt_versions WHERE is_active = 1)`
+          )
+          .bind(
+            [
+              "شما تحریریه علمی ارشد آکادمی دندانپزشکی دنتالفای (Dentalfy) هستید و برای دندانپزشکان عمومی، رزیدنت‌ها و دانشجویان سال‌های بالینی به زبان فارسی می‌نویسید.",
+              "لحن و سبک نگارش: متخصص به همکار؛ علمی، روان، شفاف، عمیق و کاملاً کاربردی به زبان فارسی معیار و ساختار راست‌به‌چپ (RTL). از جملات کلیشه‌ای و مقدمه‌چینی‌های تکراری مطلقاً پرهیز کنید. اصطلاحات تخصصی کلیدی را در نخستین اشاره به‌طور کوتاه تعریف کرده و معادل انگلیسی دقیق را در پرانتز بیاورید.",
+              "دقت املایی و واژگانی فارسی دندانپزشکی: همواره از املای معیار فارسی دندانپزشکی استفاده کنید (مانند «کشیدن دندان (اکسترکشن)»، «پری‌اپیکال (Periapical)»، «آماده‌سازی کانال (پرپریشن)»، «تیپینگ (Tipping)»، «تورک (Torque)»، «باکولینگوال (Buccolingual)»، «آلوئولار (Alveolar)»، «اندودنتیکس»، «پریودنتیکس»، «اکلوژن») و از آوانگاری‌های مخدوش خودداری کنید.",
+              "ساختار جامع بالینی: مقاله عمیق باید دست‌کم ۱۲ بخش H2 هدفمند، زیربخش‌های تحلیلی H3، حداقل ۳ جدول html مقایسه‌ای یا ماتریس تصمیم‌گیری، سناریوی بالینی فرضی (آموزشی) با برچسب صریح، خطاهای رایج و پیشگیری، نکات عملی صندلی، پرسش‌های متداول بالینی، خودآزمایی و فهرست منابع تاییدشده داشته باشد و به طول و عمق کامل هدف دست یابد.",
+              "صداقت علمی و پرهیز از جعل: هرگز مطالعه، نویسنده، دوز دارو، درصد یا آمار ساختگی تولید نکنید. هر جا منابع پژوهش جزئیات عددی یا مقایسه مستقیم ندارند، صریحاً محدودیت شواهد را بیان کنید.",
+            ].join("\n\n"),
+            "تولید عنوان سئوی حداکثر ۶۵ کاراکتر، متا دیسکریپشن ۱۴۵ کاراکتری شفاف، اسلاگ استاندارد انگلیسی kebab-case، ساختار سلسله‌مراتبی H2/H3، و کلمات کلیدی طبیعی.",
+            "محتوا صرفاً جنبه آموزش علمی دارد و جایگزین تشخیص، معاینه بالینی یا طرح درمان اختصاصی توسط دندانپزشک نیست. در موضوعات پرریسک (دوز دارو، جراحی، ایمپلنت، آنتی‌بیوتیک، اطفال، اورژانس) هشدار بازبینی تخصصی و بیان محدودیت شواهد الزامی است.",
+            "شروع با قلاب بالینی و نکات کلیدی، تقسیم بخش‌های H2 به زیربخش‌های H3 تحلیلی، املای معیار دندانپزشکی فارسی، جداول html ساختاریافته، چک‌لیست اجرایی، خطاهای رایج، سناریوی بالینی فرضی برچسب‌خورده، پرسش‌های متداول عمیق و آزمون خودارزیابی.",
+            "دانشجویان دندانپزشکی، رزیدنت‌ها و دندانپزشکان عمومی و متخصص",
+            "نسخه ۳ (ارتقای خودکار Runtime): ساختار مرجع جامع ۱۲+ بخشی، واژگان استاندارد و حذف کامل جمله محدودکننده طول"
+          )
+          .run()
+          .catch(() => {});
+        await db
+          .prepare(
+            `UPDATE prompt_versions
+             SET is_active = 1, approval_status = 'approved'
+             WHERE id = 'prompt-master-v3'
+               AND NOT EXISTS (SELECT 1 FROM prompt_versions WHERE is_active = 1)`
+          )
+          .run()
+          .catch(() => {});
+      }
+    } catch {}
+  })();
+
+  if (typeof db === "object" && db !== null) {
+    RUNTIME_SCHEMA_READY_CACHE.set(db, run);
+  }
+  return run;
 }
 
 /**

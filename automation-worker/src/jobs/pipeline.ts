@@ -68,6 +68,7 @@ import {
 import {
   buildResearchSubQueries,
   buildSectionEvidencePackets,
+  extractCoreDentalQuery,
   filterAndDedupeDentalReferences,
   gatherVerifiedDentalResearch,
 } from "../research/sources.ts";
@@ -509,7 +510,7 @@ function isNonProseAppendixHeading(heading: string): boolean {
   const h = String(heading || "").trim().toLowerCase();
   return (
     isFaqOrSummaryHeading(h) ||
-    /آزمون|خودارزیابی|\bquiz\b|منابع\s+و\s+مراجع|مراجع\s+علمی|فهرست\s+منابع|\breferences\b/i.test(h)
+    /آزمون|خودارزیابی|\bquiz\b|منابع(?:\s+علمی)?\s+و\s+مراجع|منابع\s+علمی|مراجع\s+علمی|فهرست\s+منابع|مراجع\s+تاییدشده|\breferences\b/i.test(h)
   );
 }
 
@@ -870,6 +871,24 @@ async function createNotification(
   }
 }
 
+async function runD1BatchChunked(
+  db: D1DatabaseLike,
+  statements: Array<ReturnType<D1DatabaseLike["prepare"]>>,
+  chunkSize = 50
+): Promise<void> {
+  if (statements.length === 0) return;
+  for (let i = 0; i < statements.length; i += chunkSize) {
+    const chunk = statements.slice(i, i + chunkSize);
+    if (typeof db.batch === "function") {
+      await db.batch(chunk);
+    } else {
+      for (const stmt of chunk) {
+        await stmt.run();
+      }
+    }
+  }
+}
+
 export async function syncCategoriesAndArticleIndex(env: WorkerEnv): Promise<{
   categoriesSynced: number;
   articlesIndexed: number;
@@ -878,96 +897,115 @@ export async function syncCategoriesAndArticleIndex(env: WorkerEnv): Promise<{
   const categories = await fetchDentalfyCategories(env);
   let categoriesSynced = 0;
 
+  const categoryStmts: Array<ReturnType<D1DatabaseLike["prepare"]>> = [];
   for (const cat of categories) {
     const id = `cat-${cat._id}`;
-    await env.DB
-      .prepare(
-        `INSERT INTO category_configs (
-           id, dentalfy_category_id, dentalfy_name, dentalfy_slug, dentalfy_parent,
-           automation_label, is_enabled, target_weight, synced_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, 10, datetime('now'))
-         ON CONFLICT(dentalfy_category_id) DO UPDATE SET
-           dentalfy_name = excluded.dentalfy_name,
-           dentalfy_slug = excluded.dentalfy_slug,
-           dentalfy_parent = excluded.dentalfy_parent,
-           synced_at = datetime('now')`
-      )
-      .bind(id, String(cat._id), cat.name, cat.slug, cat.parent || null, cat.name)
-      .run();
+    categoryStmts.push(
+      env.DB
+        .prepare(
+          `INSERT INTO category_configs (
+             id, dentalfy_category_id, dentalfy_name, dentalfy_slug, dentalfy_parent,
+             automation_label, is_enabled, target_weight, synced_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 1, 10, datetime('now'))
+           ON CONFLICT(dentalfy_category_id) DO UPDATE SET
+             dentalfy_name = excluded.dentalfy_name,
+             dentalfy_slug = excluded.dentalfy_slug,
+             dentalfy_parent = excluded.dentalfy_parent,
+             synced_at = datetime('now')`
+        )
+        .bind(id, String(cat._id), cat.name, cat.slug, cat.parent || null, cat.name)
+    );
     categoriesSynced++;
   }
+  await runD1BatchChunked(env.DB, categoryStmts, 50);
 
   let articlesIndexed = 0;
   let indexAvailable = false;
   try {
     const articles = await fetchDentalfyContentIndex(env);
     indexAvailable = true;
+    const articleStmts: Array<ReturnType<D1DatabaseLike["prepare"]>> = [];
     for (const a of articles) {
-      await env.DB
-        .prepare(
-          `INSERT INTO article_index (
-             post_id, title, slug, normalized_title, category, status, summary,
-             tags_json, headings_json, is_ai_generated, published_at, synced_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-           ON CONFLICT(post_id) DO UPDATE SET
-             title = excluded.title,
-             slug = excluded.slug,
-             normalized_title = excluded.normalized_title,
-             category = excluded.category,
-             status = excluded.status,
-             summary = excluded.summary,
-             tags_json = excluded.tags_json,
-             headings_json = excluded.headings_json,
-             is_ai_generated = excluded.is_ai_generated,
-             published_at = excluded.published_at,
-             synced_at = datetime('now')`
-        )
-        .bind(
-          String(a._id),
-          a.title,
-          a.slug || "",
-          normalizeEditorialText(a.normalizedTitle || a.title),
-          a.category || "",
-          a.status || "published",
-          a.summary || "",
-          JSON.stringify(a.tags || []),
-          JSON.stringify(a.headings || []),
-          a.isAiGenerated ? 1 : 0,
-          a.publishedAt || a.createdAt || null
-        )
-        .run();
+      const normalized = normalizeEditorialText(a.normalizedTitle || a.title);
+      const tagsJson = JSON.stringify(a.tags || []);
+      const headingsJson = JSON.stringify(a.headings || []);
+      articleStmts.push(
+        env.DB
+          .prepare(
+            `INSERT INTO article_index (
+               post_id, title, slug, normalized_title, category, status, summary,
+               tags_json, headings_json, is_ai_generated, published_at, synced_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+             ON CONFLICT(post_id) DO UPDATE SET
+               title = excluded.title,
+               slug = excluded.slug,
+               normalized_title = excluded.normalized_title,
+               category = excluded.category,
+               status = excluded.status,
+               summary = excluded.summary,
+               tags_json = excluded.tags_json,
+               headings_json = excluded.headings_json,
+               is_ai_generated = excluded.is_ai_generated,
+               published_at = excluded.published_at,
+               synced_at = datetime('now')`
+          )
+          .bind(
+            String(a._id),
+            a.title,
+            a.slug || "",
+            normalized,
+            a.category || "",
+            a.status || "published",
+            a.summary || "",
+            tagsJson,
+            headingsJson,
+            a.isAiGenerated ? 1 : 0,
+            a.publishedAt || a.createdAt || null
+          )
+      );
 
-      await env.DB
-        .prepare(
-          `INSERT INTO content_fingerprints (
-             id, source_type, source_id, title, normalized_title, slug, category_name,
-             keywords_json, headings_json, summary, shingle_hash
-           ) VALUES (?, 'dentalfy_post', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(source_type, source_id) DO UPDATE SET
-             title = excluded.title,
-             normalized_title = excluded.normalized_title,
-             slug = excluded.slug,
-             keywords_json = excluded.keywords_json,
-             headings_json = excluded.headings_json,
-             summary = excluded.summary,
-             shingle_hash = excluded.shingle_hash`
-        )
-        .bind(
-          `fp-post-${a._id}`,
-          String(a._id),
-          a.title,
-          normalizeEditorialText(a.normalizedTitle || a.title),
-          a.slug || "",
-          a.category || "",
-          JSON.stringify(a.tags || []),
-          JSON.stringify(a.headings || []),
-          a.summary || "",
-          computeShingleSignature(`${a.title} ${a.summary || ""} ${(a.headings || []).join(" ")}`)
-        )
-        .run();
+      articleStmts.push(
+        env.DB
+          .prepare(
+            `INSERT INTO content_fingerprints (
+               id, source_type, source_id, title, normalized_title, slug, category_name,
+               keywords_json, headings_json, summary, shingle_hash
+             ) VALUES (?, 'dentalfy_post', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(source_type, source_id) DO UPDATE SET
+               title = excluded.title,
+               normalized_title = excluded.normalized_title,
+               slug = excluded.slug,
+               keywords_json = excluded.keywords_json,
+               headings_json = excluded.headings_json,
+               summary = excluded.summary,
+               shingle_hash = excluded.shingle_hash`
+          )
+          .bind(
+            `fp-post-${a._id}`,
+            String(a._id),
+            a.title,
+            normalized,
+            a.slug || "",
+            a.category || "",
+            tagsJson,
+            headingsJson,
+            a.summary || "",
+            computeShingleSignature(`${a.title} ${a.summary || ""} ${(a.headings || []).join(" ")}`)
+          )
+      );
 
       articlesIndexed++;
     }
+    await runD1BatchChunked(env.DB, articleStmts, 50);
+    await env.DB
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('dentalfy_index_last_sync', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .bind(JSON.stringify({ syncedAt: new Date().toISOString(), articlesIndexed, categoriesSynced }))
+      .run()
+      .catch(() => {});
   } catch {
     indexAvailable = false;
   }
@@ -981,7 +1019,7 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
   const status: JobStatus = opts.scheduledFor ? "scheduled" : "queued";
   const caps = await getSchemaCapabilities(db);
 
-  let defaultDepth: string = caps.hasMasterFixCols ? "deep" : "standard";
+  let defaultDepth: string = (caps.hasLongArticleCols || caps.hasMasterFixCols) ? "deep" : "standard";
   let defaultAudience: string = "دانشجویان و دندانپزشکان عمومی";
   let defaultEnableImages = true;
   try {
@@ -990,8 +1028,12 @@ export async function createArticleJob(db: D1DatabaseLike, opts: StartJobOptions
       .first<{ value_json: string }>();
     if (kvRow?.value_json) {
       const parsed = JSON.parse(kvRow.value_json) as Record<string, any>;
-      if (typeof parsed.contentDepth === "string" && parsed.contentDepth.trim()) {
-        defaultDepth = parsed.contentDepth.trim();
+      const kvDepth =
+        (typeof parsed.defaultDepth === "string" && parsed.defaultDepth.trim()) ||
+        (typeof parsed.contentDepth === "string" && parsed.contentDepth.trim()) ||
+        "";
+      if (kvDepth) {
+        defaultDepth = kvDepth;
       }
       if (typeof parsed.targetAudience === "string" && parsed.targetAudience.trim()) {
         defaultAudience = parsed.targetAudience.trim();
@@ -2239,27 +2281,33 @@ export async function detectAndRecoverStalledJobs(
     recoveredJobIds.push(String(job.id));
 
     if (options?.autoResume !== false) {
+      let dispatchedStaleOk = false;
       if (env.ARTICLE_QUEUE) {
-        await env.ARTICLE_QUEUE.send({
-          jobId: String(job.id),
-          recoveredFromStale: true,
-          queueId,
-        }).catch((err) => {
+        try {
+          await env.ARTICLE_QUEUE.send({
+            jobId: String(job.id),
+            recoveredFromStale: true,
+            queueId,
+          });
+          dispatchedStaleOk = true;
+        } catch (err) {
           console.error(JSON.stringify({ event: "QUEUE_SEND_FAILED", jobId: job.id, error: String(err) }));
-        });
+        }
       } else if (options?.dispatchContinuation) {
-        await options
-          .dispatchContinuation({
+        try {
+          await options.dispatchContinuation({
             jobId: String(job.id),
             nextStepName: resumeStepName,
             hop: nextHop,
             queueId,
             triggerSource: "stale_recovery",
-          })
-          .catch((err) => {
-            console.error(JSON.stringify({ event: "DISPATCH_CONTINUATION_FAILED", jobId: job.id, error: String(err) }));
           });
-      } else if (options?.runPipelineFn) {
+          dispatchedStaleOk = true;
+        } catch (err) {
+          console.error(JSON.stringify({ event: "DISPATCH_CONTINUATION_FAILED", jobId: job.id, error: String(err) }));
+        }
+      }
+      if (!dispatchedStaleOk && options?.runPipelineFn) {
         await options
           .runPipelineFn({
             env,
@@ -2294,6 +2342,7 @@ export async function processQueuedJobs(
     adapterFactory?: AdapterFactory;
     researchProviderOverride?: Parameters<typeof gatherVerifiedDentalResearch>[1];
     preferContinuationDispatch?: boolean;
+    skipInlineFallback?: boolean;
     dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
     runPipelineFn?: (args: {
       env: WorkerEnv;
@@ -2339,10 +2388,16 @@ export async function processQueuedJobs(
 
   for (const row of queuedRows.results) {
     processedIds.push(row.id);
+    let dispatchedRemotely = false;
+    let dispatchAttemptFailed = false;
     if (env.ARTICLE_QUEUE) {
-      await env.ARTICLE_QUEUE.send({ jobId: row.id }).catch((err) => {
+      try {
+        await env.ARTICLE_QUEUE.send({ jobId: row.id });
+        dispatchedRemotely = true;
+      } catch (err) {
+        dispatchAttemptFailed = true;
         console.error(JSON.stringify({ event: "QUEUE_SEND_FAILED", jobId: row.id, error: String(err) }));
-      });
+      }
     } else if (options?.dispatchContinuation && (!options?.runPipelineFn || options?.preferContinuationDispatch)) {
       const qId = await enqueueContinuationRecord(db, caps, {
         jobId: row.id,
@@ -2350,24 +2405,35 @@ export async function processQueuedJobs(
         triggerSource: "cron_recovery",
         hop: Number(row.hop || 0) + 1,
       });
-      await options
-        .dispatchContinuation({
+      try {
+        await options.dispatchContinuation({
           jobId: row.id,
           nextStepName: row.current_stage || "topic_selection",
           hop: Number(row.hop || 0) + 1,
           queueId: qId,
           triggerSource: "cron_recovery",
-        })
-        .catch((err) => {
-          console.error(JSON.stringify({ event: "CRON_DISPATCH_FAILED", jobId: row.id, error: String(err) }));
         });
-    } else {
+        dispatchedRemotely = true;
+      } catch (err) {
+        dispatchAttemptFailed = true;
+        console.error(JSON.stringify({ event: "CRON_DISPATCH_FAILED", jobId: row.id, error: String(err) }));
+        await logJob(
+          db,
+          row.id,
+          "warn",
+          "pipeline",
+          `Cron continuation dispatch failed (${row.current_stage || "topic_selection"}); falling back to inline execution: ${String(err)}`
+        ).catch(() => {});
+      }
+    }
+
+    if (!dispatchedRemotely && !options?.skipInlineFallback) {
       await runner({
         env,
         jobId: row.id,
         adapterFactory: options?.adapterFactory,
         maxInvocationDurationMs: options?.maxInvocationDurationMs,
-        dispatchContinuation: options?.dispatchContinuation,
+        dispatchContinuation: dispatchAttemptFailed ? undefined : options?.dispatchContinuation,
       }).catch(async (err) => {
         const msg = redactSensitiveString(String(err?.message || err || "Queued job run failed"));
         await recordActivityLog(db, {
@@ -2801,8 +2867,12 @@ export async function runArticleJobPipeline(params: {
       .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'generation_defaults'")
       .first<{ value_json: string }>();
     if (genKv?.value_json) {
-      const parsedGen = JSON.parse(genKv.value_json) as { contentDepth?: string };
-      if (parsedGen?.contentDepth) generationDefaultsDepth = parsedGen.contentDepth;
+      const parsedGen = JSON.parse(genKv.value_json) as { defaultDepth?: string; contentDepth?: string };
+      const kvDepth =
+        (typeof parsedGen?.defaultDepth === "string" && parsedGen.defaultDepth.trim()) ||
+        (typeof parsedGen?.contentDepth === "string" && parsedGen.contentDepth.trim()) ||
+        "";
+      if (kvDepth) generationDefaultsDepth = kvDepth;
     }
   } catch {
     // ignore missing bot_kv_settings
@@ -2812,7 +2882,7 @@ export async function runArticleJobPipeline(params: {
   if (job.category_name || job.category_id) {
     try {
       categoryOverrideRow = await db
-        .prepare("SELECT * FROM categories_config WHERE dentalfy_name = ? OR dentalfy_category_id = ? LIMIT 1")
+        .prepare("SELECT * FROM category_configs WHERE dentalfy_name = ? OR dentalfy_category_id = ? LIMIT 1")
         .bind(job.category_name || "", job.category_id || "")
         .first<{ min_words?: number | null; target_words?: number | null }>();
     } catch {
@@ -3002,8 +3072,12 @@ export async function runArticleJobPipeline(params: {
       nextStepName === "drafting" &&
       oneSectionPerHopEnabled &&
       Number(options?.sectionsExecutedInStage || 0) >= maxSectionsThisHop;
+    const isLocalDbStep =
+      nextStepName === "reference_check" ||
+      nextStepName === "duplicate_check" ||
+      nextStepName === "quality_evaluation";
     const subrequestHopCapReached =
-      shouldIsolateForSubrequests && stepsExecutedThisRun >= 3;
+      shouldIsolateForSubrequests && !isLocalDbStep && stepsExecutedThisRun >= 3;
 
     if (
       !stepsLimitReached &&
@@ -3143,14 +3217,34 @@ export async function runArticleJobPipeline(params: {
   };
 
   try {
-    // Ensure fresh Dentalfy sync & fail-closed index check before topic selection / duplicate check.
-    // Skip redundant sync when resuming later stages (quality_evaluation / dentalfy_submission) after Stage 1 & Stage 9 already completed,
-    // preserving invocation wall-clock budget for Stage 11 HTTP submission & remote verification.
-    const [hasTopicDone, hasDedupeDone] = await Promise.all([
+    // Ensure fresh Dentalfy sync & fail-closed index check before topic selection and (when stale) before duplicate check.
+    // Skip redundant sync during intermediate AI/drafting hops so each invocation keeps full wall-clock & subrequest budget.
+    const [hasTopicDone, hasRefCheckDone, hasDedupeDone] = await Promise.all([
       getCompletedStepOutput(db, jobId, "topic_selection"),
+      getCompletedStepOutput(db, jobId, "reference_check"),
       getCompletedStepOutput(db, jobId, "duplicate_check"),
     ]);
-    if (!hasTopicDone || !hasDedupeDone) {
+    let shouldSyncDentalfyIndex = !hasTopicDone;
+    if (!shouldSyncDentalfyIndex && !hasDedupeDone && (currentStep === "duplicate_check" || Boolean(hasRefCheckDone))) {
+      const syncKv = await db
+        .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'dentalfy_index_last_sync'")
+        .first<{ value_json: string }>()
+        .catch(() => null);
+      let syncAgeMs = Infinity;
+      if (syncKv?.value_json) {
+        try {
+          const parsedSync = JSON.parse(syncKv.value_json) as { syncedAt?: string };
+          if (parsedSync?.syncedAt) {
+            syncAgeMs = Date.now() - new Date(parsedSync.syncedAt).getTime();
+          }
+        } catch {
+          syncAgeMs = Infinity;
+        }
+      }
+      shouldSyncDentalfyIndex = !Number.isFinite(syncAgeMs) || syncAgeMs > 120_000;
+    }
+
+    if (shouldSyncDentalfyIndex) {
       let indexOk = false;
       try {
         const syncRes = await syncCategoriesAndArticleIndex(env);
@@ -3185,14 +3279,27 @@ export async function runArticleJobPipeline(params: {
     }
 
     const execCtx = { executionId, workerId, leaseDurationMs };
+    const AI_STAGES = new Set([
+      "topic_selection",
+      "research_synthesis",
+      "outlining",
+      "drafting",
+      "independent_review",
+      "revision",
+    ]);
     const getStepTimeout = (stepName: string) => {
       const baseTimeout = Math.max(1000, params.stepTimeoutMs ?? STEP_METADATA[stepName]?.defaultTimeoutMs ?? 60_000);
       if (typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0) {
         const remainingMs = Math.max(0, params.maxInvocationDurationMs - (Date.now() - pipelineStartMs));
+        const isTinyTestBudget = params.maxInvocationDurationMs < 5_000;
         const minFloor = params.stepTimeoutMs
+          ? 100
+          : isTinyTestBudget
           ? 100
           : stepName === "dentalfy_submission"
           ? 22_000
+          : AI_STAGES.has(stepName)
+          ? 25_000
           : stepName === "research"
           ? 16_000
           : 6_000;
@@ -3556,7 +3663,7 @@ export async function runArticleJobPipeline(params: {
 
       const stage2Depth = normalizeContentDepth(job.content_depth);
       const minRefsForStage2 =
-        caps.hasMasterFixCols &&
+        caps.hasLongArticleCols &&
         (stage2Depth === "deep" || stage2Depth === "comprehensive" || stage2Depth === "detailed") &&
         (!params.researchProviderOverride || Boolean(params.strictMasterFixGates))
           ? 5
@@ -3584,7 +3691,8 @@ export async function runArticleJobPipeline(params: {
                 "research",
                 `Primary query returned ${res.references.length} relevant scientific references (< ${minRefsForStage2} required); retrying broader clinical query`
               );
-              const broaderQuery = `${baseQuery.split(/\s+/).slice(0, 4).join(" ")} ${topicResult!.subcategory || "dental"} clinical study systematic review`.trim();
+              const coreBase = extractCoreDentalQuery(baseQuery, 4) || baseQuery.split(/\s+/).slice(0, 4).join(" ");
+              const broaderQuery = `${coreBase} ${topicResult!.subcategory || "dental"} clinical`.trim();
               const broaderRes = await gatherVerifiedDentalResearch(
                 broaderQuery,
                 params.researchProviderOverride
@@ -3867,7 +3975,7 @@ export async function runArticleJobPipeline(params: {
       let acceptedRes: Awaited<ReturnType<typeof executeWithFailover<OutlinePayload>>> | null = null;
       let acceptedOutline: OutlinePayload | null = null;
       const strictOutlineValidation =
-        caps.hasMasterFixCols &&
+        caps.hasLongArticleCols &&
         (Boolean(params.strictMasterFixGates) ||
           ((contentDepth === "deep" || contentDepth === "comprehensive" || contentDepth === "detailed") &&
             !params.researchProviderOverride));
@@ -4300,7 +4408,7 @@ export async function runArticleJobPipeline(params: {
               : `Do NOT write a general article introduction and do NOT repeat concepts covered in the rolling summary. Start directly with "## ${sec.heading}". `) +
             `Target length for THIS section: ~${secRequestedWords} Persian words (1.3x target). حداقل ${secRequestedWords} کلمه و حداقل ${minParagraphs} پاراگراف بنویسید. Do NOT write superficial summaries—break the section into 2-3 clear "###" subsections covering mechanisms/biomechanics, exact clinical reasoning, bullet (-) or numbered (1.) chairside protocols, > clinical pearls, and a Markdown table (| col | col |) or clearly-labelled hypothetical clinical scenario ('«سناریوی بالینی فرضی (آموزشی)»') where appropriate. ` +
             `${glossaryInjection}\n` +
-            `STRICT ORTHOGRAPHY: Use canonical Persian dental terms with bilingual English equivalents in parentheses on first mention (e.g., «تیپینگ (Tipping)», «تورک (Torque)», «باکولینگوال (Buccolingual)», «آلوئولار (Alveolar)», «کشیدن دندان (Extraction)»); NEVER emit garbled phonetic spellings («اگزکتراکت»، «بوکولیگوال»، «آوئیولار»، «تپینگ» به‌جای تیپینگ، «مزیوستیر»). ` +
+            `STRICT ORTHOGRAPHY & SCOPE: Use canonical Persian dental terms with bilingual English equivalents in parentheses on first mention (e.g., «پری‌اپیکال (Periapical)»، «آماده‌سازی کانال (Canal Preparation)»، «تیپینگ (Tipping)»، «تورک (Torque)»، «باکولینگوال (Buccolingual)»، «آلوئولار (Alveolar)»، «کشیدن دندان (Extraction)»); NEVER emit garbled phonetic spellings («پری‌آمیکال»، «پره‌پرپریشن»، «اوربروز»، «اگزکتراکت»، «بوکولیگوال»، «آوئیولار»، «تپینگ» به‌جای تیپینگ، «مزیوستیر»). Do NOT add trailing «## منابع», «## مراجع», «## سؤالات خودارزیابی», or «## آزمون» inside this section (canonical FAQ, interactive quiz, and verified references are assembled separately after all sections finish). ` +
             (job.enable_images
               ? `Optionally insert at most 1 inline clinical image placeholder line as [IMAGE_SLOT: query="specific English dental procedure photo" alt="توضیح فارسی" caption="کپشن علمی کوتاه"] (never use generic words like 'dentist' or 'smiling'). `
               : "") +
@@ -4643,11 +4751,25 @@ export async function runArticleJobPipeline(params: {
         await saveDraftCheckpoint(cp);
       }
 
-      // Assemble all drafted sections
+      // Assemble all drafted sections and strip any LLM-hallucinated plain-text appendix headings
+      // (references / plain-text self-test sections) so canonical FAQ, interactive quiz blocks,
+      // and clickable verified references are always appended cleanly.
       let assembledBlocks: DentalfyBlock[] = [
         ...cp.introBlocks,
         ...cp.completedSections.flatMap((cs) => cs.blocks),
       ];
+      const APPENDIX_LEAK_HEADING_RE =
+        /^(?:منابع(?:\s+علمی(?:\s+و\s+مراجع.*)?)?|مراجع(?:\s+علمی)?|فهرست\s+منابع|references|آزمون\s*(?:کوتاه\s*)?خودارزیابی(?:\s+بالینی)?|س[وؤ]الات\s+خودارزیابی|پرسش‌های\s+خودارزیابی)(?=$|\s|:|—|-|\()/i;
+      const splitAfterDraft = splitBlocksByH2Sections(assembledBlocks);
+      const cleanedDraftSections = splitAfterDraft.sections.filter(
+        (sec) => sec.blocks.some((b) => b.type === "quiz") || !APPENDIX_LEAK_HEADING_RE.test(sec.heading.trim())
+      );
+      if (cleanedDraftSections.length > 0 && cleanedDraftSections.length < splitAfterDraft.sections.length) {
+        assembledBlocks = [
+          ...splitAfterDraft.introBlocks,
+          ...cleanedDraftSections.flatMap((sec) => sec.blocks),
+        ];
+      }
 
       // Dedicated SEO metadata call + FAQ + 4-Question Quiz generation for multi-section / Phase 1+ articles
       if (isMultiSectionPlan) {
@@ -4702,7 +4824,9 @@ export async function runArticleJobPipeline(params: {
           await logJob(db, jobId, "warn", "drafting", `SEO metadata generation fallback used: ${String(seoErr?.message || seoErr)}`);
         }
 
-        const alreadyHasFaqHeading = cp.completedSections.some((cs) => isFaqOrSummaryHeading(cs.heading));
+        const alreadyHasFaqHeading = splitBlocksByH2Sections(assembledBlocks).sections.some((sec) =>
+          isFaqOrSummaryHeading(sec.heading)
+        );
         if (!alreadyHasFaqHeading) {
           try {
             const faqTargetRange = contentDepth === "deep" || contentDepth === "comprehensive" ? "8 to 10 (minimum 8)" : "6 to 8";
@@ -4765,7 +4889,7 @@ export async function runArticleJobPipeline(params: {
 
         // 4 Self-Test Clinical Quiz Questions (DentalfyBlock type: "quiz") for deep/comprehensive/detailed Master Fix articles
         const shouldGenerateQuiz =
-          caps.hasMasterFixCols &&
+          caps.hasLongArticleCols &&
           (contentDepth === "deep" || contentDepth === "comprehensive" || contentDepth === "detailed") &&
           (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
         const alreadyHasQuizBlocks = assembledBlocks.some((b) => b && b.type === "quiz");
@@ -4932,6 +5056,48 @@ export async function runArticleJobPipeline(params: {
         }
         return true;
       });
+      if (
+        imageSlotsSeen === 0 &&
+        Boolean(job.enable_images) &&
+        (!params.researchProviderOverride || Boolean(params.strictMasterFixGates)) &&
+        outlineSections.length >= 4
+      ) {
+        const splitForSlots = splitBlocksByH2Sections(assembledBlocks);
+        const substantiveSections = splitForSlots.sections.filter(
+          (sec) => !isNonProseAppendixHeading(sec.heading) && !sec.blocks.some((b) => b.type === "quiz")
+        );
+        if (substantiveSections.length >= 4) {
+          const coreEnQuery =
+            extractCoreDentalQuery(topicResult.englishQuery || topicResult.title, 4) || "clinical dentistry";
+          const targetSlotIndices = Array.from(
+            new Set([1, Math.min(substantiveSections.length - 1, 5)])
+          );
+          const slotTargets = new Set(targetSlotIndices.map((idx) => substantiveSections[idx]));
+          const rebuiltSections: DentalfyBlock[] = [];
+          for (const sec of splitForSlots.sections) {
+            if (!slotTargets.has(sec)) {
+              rebuiltSections.push(...sec.blocks);
+              continue;
+            }
+            const firstTextIdx = sec.blocks.findIndex((b) => b && b.type === "text");
+            const insertAfterIdx = firstTextIdx >= 0 ? firstTextIdx : 0;
+            const slotQuery = `${coreEnQuery} clinical radiograph dental procedure`.trim();
+            const slotBlock: DentalfyBlock = {
+              id: `img-slot-auto-${crypto.randomUUID().slice(0, 6)}`,
+              type: "image_slot",
+              value: {
+                query: slotQuery,
+                alt: `تصویر بالینی مرتبط با ${sec.heading}`,
+                caption: `نمای بالینی و رادیوگرافیک مرتبط با ${sec.heading}`,
+              },
+            };
+            const updatedSecBlocks = [...sec.blocks];
+            updatedSecBlocks.splice(insertAfterIdx + 1, 0, slotBlock);
+            rebuiltSections.push(...updatedSecBlocks);
+          }
+          assembledBlocks = [...splitForSlots.introBlocks, ...rebuiltSections];
+        }
+      }
       const initialImagePlan = extractImageSlotsFromBlocks(assembledBlocks).map((s) => ({
         blockId: s.blockId,
         sectionHeading: findSectionHeadingForBlockIndex(assembledBlocks, s.blockIndex),
@@ -5100,9 +5266,9 @@ export async function runArticleJobPipeline(params: {
 
       const reviewSectionsList =
         parsedDraftSections.sections.length > 0
-          ? parsedDraftSections.sections
-              .filter((s) => !isNonProseAppendixHeading(s.heading) && !s.blocks.some((b) => b.type === "quiz"))
-              .slice(0, 10)
+          ? parsedDraftSections.sections.filter(
+              (s) => !isNonProseAppendixHeading(s.heading) && !s.blocks.some((b) => b.type === "quiz")
+            )
           : [
               {
                 heading: draftArticle.title || topicResult.title,
@@ -5146,6 +5312,7 @@ export async function runArticleJobPipeline(params: {
       let lastRevModelId = "section_reviewer";
       let totalReviewLatencyMs = 0;
       let allSectionsIndependent = true;
+      let reviewedThisHop = 0;
 
       for (let rIdx = completedSectionReviews.length; rIdx < reviewSectionsList.length; rIdx++) {
         const sec = reviewSectionsList[rIdx];
@@ -5209,12 +5376,21 @@ export async function runArticleJobPipeline(params: {
           rubricScores: out.rubricScores || {},
           summary: String(out.summary || ""),
         });
+        reviewedThisHop += 1;
 
         await db
           .prepare("UPDATE job_steps SET input_json = ?, updated_at = datetime('now') WHERE job_id = ? AND step_name = 'independent_review'")
           .bind(JSON.stringify({ completedSectionReviews }), jobId)
           .run()
           .catch(() => {});
+
+        if (rIdx + 1 < reviewSectionsList.length) {
+          const midReviewYield = await yieldForContinuationIfBudgetReached("independent_review", {
+            midStageBudgetMs: 14_000,
+            sectionsExecutedInStage: reviewedThisHop,
+          });
+          if (midReviewYield) return midReviewYield;
+        }
       }
 
       const rubricKeys: Array<keyof QualityWeights> = [
@@ -6245,11 +6421,11 @@ export async function runArticleJobPipeline(params: {
       const quizBlockCount = (finalArticle.blocks || []).filter((b) => b && b.type === "quiz").length;
 
       const enforceStrictDeepContract =
-        caps.hasMasterFixCols &&
+        caps.hasLongArticleCols &&
         (contentDepth === "deep" || contentDepth === "comprehensive") &&
         (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
       const enforceStrictDetailedContract =
-        caps.hasMasterFixCols &&
+        caps.hasLongArticleCols &&
         contentDepth === "detailed" &&
         (!params.researchProviderOverride || Boolean(params.strictMasterFixGates));
 

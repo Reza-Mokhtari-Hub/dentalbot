@@ -387,7 +387,7 @@ export async function recoverWaitingJobs(
     autoResume: !params.skipInlineExecution || canDispatchIsolated,
     adapterFactory: params.adapterFactory,
     dispatchContinuation: params.dispatchContinuation,
-    runPipelineFn: canDispatchIsolated ? undefined : params.runPipelineFn,
+    runPipelineFn: params.skipInlineExecution ? undefined : params.runPipelineFn,
   }).catch((err) => {
     console.error(JSON.stringify({ event: "MAINTENANCE_STALLED_RECOVERY_ERROR", error: String(err) }));
     return {
@@ -405,10 +405,11 @@ export async function recoverWaitingJobs(
       : await processQueuedJobs(env, {
           now,
           limit: canDispatchIsolated ? 3 : 1,
-          maxInvocationDurationMs: 45_000,
+          maxInvocationDurationMs: 55_000,
           adapterFactory: params.adapterFactory,
           dispatchContinuation: params.dispatchContinuation,
           preferContinuationDispatch: params.preferContinuationDispatch ?? true,
+          skipInlineFallback: params.skipInlineExecution,
           runPipelineFn: params.runPipelineFn,
         }).catch((err) => {
           console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
@@ -536,22 +537,27 @@ export async function recoverWaitingJobs(
     waitingJobsResumed++;
     resumedJobIds.push(job.id);
 
+    let dispatchedWaiting = false;
     if (params.dispatchContinuation) {
-      await params
-        .dispatchContinuation({
+      try {
+        await params.dispatchContinuation({
           jobId: job.id,
           nextStepName: job.current_stage || "topic_selection",
           hop: 1,
           queueId: null,
           triggerSource: "waiting_recovery",
-        })
-        .catch(() => {});
-    } else if (!params.skipInlineExecution) {
+        });
+        dispatchedWaiting = true;
+      } catch {
+        dispatchedWaiting = false;
+      }
+    }
+    if (!dispatchedWaiting && !params.skipInlineExecution) {
       await params.runPipelineFn({
         env,
         jobId: job.id,
         adapterFactory: params.adapterFactory,
-        dispatchContinuation: params.dispatchContinuation,
+        dispatchContinuation: undefined,
       });
     }
   }

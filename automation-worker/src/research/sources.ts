@@ -354,16 +354,45 @@ export async function fetchEuropePmcFullTextExcerpt(
   }
 }
 
+const RESEARCH_QUERY_STOPWORDS = new Set([
+  "in", "of", "for", "the", "a", "an", "and", "or", "with", "on", "to", "from", "by", "during", "using",
+  "managing", "management", "treatment", "errors", "causes", "prevention", "diagnosis", "prognosis",
+  "review", "clinical", "study", "systematic", "approach", "protocol",
+]);
+
+export function extractCoreDentalQuery(rawQuery: string, maxTerms = 5): string {
+  const tokens = String(rawQuery || "")
+    .replace(/[^\w\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const meaningful = tokens.filter((t) => t.length > 2 && !RESEARCH_QUERY_STOPWORDS.has(t.toLowerCase()));
+  const chosen = (meaningful.length >= 2 ? meaningful : tokens).slice(0, maxTerms);
+  return chosen.join(" ");
+}
+
 export async function searchPubMed(
   query: string,
   limit = 6,
   options?: { fetchFn?: typeof fetch }
 ): Promise<VerifiedReference[]> {
   const fetchFn = options?.fetchFn || fetch;
-  const term = encodeURIComponent(`${query} AND (dentistry[MeSH Terms] OR dental[Title/Abstract])`);
-  const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${term}&retmax=${limit}&sort=relevance&retmode=json`;
-  const searchData = await fetchJsonWithTimeout(searchUrl, 12000, fetchFn);
-  const ids: string[] = searchData?.esearchresult?.idlist || [];
+  const runPubMedEsearch = async (rawTerm: string): Promise<string[]> => {
+    const encoded = encodeURIComponent(rawTerm);
+    const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encoded}&retmax=${limit}&sort=relevance&retmode=json`;
+    const searchData = await fetchJsonWithTimeout(searchUrl, 12000, fetchFn);
+    return Array.isArray(searchData?.esearchresult?.idlist) ? searchData.esearchresult.idlist : [];
+  };
+
+  let ids: string[] = await runPubMedEsearch(`${query} AND (dentistry[MeSH Terms] OR dental[Title/Abstract])`);
+  if (ids.length === 0) {
+    const core = extractCoreDentalQuery(query, 4);
+    if (core && core.toLowerCase() !== query.trim().toLowerCase()) {
+      ids = await runPubMedEsearch(
+        `${core} AND (dentistry[MeSH Terms] OR dental[Title/Abstract] OR endodontic[Title/Abstract])`
+      );
+    }
+  }
   if (ids.length === 0) return [];
 
   const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${ids.join(",")}&retmode=json`;
@@ -608,9 +637,10 @@ export function buildResearchSubQueries(baseQuery: string, extraSubQueries?: str
       if (trimmed) candidates.push(trimmed);
     }
   } else if (cleanBase) {
+    const core = extractCoreDentalQuery(cleanBase, 4) || cleanBase;
     candidates.push(
-      `${cleanBase} clinical protocol technique outcomes`,
-      `${cleanBase} complications failure systematic review`
+      `${core} clinical protocol accuracy outcomes`,
+      `${core} complications failure diagnosis`
     );
   }
   const seen = new Set<string>();
@@ -782,10 +812,33 @@ export async function gatherVerifiedDentalResearch(
     });
   }
 
-  const { references: relevantUniqueRefs, filteredOutCount } = filterAndDedupeDentalReferences(
+  let { references: relevantUniqueRefs, filteredOutCount } = filterAndDedupeDentalReferences(
     combined,
     [englishResearchQuery, ...queriesToRun].join(" ")
   );
+
+  // If live multi-provider search still yields < 5 references, broaden once using core clinical terms
+  if (!hasCustomOverrides && relevantUniqueRefs.length < 5) {
+    const coreFallback = extractCoreDentalQuery(englishResearchQuery, 3);
+    if (coreFallback && coreFallback.toLowerCase() !== englishResearchQuery.trim().toLowerCase()) {
+      const fallbackTasks: Array<{ name: string; run: Promise<VerifiedReference[]> }> = [
+        { name: "PubMed", run: pm(coreFallback, 8) },
+        { name: "Europe PMC", run: epmc(coreFallback, 8) },
+      ];
+      const fallbackSettled = await Promise.allSettled(fallbackTasks.map((t) => t.run));
+      fallbackSettled.forEach((res) => {
+        if (res.status === "fulfilled") {
+          combined.push(...res.value);
+        }
+      });
+      const reFiltered = filterAndDedupeDentalReferences(
+        combined,
+        [englishResearchQuery, coreFallback, ...queriesToRun].join(" ")
+      );
+      relevantUniqueRefs = reFiltered.references;
+      filteredOutCount = reFiltered.filteredOutCount;
+    }
+  }
 
   const maxRefs = Math.max(4, Math.min(16, options?.maxReferences ?? MAX_RESEARCH_REFERENCES));
   const ranked = relevantUniqueRefs

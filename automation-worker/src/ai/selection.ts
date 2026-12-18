@@ -50,6 +50,7 @@ export interface ScoredModelCandidate {
   preferenceAssignedBy?: "auto" | "manual" | null;
   lengthObedienceRatio?: number | null;
   glossaryAccuracy?: number | null;
+  persianPassed?: boolean | null;
   isUnbenchmarked?: boolean;
   source: "route_chain" | "auto_discovered";
 }
@@ -108,6 +109,19 @@ const LONG_OUTPUT_GATED_TASKS = new Set<CanonicalTaskType>([
   "article_outline",
 ]);
 
+const PERSIAN_QUALITY_GATED_TASKS = new Set<CanonicalTaskType>([
+  "article_drafting",
+  "article_expansion",
+  "article_rewriting",
+  "article_outline",
+  "medical_accuracy_review",
+  "content_review",
+  "fact_checking",
+  "persian_language_review",
+  "faq_generation",
+  "research_synthesis",
+]);
+
 function computeMeasuredQualityScore(
   bm: ModelBenchmarkRecord | undefined,
   compatQualityScore: unknown
@@ -130,11 +144,14 @@ function computeMeasuredQualityScore(
   const persianRatio = Math.min(1, Math.max(0, bm.persianRatio ?? 0.5));
   const glossaryAcc = Math.min(1, Math.max(0, bm.glossaryAccuracy ?? (bm.persianPassed ? 0.9 : 0.6)));
   const jsonBonus = bm.longOutputJsonValid ? 10 : 0;
-  const measured = Math.round(Math.max(10, Math.min(100, lenRatio * 40 + persianRatio * 30 + glossaryAcc * 20 + jsonBonus)));
+  const persianFailPenalty = bm.persianPassed === false ? 30 : 0;
+  const measured = Math.round(
+    Math.max(10, Math.min(100, lenRatio * 40 + persianRatio * 30 + glossaryAcc * 20 + jsonBonus - persianFailPenalty))
+  );
   return {
     qualityScore:
       Number.isFinite(explicitCompat) && explicitCompat > 0
-        ? Math.round((measured * 0.65 + explicitCompat * 0.35))
+        ? Math.round(measured * 0.65 + explicitCompat * 0.35)
         : measured,
     isUnbenchmarked: false,
   };
@@ -818,6 +835,10 @@ export async function selectModelCandidatesForTask(
       preferenceBonus += 12;
     }
 
+    if (PERSIAN_QUALITY_GATED_TASKS.has(spec.canonicalKey) && hasMeasuredBm && bm && bm.persianPassed === false) {
+      preferenceBonus -= 28;
+    }
+
     totalScore = Number((totalScore + preferenceBonus).toFixed(2));
 
     candidates.push({
@@ -862,6 +883,7 @@ export async function selectModelCandidatesForTask(
       preferenceAssignedBy: pref ? (pref.assigned_by === "manual" ? "manual" : "auto") : null,
       lengthObedienceRatio: measuredLengthRatio,
       glossaryAccuracy: hasMeasuredBm && bm ? bm.glossaryAccuracy : null,
+      persianPassed: hasMeasuredBm && bm ? bm.persianPassed : null,
       isUnbenchmarked,
       source: entry.source,
     });
@@ -909,10 +931,30 @@ export async function selectModelCandidatesForTask(
     return a.modelId.localeCompare(b.modelId);
   });
 
-  // Enforce < 0.80 measured length_obedience_ratio block on fallback slots (index >= 1)
+  // Enforce < 0.80 measured length_obedience_ratio and failed Persian benchmark blocks on fallback slots (index >= 1)
   const finalCandidates: ScoredModelCandidate[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i];
+    if (
+      i >= 1 &&
+      PERSIAN_QUALITY_GATED_TASKS.has(spec.canonicalKey) &&
+      c.isUnbenchmarked === false &&
+      c.persianPassed === false
+    ) {
+      rejectedCandidates.push({
+        providerId: c.providerId,
+        providerName: c.providerName,
+        modelId: c.modelId,
+        reasonCode: "BENCHMARK_PERSIAN_FAILED",
+        reasonDetail: "مدل در بنچمارک نگارش و واژگان فارسی بالینی رد شده و برای جایگاه پشتیبان مسدود است",
+        nextRetryAt: null,
+        rejectionScope: "task",
+        isPermanent: false,
+        preferenceMode: c.preferenceMode || null,
+        preferenceRank: c.preferenceRank || null,
+      });
+      continue;
+    }
     if (
       i >= 1 &&
       LONG_OUTPUT_GATED_TASKS.has(spec.canonicalKey) &&

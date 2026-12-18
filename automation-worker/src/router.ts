@@ -192,13 +192,55 @@ function isPersistableWorkerOrigin(rawOrigin: string): boolean {
   }
 }
 
+const CONTINUATION_LOOPBACK_BLOCK_TTL_MS = 6 * 3600_000;
+
+async function isContinuationLoopbackBlocked(db: WorkerEnv["DB"], origin: string): Promise<boolean> {
+  if (!origin || !isPersistableWorkerOrigin(origin)) return false;
+  try {
+    const row = await db
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'continuation_loopback_blocked'")
+      .first<{ value_json: string }>();
+    if (!row?.value_json) return false;
+    const parsed = JSON.parse(row.value_json) as { origin?: string; expiresAt?: string };
+    if (!parsed?.origin || parsed.origin !== origin) return false;
+    if (parsed.expiresAt && new Date(parsed.expiresAt).getTime() <= Date.now()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function recordContinuationLoopbackBlocked(db: WorkerEnv["DB"], origin: string): Promise<void> {
+  if (!origin || !isPersistableWorkerOrigin(origin)) return;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + CONTINUATION_LOOPBACK_BLOCK_TTL_MS).toISOString();
+  await db
+    .prepare(
+      `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+       VALUES ('continuation_loopback_blocked', ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+    )
+    .bind(JSON.stringify({ origin, blockedAt: now.toISOString(), expiresAt, code: 1042 }))
+    .run()
+    .catch(() => {});
+}
+
+async function clearContinuationLoopbackBlocked(db: WorkerEnv["DB"]): Promise<void> {
+  await db
+    .prepare("DELETE FROM bot_kv_settings WHERE key = 'continuation_loopback_blocked'")
+    .run()
+    .catch(() => {});
+}
+
 function createContinuationDispatcher(
   db: WorkerEnv["DB"],
   origin: string,
-  fetchFn?: typeof fetch
+  fetchFn?: typeof fetch,
+  dispatcherOptions?: { trackLoopbackBlock?: boolean }
 ): (req: ContinuationDispatchRequest) => Promise<void> {
   const safeFetch = fetchFn || globalThis.fetch.bind(globalThis);
   const safeOrigin = origin && origin !== "null" ? origin.replace(/\/+$/, "") : "http://localhost";
+  const trackLoopbackBlock = dispatcherOptions?.trackLoopbackBlock !== false;
   return async (req: ContinuationDispatchRequest): Promise<void> => {
     const rawToken = `${crypto.randomUUID()}-${crypto.randomUUID()}`;
     const tokenHash = await sha256Hex(`cont:${rawToken}`);
@@ -225,7 +267,14 @@ function createContinuationDispatcher(
 
     if (!dispatchRes.ok) {
       const errTxt = await dispatchRes.text().catch(() => "");
+      if (trackLoopbackBlock && dispatchRes.status === 404 && errTxt.includes("1042")) {
+        await recordContinuationLoopbackBlocked(db, safeOrigin);
+      }
       throw new Error(`Continuation endpoint returned HTTP ${dispatchRes.status}: ${errTxt.slice(0, 200)}`);
+    }
+
+    if (trackLoopbackBlock) {
+      await clearContinuationLoopbackBlocked(db);
     }
 
     const hasQ = await hasTable(db, "job_continuation_queue");
@@ -406,9 +455,18 @@ export async function handleWorkerRequest(
   const db = env.DB;
 
   const buildContinuationDispatcher = () => {
-    const fetchFn = options?.dispatchFetch || globalThis.fetch.bind(globalThis);
-    const origin = url.origin && url.origin !== "null" ? url.origin : "http://localhost";
-    return createContinuationDispatcher(db, origin, fetchFn);
+    const fetchFn =
+      options?.dispatchFetch ||
+      (env.SELF ? env.SELF.fetch.bind(env.SELF) : globalThis.fetch.bind(globalThis));
+    const origin = url.origin && url.origin !== "null" ? url.origin : "https://worker.internal";
+    return createContinuationDispatcher(db, origin, fetchFn, {
+      trackLoopbackBlock: !env.SELF,
+    });
+  };
+  const canUseSelfContinuation = async () => {
+    if (options?.dispatchFetch || env.SELF) return true;
+    if (!isPersistableWorkerOrigin(url.origin)) return false;
+    return !(await isContinuationLoopbackBlocked(db, url.origin));
   };
 
   // Internal authenticated stage-continuation endpoint (single-use cryptographic token in D1)
@@ -493,14 +551,15 @@ export async function handleWorkerRequest(
       .run()
       .catch(() => {});
 
-    const dispatchContinuation = buildContinuationDispatcher();
+    const canContinue = await canUseSelfContinuation();
+    const dispatchContinuation = canContinue ? buildContinuationDispatcher() : undefined;
     const pipelineCall = runArticleJobPipeline({
       env,
       jobId: contJobId,
       adapterFactory: options?.adapterFactory,
       researchProviderOverride: options?.researchProviderOverride,
-      maxStepsPerInvocation: 2,
-      maxInvocationDurationMs: 24_000,
+      maxStepsPerInvocation: canContinue ? 2 : undefined,
+      maxInvocationDurationMs: 55_000,
       triggerSource: `continue:${triggerSource}`,
       queueRecordId: queueId,
       dispatchContinuation,
@@ -2825,16 +2884,14 @@ export async function handleWorkerRequest(
         return respond({ success: true, jobId, status: "queued", dispatchedVia: "queue" }, 202);
       }
 
-      const canSelfDispatchContinuation = Boolean(
-        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
-      );
+      const canSelfDispatchContinuation = await canUseSelfContinuation();
       const runPromise = runArticleJobPipeline({
         env,
         jobId,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 55_000 : undefined,
         triggerSource: "manual_generate",
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
@@ -2978,16 +3035,14 @@ export async function handleWorkerRequest(
         return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "queue" });
       }
 
-      const canSelfDispatchContinuation = Boolean(
-        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
-      );
+      const canSelfDispatchContinuation = await canUseSelfContinuation();
       const runPromise = runArticleJobPipeline({
         env,
         jobId: id,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 55_000 : undefined,
         triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
@@ -3045,16 +3100,14 @@ export async function handleWorkerRequest(
         });
       }
 
-      const canSelfDispatchContinuation = Boolean(
-        options?.dispatchFetch || isPersistableWorkerOrigin(url.origin)
-      );
+      const canSelfDispatchContinuation = await canUseSelfContinuation();
       const runPromise = runArticleJobPipeline({
         env,
         jobId: id,
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 24_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 55_000 : undefined,
         triggerSource: "manual_expansion_retry",
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
@@ -3731,11 +3784,12 @@ export async function handleWorkerRequest(
         force: body.force !== false,
         adapterFactory: options?.adapterFactory,
       });
+      const canCont = await canUseSelfContinuation();
       const recovery = await recoverWaitingJobs(env, {
         adapterFactory: options?.adapterFactory,
-        dispatchContinuation: buildContinuationDispatcher(),
+        dispatchContinuation: canCont ? buildContinuationDispatcher() : undefined,
         preferContinuationDispatch: true,
-        skipInlineExecution: maint.discoveryRan || maint.probedModelsCount > 0,
+        skipInlineExecution: maint.discoveryRan || maint.probedModelsCount >= 3,
         runPipelineFn: runArticleJobPipeline,
       });
       return respond({ success: true, maintenance: maint, recovery });
@@ -4628,8 +4682,23 @@ export async function runScheduledCronTick(
     if (!resolvedOrigin) {
       resolvedOrigin = cachedOriginByDb.get(env.DB) || "";
     }
-    if (isPersistableWorkerOrigin(resolvedOrigin)) {
-      effectiveDispatchContinuation = createContinuationDispatcher(env.DB, resolvedOrigin, options?.dispatchFetch);
+    const hasCustomOrSelfFetch = Boolean(options?.dispatchFetch || env.SELF);
+    const loopbackBlocked =
+      !hasCustomOrSelfFetch && isPersistableWorkerOrigin(resolvedOrigin)
+        ? await isContinuationLoopbackBlocked(env.DB, resolvedOrigin)
+        : false;
+    if (hasCustomOrSelfFetch || (isPersistableWorkerOrigin(resolvedOrigin) && !loopbackBlocked)) {
+      const originForDispatch = isPersistableWorkerOrigin(resolvedOrigin)
+        ? resolvedOrigin
+        : "https://worker.internal";
+      const fetchForDispatch =
+        options?.dispatchFetch || (env.SELF ? env.SELF.fetch.bind(env.SELF) : undefined);
+      effectiveDispatchContinuation = createContinuationDispatcher(
+        env.DB,
+        originForDispatch,
+        fetchForDispatch,
+        { trackLoopbackBlock: !env.SELF }
+      );
     }
   }
 
@@ -4640,12 +4709,12 @@ export async function runScheduledCronTick(
     probedModelsCount: 0,
     recoveredHealthyCount: 0,
   }));
-  const maintenanceUsedFetches = aiMaintenance.discoveryRan || aiMaintenance.probedModelsCount > 0;
+  const heavyMaintenanceFetches = aiMaintenance.discoveryRan || aiMaintenance.probedModelsCount >= 3;
   const waitingRecovery = await recoverWaitingJobs(env, {
     now,
     dispatchContinuation: effectiveDispatchContinuation,
     preferContinuationDispatch: true,
-    skipInlineExecution: maintenanceUsedFetches,
+    skipInlineExecution: heavyMaintenanceFetches,
     runPipelineFn: runArticleJobPipeline,
   }).catch(() => ({ waitingJobsChecked: 0, waitingJobsResumed: 0, resumedJobIds: [] as string[] }));
 
@@ -4860,28 +4929,60 @@ export async function runScheduledCronTick(
 
   if (env.ARTICLE_QUEUE) {
     await env.ARTICLE_QUEUE.send({ jobId });
-  } else if (maintenanceUsedFetches && effectiveDispatchContinuation) {
-    await effectiveDispatchContinuation({
-      jobId,
-      nextStepName: "topic_selection",
-      hop: 0,
-      queueId: null,
-      triggerSource: "scheduled_cron",
-    }).catch(async () => {
-      // If continuation HTTP dispatch fails, keep job cleanly queued for next Cron tick with 0 AI probes
-    });
-  } else if (maintenanceUsedFetches) {
-    // AI maintenance already consumed subrequests in this Cron tick and no continuation dispatcher is available;
+  } else if (heavyMaintenanceFetches && effectiveDispatchContinuation) {
+    let dispatchedScheduled = false;
+    try {
+      await effectiveDispatchContinuation({
+        jobId,
+        nextStepName: "topic_selection",
+        hop: 0,
+        queueId: null,
+        triggerSource: "scheduled_cron",
+      });
+      dispatchedScheduled = true;
+    } catch {
+      dispatchedScheduled = false;
+    }
+    if (!dispatchedScheduled && !aiMaintenance.discoveryRan && aiMaintenance.probedModelsCount < 3) {
+      await runArticleJobPipeline({
+        env,
+        jobId,
+        maxStepsPerInvocation: undefined,
+        maxInvocationDurationMs: 55_000,
+        triggerSource: "scheduled_cron",
+        dispatchContinuation: undefined,
+      });
+    }
+  } else if (heavyMaintenanceFetches) {
+    // AI maintenance already consumed significant subrequests in this Cron tick and no continuation dispatcher is available;
     // keep the new job cleanly queued so the next 0-probe Cron tick executes it with full subrequest budget.
   } else {
-    await runArticleJobPipeline({
-      env,
-      jobId,
-      maxStepsPerInvocation: 2,
-      maxInvocationDurationMs: 24_000,
-      triggerSource: "scheduled_cron",
-      dispatchContinuation: effectiveDispatchContinuation,
-    });
+    let dispatchedCleanly = false;
+    if (effectiveDispatchContinuation && aiMaintenance.probedModelsCount > 0) {
+      try {
+        await effectiveDispatchContinuation({
+          jobId,
+          nextStepName: "topic_selection",
+          hop: 0,
+          queueId: null,
+          triggerSource: "scheduled_cron",
+        });
+        dispatchedCleanly = true;
+      } catch {
+        dispatchedCleanly = false;
+      }
+    }
+    if (!dispatchedCleanly) {
+      const canContInScheduled = Boolean(effectiveDispatchContinuation) && aiMaintenance.probedModelsCount === 0;
+      await runArticleJobPipeline({
+        env,
+        jobId,
+        maxStepsPerInvocation: canContInScheduled ? 2 : undefined,
+        maxInvocationDurationMs: 55_000,
+        triggerSource: "scheduled_cron",
+        dispatchContinuation: canContInScheduled ? effectiveDispatchContinuation : undefined,
+      });
+    }
   }
 
   return {

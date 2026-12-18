@@ -1297,5 +1297,200 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
     assert.equal(subRes.status, "completed");
     assert.equal(submittedPayloads.length, 1);
   });
+
+  it("D19: recovers queued duplicate_check job via inline fallback when continuation hits HTTP 404/1042 and prefers env.SELF when bound", async () => {
+    const submittedPayloads: any[] = [];
+    const { env, authHeader } = await createTestEnv(submittedPayloads);
+
+    await env.DB
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('worker_public_origin', '{"origin":"https://my-bot.workers.dev"}', datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .run();
+    await env.DB
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('ai_maintenance_state', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')`
+      )
+      .bind(
+        JSON.stringify({
+          lastDiscoveryAt: new Date().toISOString(),
+          lastTieredProbeAt: new Date().toISOString(),
+          lastFullAuditAt: new Date().toISOString(),
+        })
+      )
+      .run();
+
+    const stuckJobId = await createArticleJob(env.DB, {
+      triggerType: "manual",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      requestedSubmissionStatus: "pending",
+      enableImages: false,
+    });
+    for (const [step, out] of [
+      ["topic_selection", { ...buildStructuredResponse("topic_planning"), categoryName: "اندودنتیکس (درمان ریشه)" }],
+      ["research", { references: await createResearchOverride().providers.pubmed(), sourcesQueried: ["pubmed"] }],
+      ["research_synthesis", buildStructuredResponse("research_synthesis")],
+      ["outlining", buildStructuredResponse("article_outlining")],
+      ["drafting", buildStructuredResponse("article_writing")],
+      ["independent_review", buildStructuredResponse("medical_evidence_review", { needsRevision: false })],
+      ["revision", buildStructuredResponse("article_writing")],
+      ["reference_check", await createResearchOverride().providers.pubmed()],
+    ] as const) {
+      await env.DB
+        .prepare("UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ? WHERE job_id = ? AND step_name = ?")
+        .bind(JSON.stringify(out), stuckJobId, step)
+        .run();
+    }
+    await env.DB
+      .prepare("UPDATE article_jobs SET status = 'queued', current_stage = 'duplicate_check', continuation_hop = 1, updated_at = datetime('now') WHERE id = ?")
+      .bind(stuckJobId)
+      .run();
+
+    let loopbackCalls = 0;
+    const cronRes = await runScheduledCronTick(env, new Date(), {
+      dispatchFetch: async () => {
+        loopbackCalls++;
+        return new Response("error code: 1042", { status: 404 });
+      },
+    });
+    assert.equal(loopbackCalls, 1);
+    assert.ok((cronRes.waitingRecovery?.waitingJobsChecked ?? 0) >= 0);
+
+    const blockKv = await env.DB
+      .prepare("SELECT value_json FROM bot_kv_settings WHERE key = 'continuation_loopback_blocked'")
+      .first<{ value_json: string }>();
+    assert.ok(blockKv?.value_json, "HTTP 404 1042 must persist continuation_loopback_blocked");
+    assert.equal(JSON.parse(blockKv.value_json).origin, "https://my-bot.workers.dev");
+
+    const recoveredJob = await env.DB
+      .prepare("SELECT status, current_stage, dentalfy_post_id FROM article_jobs WHERE id = ?")
+      .bind(stuckJobId)
+      .first<any>();
+    assert.equal(recoveredJob.status, "completed", "Stuck duplicate_check job must finish via inline fallback instead of staying queued");
+    assert.equal(recoveredJob.current_stage, "completed");
+    assert.ok(recoveredJob.dentalfy_post_id);
+    assert.equal(submittedPayloads.length, 1);
+
+    // Verify env.SELF service binding is used when present even if loopback was previously blocked
+    const selfCalls: string[] = [];
+    const bgPromises: Promise<unknown>[] = [];
+    env.SELF = {
+      fetch: async (input, init) => {
+        const req = input instanceof Request ? input : new Request(String(input), init);
+        selfCalls.push(req.url);
+        return new Response(JSON.stringify({ success: true, accepted: true }), { status: 202 });
+      },
+    };
+    const genRes = await handleWorkerRequest(
+      new Request("https://my-bot.workers.dev/api/v1/jobs/generate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({
+          categoryName: "اندودنتیکس (درمان ریشه)",
+          enableImages: false,
+        }),
+      }),
+      env,
+      {
+        waitUntil: (p) => bgPromises.push(p),
+        adapterFactory: makeMockAdapter(),
+        researchProviderOverride: createResearchOverride(),
+      }
+    );
+    assert.equal(genRes.status, 202);
+    await Promise.all(bgPromises);
+    assert.ok(selfCalls.length >= 1, "Expected env.SELF.fetch to dispatch continuation hops");
+    assert.equal(selfCalls[0], "https://my-bot.workers.dev/api/v1/internal/jobs/continue");
+  });
+
+  it("D20: grants >=25s timeout floor to topic_selection despite sync latency and does not yield on subrequest cap before duplicate_check", async () => {
+    const submittedPayloads: any[] = [];
+    const { env } = await createTestEnv(submittedPayloads);
+
+    const prevLocalFetch = env.LOCAL_DENTALFY_FETCH;
+    env.LOCAL_DENTALFY_FETCH = async (reqPath, init) => {
+      if (reqPath === "/api/automation/content-index") {
+        // Simulate Dentalfy content index latency before Stage 1
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      return prevLocalFetch ? prevLocalFetch(reqPath, init) : new Response("Not found", { status: 404 });
+    };
+
+    let topicTimeoutMs = 0;
+    const baseAdapterFactory = makeMockAdapter();
+    const inspectingAdapter: AdapterFactory = (config) => {
+      const inner = baseAdapterFactory(config);
+      return {
+        ...inner,
+        generateStructuredOutput: async <T = Record<string, unknown>>(modelId: string, req: Parameters<typeof inner.generateStructuredOutput>[1]) => {
+          if (req.systemPrompt.includes("topic_planning")) {
+            topicTimeoutMs = Number(req.timeoutMs || 0);
+          }
+          return inner.generateStructuredOutput<T>(modelId, req);
+        },
+      };
+    };
+
+    const jobId = await createArticleJob(env.DB, {
+      triggerType: "manual",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      enableImages: false,
+    });
+
+    // Even with a tight 24s invocation budget and prior sync delay, topic_planning must receive >= 25_000ms (never 6000ms)
+    const stage1Res = await runArticleJobPipeline({
+      env,
+      jobId,
+      maxStepsPerInvocation: 1,
+      maxInvocationDurationMs: 24_000,
+      adapterFactory: inspectingAdapter,
+      researchProviderOverride: createResearchOverride(),
+    });
+    assert.equal(stage1Res.status, "queued");
+    assert.ok(topicTimeoutMs >= 22_000, `Expected topic_planning timeoutMs >= 22000ms (25s floor minus 1.5s cap), got ${topicTimeoutMs}ms`);
+
+    // Verify subrequestHopCapReached does NOT yield right before local duplicate_check after 3 steps (revision + reference_check wait: drafting -> review -> ref_check)
+    const localJobId = await createArticleJob(env.DB, {
+      triggerType: "manual",
+      categoryName: "اندودنتیکس (درمان ریشه)",
+      enableImages: false,
+    });
+    for (const [step, out] of [
+      ["topic_selection", { ...buildStructuredResponse("topic_planning"), categoryName: "اندودنتیکس (درمان ریشه)" }],
+      ["research", { references: await createResearchOverride().providers.pubmed(), sourcesQueried: ["pubmed"] }],
+      ["research_synthesis", buildStructuredResponse("research_synthesis")],
+      ["outlining", buildStructuredResponse("article_outlining")],
+      ["drafting", buildStructuredResponse("article_writing")],
+    ] as const) {
+      await env.DB
+        .prepare("UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ? WHERE job_id = ? AND step_name = ?")
+        .bind(JSON.stringify(out), localJobId, step)
+        .run();
+    }
+
+    const yieldedSteps: string[] = [];
+    // Run stages 6 (independent_review), 7 (revision=skipped because needsRevision:false? let's force needsRevision:false -> skips 7, runs 8 reference_check -> 9 duplicate_check -> 10 quality_evaluation -> yields only before 11 dentalfy_submission!)
+    const localRunRes = await runArticleJobPipeline({
+      env,
+      jobId: localJobId,
+      maxInvocationDurationMs: 55_000,
+      isolateSubmissionInvocation: true,
+      adapterFactory: makeMockAdapter({ needsRevision: true }),
+      researchProviderOverride: createResearchOverride(),
+      dispatchContinuation: async (req) => {
+        yieldedSteps.push(req.nextStepName || "");
+      },
+    });
+    assert.equal(localRunRes.status, "queued");
+    assert.equal(yieldedSteps[0], "dentalfy_submission", `Expected pipeline to execute local reference_check/duplicate_check/quality_evaluation and yield only at dentalfy_submission, yielded at ${yieldedSteps[0]}`);
+  });
 });
+
 

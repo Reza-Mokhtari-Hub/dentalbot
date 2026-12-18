@@ -414,7 +414,7 @@ export async function orchestrateAiTask<T = string>(params: {
   const maxTotalDurationMs = Math.max(2000, params.maxTotalDurationMs ?? 60_000);
   const maxCandidatesToTry = Math.max(1, params.maxCandidatesToTry ?? 6);
   const heartbeatIntervalMs = params.heartbeatIntervalMs ?? 5_000;
-  const deadlineMs = Date.now() + maxTotalDurationMs;
+  let deadlineMs = Date.now() + maxTotalDurationMs;
 
   const emitProgress = async (evt: OrchestrationProgressEvent) => {
     if (!params.onProgress) return;
@@ -596,6 +596,9 @@ export async function orchestrateAiTask<T = string>(params: {
 
   const limitedCandidates = plan.candidates.slice(0, maxCandidatesToTry);
   let budgetExceeded = false;
+  if (maxTotalDurationMs >= 15_000) {
+    deadlineMs = Date.now() + maxTotalDurationMs;
+  }
 
   for (let i = 0; i < limitedCandidates.length; i++) {
     if (params.shouldAbort) {

@@ -32,6 +32,11 @@ crons = ["*/2 * * * *"]
 [ai]
 binding = "AI"
 
+# Self-service binding so stage continuations bypass Cloudflare's HTTP 404 error 1042 loopback block
+[[services]]
+binding = "SELF"
+service = "dentalfy-ai-editorial-worker"
+
 # Optional Cloudflare Queues (available on Workers Paid plan; Worker falls back to D1 persistent job queue if omitted)
 # [[queues.producers]]
 # binding = "ARTICLE_QUEUE"
