@@ -1635,5 +1635,67 @@ describe("Production Activity Log CSV Fixes Regression", () => {
       );
     }
   });
+
+  it("detectAndRecoverStalledJobs escalates repeatedly stalled outlining jobs (stalled_count >= 5) to needs_review", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+
+    const jobId = await createArticleJob(db, {
+      triggerType: "scheduled",
+      requestedTopic: "برنامه‌ریزی ایمپلنت در ناحیه استتیک",
+      contentDepth: "deep",
+    });
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'running', current_stage = 'outlining', execution_id = 'exec-loop-5',
+             stalled_count = 5,
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z',
+             updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running', execution_state = 'running', execution_id = 'exec-loop-5',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z'
+         WHERE job_id = ? AND step_name = 'outlining'`
+      )
+      .bind(jobId)
+      .run();
+
+    let dispatched = false;
+    const res = await detectAndRecoverStalledJobs(
+      { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY },
+      {
+        now: new Date("2026-12-20T12:00:00.000Z"),
+        dispatchContinuation: async () => {
+          dispatched = true;
+        },
+      }
+    );
+
+    assert.equal(dispatched, false);
+    assert.equal(res.recoveredCount, 0);
+    const updated = await db
+      .prepare("SELECT status, last_error_code FROM article_jobs WHERE id = ?")
+      .bind(jobId)
+      .first<{ status: string; last_error_code: string | null }>();
+    assert.equal(updated?.status, "needs_review");
+    assert.equal(updated?.last_error_code, "STALE_RECOVERY_LIMIT_EXCEEDED");
+
+    const logRow = await db
+      .prepare(
+        "SELECT action, error_code FROM activity_logs WHERE job_id = ? AND action = 'stale_recovery_limit_exceeded' LIMIT 1"
+      )
+      .bind(jobId)
+      .first<{ action: string; error_code: string | null }>();
+    assert.equal(logRow?.action, "stale_recovery_limit_exceeded");
+    assert.equal(logRow?.error_code, "STALE_RECOVERY_LIMIT_EXCEEDED");
+  });
 });
 

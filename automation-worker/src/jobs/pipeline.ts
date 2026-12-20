@@ -2118,6 +2118,65 @@ export async function detectAndRecoverStalledJobs(
     }
 
     const nowIso = now.toISOString();
+    const priorStalledCount = caps.hasJobVisibilityCols ? Number(job.stalled_count || 0) : 0;
+    const MAX_STALE_RECOVERIES = 5;
+    if (caps.hasJobVisibilityCols && priorStalledCount >= MAX_STALE_RECOVERIES) {
+      const escalateStep = check.stalledStepKey || String(job.current_stage || "unknown");
+      const escalateReason = `توقف مکرر در مرحله ${escalateStep} (${priorStalledCount} بار بازیابی ناموفق)؛ نیازمند بررسی مدل هوش مصنوعی یا تنظیمات.`;
+      const escalateRes = await db
+        .prepare(
+          `UPDATE article_jobs
+           SET status = 'needs_review',
+               ${caps.hasAuditGapsCols ? "needs_review_reason = ?, needs_review_at = ?," : ""}
+               ${caps.hasJobContinuationCols ? "last_error_code = 'STALE_RECOVERY_LIMIT_EXCEEDED', pause_reason = NULL," : ""}
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               execution_id = NULL,
+               worker_id = NULL,
+               error_summary = ?,
+               updated_at = ?
+           WHERE id = ?
+             AND status NOT IN ('completed','submitted','cancelled','paused','failed','needs_review','failed_quality_threshold','submission_pending_verification','submission_verification_failed','submission_failed','waiting_for_provider','scheduled')
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .bind(
+          ...(caps.hasAuditGapsCols
+            ? [escalateReason, nowIso, escalateReason, nowIso, job.id, nowIso]
+            : [escalateReason, nowIso, job.id, nowIso])
+        )
+        .run();
+      if (escalateRes.meta && escalateRes.meta.changes === 0) {
+        continue;
+      }
+      await cancelJobContinuations(db, String(job.id), "stale_recovery_limit_exceeded").catch(() => {});
+      for (const rs of stepsRes.results.filter((s) => s.status === "running")) {
+        await markStepFailed(db, caps, String(job.id), String(rs.step_name), escalateReason, {
+          executionId: rs.execution_id ? String(rs.execution_id) : undefined,
+          recoveryOverride: true,
+          executionState: "waiting_for_review",
+          errorCode: "STALE_RECOVERY_LIMIT_EXCEEDED",
+        });
+      }
+      await recordActivityLog(db, {
+        severity: "WARNING",
+        category: "retry",
+        action: "stale_recovery_limit_exceeded",
+        description: `کار ${job.id} پس از ${priorStalledCount} بار توقف در مرحله ${escalateStep} به وضعیت نیازمند بررسی انسانی (needs_review) منتقل شد.`,
+        status: "warning",
+        jobId: String(job.id),
+        errorCode: "STALE_RECOVERY_LIMIT_EXCEEDED",
+      }).catch(() => {});
+      await createNotification(
+        db,
+        "stale_recovery_limit_exceeded",
+        "warning",
+        "توقف مکرر کار در یک مرحله",
+        escalateReason,
+        String(job.id)
+      ).catch(() => {});
+      continue;
+    }
+
     // Acquire conditional ownership of stale recovery via SQL CAS so concurrent recoveries do not race
     const recoveryClaimRes = caps.hasJobVisibilityCols
       ? caps.hasJobContinuationCols
@@ -4028,8 +4087,8 @@ export async function runArticleJobPipeline(params: {
           `Design a comprehensive, textbook-grade practical Persian (fa-IR) dental article outline with ${sectionCountGuidance} substantive H2 sections aligned with depth "${contentDepth}" and total target ${effectiveTargetWords} words (~${perSectionTargetHint} words per H2). ` +
           `Each section MUST define 2-3 analytical subheadings (H3), role, mustInclude (non-negotiable clinical parameters, mechanisms, diagnostic thresholds, or procedural checkpoints), subQuestions (specific clinical questions the section must answer), requiredSpecifics (concrete steps, chairside pearls, etiology/classification, material/technique trade-offs, common errors), targetWordCount (at least ${perSectionTargetHint} so sum >= ${effectiveTargetWords}), plannedTables (number of HTML tables in this section, total >= ${minTablesGuidance} across article), and referenceIndices (1-based indices into verified references). ` +
           `For depth "${contentDepth}", explicitly cover ALL mandatory clinical roles across sections: (1) clinical hook & learning objectives, (2) definition & pathophysiology/mechanism, (3) etiology, risk factors & classification, (4) differential diagnosis & comparison HTML table, (5) clinical consequences of untreated condition, (6) diagnostic workup & radiography, (7) prevention protocol, (8) step-by-step clinical management protocol, (9) prognosis, limitations & follow-up, (10) common errors & complications, (11) chairside practical tips, (12) clearly labeled hypothetical teaching case study ('سناریوی بالینی فرضی (آموزشی)'), and (13) summary checklist HTML table & conclusion. ` +
-          "ALSO define 2 to 3 reserve sections in `extraSections` (using the exact same schema) covering complementary clinical protocols, troubleshooting, or differential comparisons so the pipeline can append them if word count falls short. " +
-          "Use ONLY standard Persian dental orthography (never phonetic corruptions). " +
+          "ALSO optionally define 1-2 short reserve sections in `extraSections` if output budget permits (otherwise omit `extraSections` and return `[]`). " +
+          "Use ONLY standard Persian dental orthography (never phonetic corruptions). Keep each array concise (2-3 short items per field) so JSON completes cleanly within token limits. " +
           "Return ONLY JSON: { title, learningObjectives: string[], sections: [{ heading, role, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, plannedTables: number, referenceIndices: number[] }], extraSections: [{ heading, role, subheadings: string[], keyPoints: string[], mustInclude: string[], subQuestions: string[], requiredSpecifics: string[], targetWordCount: number, plannedTables: number, referenceIndices: number[] }], includeTableOrChecklist: boolean, plannedTablesCount: number, includeHypotheticalScenario: boolean, keyTakeaways: string[] }.",
       });
       const refsIndexSummary = researchResult.references
@@ -4093,7 +4152,7 @@ export async function runArticleJobPipeline(params: {
           structured: true,
           adapterFactory,
           sleepMs: params.sleepMs,
-          maxTotalDurationMs: hasBoundedInvocation ? Math.min(outlineCallBudget, 23_000) : outlineCallBudget,
+          maxTotalDurationMs: hasBoundedInvocation ? Math.min(outlineCallBudget, 22_000) : outlineCallBudget,
           heartbeatIntervalMs,
           onProgress: hooks.onProgress,
           shouldAbort: hooks.shouldAbort,
@@ -4101,7 +4160,7 @@ export async function runArticleJobPipeline(params: {
             systemPrompt: sysPrompt,
             userPrompt:
               `Topic: ${topicResult.title}\nCategory: ${topicResult.categoryName}\nFormat: ${job.article_format}\nDepth: ${contentDepth} (recommended ${recommendedSections}+ H2 sections)\nTarget Word Count: ~${effectiveTargetWords} words (minimum ${effectiveMinWords})\nTarget Audience: ${job.target_audience || "دندانپزشکان"}\nVerified References:\n${refsIndexSummary}\nSynthesis: ${JSON.stringify(synthesis)}${retryFeedback}`,
-            maxOutputTokens: 3600,
+            maxOutputTokens: 4500,
           },
         });
         outlineCallsInHop++;
@@ -4310,6 +4369,15 @@ export async function runArticleJobPipeline(params: {
           )
           .run();
         leaseReleased = true;
+        await recordActivityLog(db, {
+          severity: "WARNING",
+          category: "generation",
+          action: "outline_validation_failed",
+          description: errMsg.slice(0, 320),
+          status: "warning",
+          jobId,
+          errorCode: "OUTLINE_VALIDATION_FAILED",
+        }).catch(() => {});
         await createNotification(
           db,
           "outline_validation_failed",
