@@ -3422,8 +3422,10 @@ export async function runArticleJobPipeline(params: {
             ? 100
             : stepName === "dentalfy_submission"
             ? 22_000
-            : AI_STAGES.has(stepName)
+            : stepName === "topic_selection"
             ? 25_000
+            : AI_STAGES.has(stepName)
+            ? 20_000
             : stepName === "research"
             ? 16_000
             : 6_000;
@@ -3983,7 +3985,10 @@ export async function runArticleJobPipeline(params: {
         structured: true,
         adapterFactory,
         sleepMs: params.sleepMs,
-        maxTotalDurationMs: getStepTimeout(currentStep),
+        maxTotalDurationMs:
+          typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0
+            ? Math.min(getStepTimeout(currentStep), 22_000)
+            : getStepTimeout(currentStep),
         heartbeatIntervalMs,
         onProgress: hooks.onProgress,
         shouldAbort: hooks.shouldAbort,

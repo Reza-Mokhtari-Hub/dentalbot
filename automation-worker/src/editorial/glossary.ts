@@ -269,6 +269,16 @@ export const PERSIAN_DENTAL_GLOSSARY: DentalGlossaryEntry[] = [
     domain: "endodontics",
     checkEnglishOnFirstUse: true,
   },
+  {
+    id: "abutment",
+    canonicalPersian: "اباتمنت",
+    english: "Abutment",
+    englishAliases: ["Implant Abutment", "Healing Abutment", "Zirconia Abutment", "Titanium Abutment"],
+    acceptedVariants: ["اباتمنت"],
+    wrongVariants: ["ابزرنت", "ابازنت", "اباتمان", "آباتمان", "ابتمنت"],
+    domain: "surgery_implant",
+    checkEnglishOnFirstUse: true,
+  },
 ];
 
 const DIRECT_GARBLED_FIXES: Array<{ rx: RegExp; replacement: string; contextRx?: RegExp }> = [
@@ -294,6 +304,7 @@ const DIRECT_GARBLED_FIXES: Array<{ rx: RegExp; replacement: string; contextRx?:
   { rx: /اوسئواینتگراسیون|استواینتگریشن/g, replacement: "استئواینتگریشن" },
   { rx: /رزوربسیون/g, replacement: "رزورپشن (تحلیل ریشه)" },
   { rx: /پرفوریشن|پرفوراسیونیت/g, replacement: "پرفوراسیون" },
+  { rx: /ابزرنت|ابازنت|اباتمان|آباتمان|ابتمنت/g, replacement: "اباتمنت" },
   { rx: /لجیشن|لیج\s+کانالی/g, replacement: "پله کانالی (Ledge)" },
   {
     rx: /تپینگ(?![\s\u200c]*(?:تست|دق|صدا|percussion))/g,

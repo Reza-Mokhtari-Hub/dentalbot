@@ -17,6 +17,7 @@ import {
 import {
   detectGarbledPersianDentalTerms,
   evaluateArticleQuality,
+  scoreTopicSpecificity,
   validateOutlineStructure,
 } from "../src/editorial/quality.ts";
 import { recoverWaitingJobs, runScheduledAiMaintenance } from "../src/ai/maintenance.ts";
@@ -1696,6 +1697,32 @@ describe("Production Activity Log CSV Fixes Regression", () => {
       .first<{ action: string; error_code: string | null }>();
     assert.equal(logRow?.action, "stale_recovery_limit_exceeded");
     assert.equal(logRow?.error_code, "STALE_RECOVERY_LIMIT_EXCEEDED");
+  });
+
+  it("repairs garbled abutment term (ابزرنت -> اباتمنت) and rejects broad 'راهنمای جامع ... در ایمپلنتولوژی' titles", () => {
+    const repaired = repairGarbledPersianDentalTerms("انتخاب و استفاده از ابزرنت های مختلف در ایمپلنتولوژی");
+    assert.ok(repaired.text.includes("اباتمنت"), `Expected repaired text to include اباتمنت, got: ${repaired.text}`);
+    assert.ok(!repaired.text.includes("ابزرنت"));
+
+    const broad1 = scoreTopicSpecificity({
+      title: "راهنمای جامع ارزیابی و مدیریت استخوان فک در ایمپلنتولوژی",
+    });
+    assert.equal(broad1.passed, false);
+    assert.equal(broad1.isGeneric, true);
+
+    const broad2 = scoreTopicSpecificity({
+      title: "راهنمای جامع انتخاب و استفاده از ابزرنت های مختلف در ایمپلنتولوژی",
+    });
+    assert.equal(broad2.passed, false);
+    assert.equal(broad2.isGeneric, true);
+
+    const specific = scoreTopicSpecificity({
+      title: "راهنمای جامع بالینی پوشش مستقیم پالپ با سمان‌های بیوسرامیک",
+      angle: "مقایسه MTA و Biodentine در مولرهای دائمی با پوسیدگی عمیق",
+      educationalObjective: "پروتکل گام‌به‌گام کنترل خونریزی و سیلینگ تاجی",
+      keywords: ["پوشش مستقیم پالپ", "بیوسرامیک", "Biodentine", "MTA"],
+    });
+    assert.equal(specific.passed, true);
   });
 });
 
