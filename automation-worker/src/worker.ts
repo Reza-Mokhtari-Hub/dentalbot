@@ -30,7 +30,9 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx: CfExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/") || url.pathname === "/health") {
-      await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch(() => {});
+      await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch((err) => {
+        console.error(JSON.stringify({ event: "WORKER_FETCH_SCHEMA_HEAL_ERROR", error: String(err) }));
+      });
       return handleWorkerRequest(request, env, {
         waitUntil: (promise) => ctx.waitUntil(promise),
       });
@@ -45,12 +47,16 @@ export default {
   },
 
   async scheduled(_controller: CfScheduledController, env: WorkerEnv, ctx: CfExecutionContext): Promise<void> {
-    await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch(() => {});
+    await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch((err) => {
+      console.error(JSON.stringify({ event: "WORKER_CRON_SCHEMA_HEAL_ERROR", error: String(err) }));
+    });
     ctx.waitUntil(runScheduledCronTick(env, new Date()));
   },
 
   async queue(batch: CfMessageBatch<{ jobId?: string; continuationOfStep?: string; queueId?: string | null; hop?: number }>, env: WorkerEnv): Promise<void> {
-    await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch(() => {});
+    await ensureWorkerRuntimeSchemaAndPrompt(env.DB, { dentalfyBaseUrl: env.DENTALFY_BASE_URL }).catch((err) => {
+      console.error(JSON.stringify({ event: "WORKER_QUEUE_SCHEMA_HEAL_ERROR", error: String(err) }));
+    });
     for (const msg of batch.messages) {
       const jobId = msg.body?.jobId;
       if (!jobId) {

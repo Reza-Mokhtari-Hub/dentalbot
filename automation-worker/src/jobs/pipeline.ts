@@ -1498,6 +1498,25 @@ async function touchStepHeartbeat(
           changes: 0,
         };
       }
+    } else {
+      const legacyJobRes = await db
+        .prepare(
+          `UPDATE article_jobs
+           SET lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND (lease_owner = ? OR lease_owner IS NULL) AND status NOT IN ('paused', 'cancelled', 'completed', 'submitted')`
+        )
+        .bind(leaseExpiresIso, nowIso, jobId, ctx.workerId)
+        .run();
+      totalChanges += Number(legacyJobRes.meta?.changes || 0);
+      if (legacyJobRes.meta && legacyJobRes.meta.changes === 0) {
+        const fresh = await db
+          .prepare("SELECT status FROM article_jobs WHERE id = ?")
+          .bind(jobId)
+          .first<{ status: string }>()
+          .catch(() => null);
+        const stopped = fresh?.status === "paused" || fresh?.status === "cancelled";
+        return { ok: false, code: stopped ? "JOB_STOPPED" : "LEASE_LOST", changes: 0 };
+      }
     }
 
     if (caps.hasStepVisibilityCols) {
@@ -2027,7 +2046,7 @@ export function isJobStalled(
   const ageMs = Number.isNaN(heartbeatMs) ? null : Math.max(0, nowMs - heartbeatMs);
   const heartbeatStale = ageMs !== null && ageMs >= staleThresholdMs;
 
-  if (runningStep && leaseExpired && (heartbeatStale || !runningStep.last_heartbeat_at)) {
+  if (runningStep && leaseExpired && (heartbeatStale || (!runningStep.last_heartbeat_at && ageMs === null))) {
     return {
       stalled: true,
       reason: `مرحله ${runningStep.step_name} بدون ضربان قلب فعال بیش از حد مجاز (${Math.round((ageMs || staleThresholdMs) / 1000)} ثانیه) متوقف مانده است.`,
@@ -2239,7 +2258,7 @@ export async function detectAndRecoverStalledJobs(
                AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
           )
           .bind(
-            `Recovered from stale execution in ${check.stalledStepKey || job.current_stage || ""}`,
+            `بازیابی خودکار از توقف اجرای مرحله ${check.stalledStepKey || job.current_stage || ""}`,
             job.id,
             nowIso
           )

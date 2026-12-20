@@ -436,10 +436,33 @@ export async function handleWorkerRequest(
   const respond = (data: unknown, status = 200) => jsonResponse(data, status, corsHeaders);
 
   if (path === "/health" && method === "GET") {
-    const settings = await env.DB
-      .prepare("SELECT is_enabled, is_paused, schedule_mode, next_run_at FROM automation_settings WHERE id = 'default'")
-      .first();
-    return respond({ ok: true, service: "dentalfy-ai-editorial-worker", settings });
+    const [settings, jobCols, stepCols, hasContQ] = await Promise.all([
+      env.DB
+        .prepare("SELECT is_enabled, is_paused, schedule_mode, next_run_at FROM automation_settings WHERE id = 'default'")
+        .first(),
+      env.DB.prepare("PRAGMA table_info(article_jobs)").all<{ name: string }>().catch(() => ({ results: [] as Array<{ name: string }> })),
+      env.DB.prepare("PRAGMA table_info(job_steps)").all<{ name: string }>().catch(() => ({ results: [] as Array<{ name: string }> })),
+      hasTable(env.DB, "job_continuation_queue"),
+    ]);
+    const jobColSet = new Set((jobCols.results || []).map((c) => String(c.name)));
+    const stepColSet = new Set((stepCols.results || []).map((c) => String(c.name)));
+    const requiredJobCols = ["last_heartbeat_at", "execution_id", "stalled_count", "pause_reason", "needs_review_reason", "effective_config_json"];
+    const requiredStepCols = ["execution_type", "execution_state", "last_heartbeat_at", "lease_expires_at"];
+    const missingColumns = [
+      ...requiredJobCols.filter((c) => !jobColSet.has(c)).map((c) => `article_jobs.${c}`),
+      ...requiredStepCols.filter((c) => !stepColSet.has(c)).map((c) => `job_steps.${c}`),
+      ...(!hasContQ ? ["table:job_continuation_queue"] : []),
+    ];
+    return respond({
+      ok: true,
+      service: "dentalfy-ai-editorial-worker",
+      buildTag: "2026-12-20-root-cause-fix",
+      schemaOk: missingColumns.length === 0,
+      missingColumns,
+      hasSelfBinding: Boolean(env.SELF),
+      hasQueueBinding: Boolean(env.ARTICLE_QUEUE),
+      settings,
+    });
   }
 
   const rawBody = method === "GET" || method === "HEAD" ? "" : await request.text();
@@ -2925,14 +2948,27 @@ export async function handleWorkerRequest(
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 25_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil ? 25_000 : undefined,
         triggerSource: "manual_generate",
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
+      const loggedGeneratePromise = runPromise.catch(async (err) => {
+        const errMsg = redactSensitiveString(String((err as any)?.message || err));
+        console.error(JSON.stringify({ event: "MANUAL_GENERATE_PIPELINE_ERROR", jobId, error: errMsg }));
+        await recordActivityLog(db, {
+          severity: "ERROR",
+          category: "generation",
+          action: "manual_generate_pipeline_error",
+          description: `خطا در اجرای کار تولید مقاله ${jobId}: ${errMsg.slice(0, 260)}`,
+          status: "failed",
+          jobId,
+          errorCode: "MANUAL_GENERATE_PIPELINE_ERROR",
+        }).catch(() => {});
+      });
       if (options?.waitUntil) {
-        options.waitUntil(runPromise);
+        options.waitUntil(loggedGeneratePromise);
       } else {
-        void runPromise;
+        void loggedGeneratePromise;
       }
 
       return respond({ success: true, jobId, status: "queued", dispatchedVia: "background" }, 202);
@@ -3076,7 +3112,7 @@ export async function handleWorkerRequest(
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 25_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil ? 25_000 : undefined,
         triggerSource: action === "retry" ? "manual_retry" : "manual_resume",
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
@@ -3154,7 +3190,7 @@ export async function handleWorkerRequest(
         adapterFactory: options?.adapterFactory,
         researchProviderOverride: options?.researchProviderOverride,
         maxStepsPerInvocation: options?.waitUntil && canSelfDispatchContinuation ? 2 : undefined,
-        maxInvocationDurationMs: options?.waitUntil && canSelfDispatchContinuation ? 25_000 : undefined,
+        maxInvocationDurationMs: options?.waitUntil ? 25_000 : undefined,
         triggerSource: "manual_expansion_retry",
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
@@ -5088,7 +5124,7 @@ export async function runScheduledCronTick(
         env,
         jobId,
         maxStepsPerInvocation: canContInScheduled ? 2 : undefined,
-        maxInvocationDurationMs: canContInScheduled ? 25_000 : 35_000,
+        maxInvocationDurationMs: 25_000,
         triggerSource: "scheduled_cron",
         dispatchContinuation: canContInScheduled ? effectiveDispatchContinuation : undefined,
       });

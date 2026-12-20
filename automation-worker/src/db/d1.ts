@@ -125,7 +125,7 @@ export async function ensureAutomationSeedData(db: D1DatabaseLike, defaults?: {
   } catch {}
 
   const colsInfo = await db
-    .prepare("PRAGMA table_info('automation_settings')")
+    .prepare("PRAGMA table_info(automation_settings)")
     .all<{ name: string }>()
     .catch(() => ({ results: [] as Array<{ name: string }> }));
   const hasMinCols = (colsInfo.results || []).some((c) => c.name === "min_word_count_standard");
@@ -323,31 +323,58 @@ async function ensureAdditiveColumns(
   db: D1DatabaseLike,
   table: string,
   columns: Array<{ name: string; sqlDef: string }>
-): Promise<void> {
+): Promise<boolean> {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) return false;
   const tableExists = await db
     .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
     .bind(table)
     .first()
-    .catch(() => null);
-  if (!tableExists) return;
-  const info = await db
-    .prepare(`PRAGMA table_info('${table}')`)
-    .all<{ name: string }>()
-    .catch(() => ({ results: [] as Array<{ name: string }> }));
-  const existing = new Set((info.results || []).map((c) => c.name));
+    .catch((err) => {
+      console.error(JSON.stringify({ event: "SCHEMA_TABLE_CHECK_FAILED", table, error: String(err) }));
+      return null;
+    });
+  if (!tableExists) return false;
+
+  let existing = new Set<string>();
+  try {
+    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    existing = new Set((info.results || []).map((c) => String(c.name)));
+  } catch (err) {
+    console.error(JSON.stringify({ event: "SCHEMA_PRAGMA_FAILED", table, error: String(err) }));
+    return false;
+  }
+
+  let allOk = true;
   for (const col of columns) {
     if (!existing.has(col.name)) {
-      await db
-        .prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.sqlDef}`)
-        .run()
-        .catch(() => {});
+      try {
+        await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.sqlDef}`).run();
+        existing.add(col.name);
+      } catch (err: any) {
+        const msg = String(err?.message || err || "");
+        if (msg.toLowerCase().includes("duplicate column name")) {
+          existing.add(col.name);
+        } else {
+          allOk = false;
+          console.error(
+            JSON.stringify({
+              event: "SCHEMA_ALTER_COLUMN_FAILED",
+              table,
+              column: col.name,
+              error: msg,
+            })
+          );
+        }
+      }
     }
   }
+  return allOk;
 }
 
 /**
- * Self-heals live Cloudflare D1 schemas on Worker boot if migrations 0011..0018 were not yet applied,
- * ensuring deep generation defaults and Master Prompt v3 are active without breaking legacy tests.
+ * Self-heals live Cloudflare D1 schemas on Worker boot if migrations 0005..0018 were not yet applied,
+ * ensuring visibility/heartbeat columns, deep generation defaults, and Master Prompt v3 are active
+ * without permanently caching transient failures.
  */
 export async function ensureWorkerRuntimeSchemaAndPrompt(
   db: D1DatabaseLike,
@@ -361,11 +388,17 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
   const run = (async () => {
     try {
       await ensureAutomationSeedData(db, defaults);
-    } catch {
-      return;
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      if (msg.includes("Database initialization error")) {
+        console.error(JSON.stringify({ event: "SCHEMA_SEED_MISSING_TABLES", error: msg }));
+        if (typeof db === "object" && db !== null) RUNTIME_SCHEMA_READY_CACHE.delete(db);
+        return;
+      }
+      console.error(JSON.stringify({ event: "SCHEMA_SEED_WARNING", error: msg }));
     }
 
-    await ensureAdditiveColumns(db, "automation_settings", [
+    const settingsColsOk = await ensureAdditiveColumns(db, "automation_settings", [
       { name: "min_word_count_standard", sqlDef: "INTEGER NOT NULL DEFAULT 1600" },
       { name: "min_word_count_deep", sqlDef: "INTEGER NOT NULL DEFAULT 2800" },
     ]);
@@ -379,7 +412,7 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
       .run()
       .catch(() => {});
 
-    await ensureAdditiveColumns(db, "article_jobs", [
+    const jobColsOk = await ensureAdditiveColumns(db, "article_jobs", [
       { name: "last_heartbeat_at", sqlDef: "TEXT" },
       { name: "last_progress_at", sqlDef: "TEXT" },
       { name: "execution_id", sqlDef: "TEXT" },
@@ -421,7 +454,7 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
       { name: "expansion_retry_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
     ]);
 
-    await ensureAdditiveColumns(db, "job_steps", [
+    const stepColsOk = await ensureAdditiveColumns(db, "job_steps", [
       { name: "execution_type", sqlDef: "TEXT NOT NULL DEFAULT 'pending'" },
       { name: "execution_state", sqlDef: "TEXT NOT NULL DEFAULT 'waiting'" },
       { name: "last_heartbeat_at", sqlDef: "TEXT" },
@@ -565,6 +598,10 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
           .catch(() => {});
       }
     } catch {}
+
+    if ((!settingsColsOk || !jobColsOk || !stepColsOk) && typeof db === "object" && db !== null) {
+      RUNTIME_SCHEMA_READY_CACHE.delete(db);
+    }
   })();
 
   if (typeof db === "object" && db !== null) {

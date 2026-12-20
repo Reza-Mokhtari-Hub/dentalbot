@@ -24,6 +24,7 @@ import { recoverWaitingJobs, runScheduledAiMaintenance } from "../src/ai/mainten
 import {
   createArticleJob,
   detectAndRecoverStalledJobs,
+  isJobStalled,
   MIN_STAGE_BUDGET_MS,
   resolveTargetAndMinWords,
   runArticleJobPipeline,
@@ -1723,6 +1724,135 @@ describe("Production Activity Log CSV Fixes Regression", () => {
       keywords: ["پوشش مستقیم پالپ", "بیوسرامیک", "Biodentine", "MTA"],
     });
     assert.equal(specific.passed, true);
+  });
+
+  it("retries ensureWorkerRuntimeSchemaAndPrompt after transient failure instead of caching broken no-op", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange(4));
+    let failOnce = true;
+    const flakyDb = {
+      ...db,
+      prepare(query: string) {
+        if (failOnce && query.includes("PRAGMA table_info(article_jobs)")) {
+          failOnce = false;
+          return {
+            bind() {
+              return this;
+            },
+            async first() {
+              throw new Error("Transient D1 busy");
+            },
+            async all() {
+              throw new Error("Transient D1 busy");
+            },
+            async run() {
+              throw new Error("Transient D1 busy");
+            },
+          };
+        }
+        return db.prepare(query);
+      },
+    };
+
+    await ensureWorkerRuntimeSchemaAndPrompt(flakyDb as any);
+    // Second call must retry because the first run failed on article_jobs PRAGMA and evicted cache
+    await ensureWorkerRuntimeSchemaAndPrompt(flakyDb as any);
+
+    const jobCols = await db.prepare("PRAGMA table_info(article_jobs)").all<{ name: string }>();
+    const jobColSet = new Set(jobCols.results.map((r) => r.name));
+    assert.ok(jobColSet.has("last_heartbeat_at"), "Expected article_jobs.last_heartbeat_at to be healed on retry");
+    assert.ok(jobColSet.has("stalled_count"), "Expected article_jobs.stalled_count to be healed on retry");
+  });
+
+  it("does not prematurely mark a running step stalled at 103s when last_heartbeat_at is null but ageMs < 120s", () => {
+    const now = new Date("2026-12-20T20:23:25.000Z");
+    const startedAt = new Date(now.getTime() - 103_000).toISOString();
+    const expiredLease = new Date(now.getTime() - 13_000).toISOString();
+
+    const notYetStalled = isJobStalled(
+      { status: "researching", current_stage: "research_synthesis", lease_expires_at: expiredLease, started_at: startedAt },
+      [{ step_name: "research_synthesis", status: "running", started_at: startedAt, last_heartbeat_at: null }],
+      now,
+      120_000
+    );
+    assert.equal(notYetStalled.stalled, false);
+
+    const stalledAt125s = isJobStalled(
+      { status: "researching", current_stage: "research_synthesis", lease_expires_at: expiredLease, started_at: startedAt },
+      [
+        {
+          step_name: "research_synthesis",
+          status: "running",
+          started_at: new Date(now.getTime() - 125_000).toISOString(),
+          last_heartbeat_at: null,
+        },
+      ],
+      now,
+      120_000
+    );
+    assert.equal(stalledAt125s.stalled, true);
+  });
+
+  it("uses Persian recovery message on legacy schema and exposes schemaOk diagnostics on GET /health", async () => {
+    const legacyDb = await createLocalNodeD1Database(":memory:", loadMigrationsRange(4));
+    await ensureAutomationSeedData(legacyDb);
+
+    const jobId = await createArticleJob(legacyDb, {
+      triggerType: "manual",
+      categoryId: "cat-impl",
+      categoryName: "ایمپلنتولوژی",
+      requestedTopic: "پروتکل جراحی ایمپلنت در فک پایین",
+      contentDepth: "standard",
+    });
+    await legacyDb
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'writing', current_stage = 'drafting',
+             lease_expires_at = '2020-01-01T00:01:00.000Z', updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+    await legacyDb
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running', started_at = '2020-01-01T00:00:00.000Z'
+         WHERE job_id = ? AND step_name = 'drafting'`
+      )
+      .bind(jobId)
+      .run();
+
+    await detectAndRecoverStalledJobs(
+      { DB: legacyDb, ENCRYPTION_MASTER_KEY: MASTER_KEY },
+      { now: new Date("2026-12-20T12:00:00.000Z"), autoResume: false }
+    );
+    const recoveredJob = await legacyDb
+      .prepare("SELECT error_summary FROM article_jobs WHERE id = ?")
+      .bind(jobId)
+      .first<{ error_summary: string | null }>();
+    assert.ok(
+      !String(recoveredJob?.error_summary || "").includes("Recovered from stale execution in"),
+      `Unexpected English legacy summary: ${recoveredJob?.error_summary}`
+    );
+    assert.ok(String(recoveredJob?.error_summary || "").includes("drafting"));
+
+    // Verify /health reports missing columns on legacy DB, then schemaOk=true after healing
+    const legacyHealthRes = await handleWorkerRequest(
+      new Request("https://worker.example/health"),
+      { DB: legacyDb, ENCRYPTION_MASTER_KEY: MASTER_KEY }
+    );
+    const legacyHealth = (await legacyHealthRes.json()) as any;
+    assert.equal(legacyHealth.schemaOk, false);
+    assert.ok(Array.isArray(legacyHealth.missingColumns) && legacyHealth.missingColumns.includes("article_jobs.last_heartbeat_at"));
+    assert.equal(legacyHealth.buildTag, "2026-12-20-root-cause-fix");
+
+    await ensureWorkerRuntimeSchemaAndPrompt(legacyDb);
+    const healedHealthRes = await handleWorkerRequest(
+      new Request("https://worker.example/health"),
+      { DB: legacyDb, ENCRYPTION_MASTER_KEY: MASTER_KEY }
+    );
+    const healedHealth = (await healedHealthRes.json()) as any;
+    assert.equal(healedHealth.schemaOk, true);
+    assert.deepEqual(healedHealth.missingColumns, []);
   });
 });
 
