@@ -219,13 +219,13 @@ export const MAX_CONTINUATION_HOPS = computeMaxContinuationHops({
 });
 
 export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
-  topic_selection: 10_000,
+  topic_selection: 18_000,
   research: 18_000,
-  research_synthesis: 12_000,
-  outlining: 12_000,
-  drafting: 16_000,
-  independent_review: 12_000,
-  revision: 16_000,
+  research_synthesis: 18_000,
+  outlining: 18_000,
+  drafting: 18_000,
+  independent_review: 18_000,
+  revision: 18_000,
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
@@ -2068,7 +2068,13 @@ export async function detectAndRecoverStalledJobs(
     autoResume?: boolean;
     adapterFactory?: AdapterFactory;
     dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
-    runPipelineFn?: (args: { env: WorkerEnv; jobId: string; adapterFactory?: AdapterFactory }) => Promise<unknown>;
+    runPipelineFn?: (args: {
+      env: WorkerEnv;
+      jobId: string;
+      adapterFactory?: AdapterFactory;
+      maxInvocationDurationMs?: number;
+      dispatchContinuation?: (req: ContinuationDispatchRequest) => Promise<void>;
+    }) => Promise<unknown>;
   }
 ): Promise<{
   checkedCount: number;
@@ -2306,7 +2312,24 @@ export async function detectAndRecoverStalledJobs(
           });
           dispatchedStaleOk = true;
         } catch (err) {
-          console.error(JSON.stringify({ event: "DISPATCH_CONTINUATION_FAILED", jobId: job.id, error: String(err) }));
+          const errMsg = redactSensitiveString(String((err as any)?.message || err));
+          console.error(JSON.stringify({ event: "DISPATCH_CONTINUATION_FAILED", jobId: job.id, error: errMsg }));
+          await logJob(
+            db,
+            String(job.id),
+            "warn",
+            "pipeline",
+            `Stale recovery continuation dispatch failed (${resumeStepName}): ${errMsg}`
+          ).catch(() => {});
+          await recordActivityLog(db, {
+            severity: "WARNING",
+            category: "retry",
+            action: "stale_dispatch_failed",
+            description: `ارسال درخواست ادامه برای کار بازیابی‌شده ${job.id} در مرحله ${resumeStepName} ناموفق بود: ${errMsg.slice(0, 240)}`,
+            status: "warning",
+            jobId: String(job.id),
+            errorCode: "STALE_DISPATCH_FAILED",
+          }).catch(() => {});
         }
       }
       if (dispatchedStaleOk) {
@@ -2318,9 +2341,21 @@ export async function detectAndRecoverStalledJobs(
             env,
             jobId: String(job.id),
             adapterFactory: options.adapterFactory,
+            maxInvocationDurationMs: 25_000,
+            dispatchContinuation: undefined,
           })
-          .catch((err) => {
-            console.error(JSON.stringify({ event: "STALE_RESUME_PIPELINE_FAILED", jobId: job.id, error: String(err) }));
+          .catch(async (err) => {
+            const errMsg = redactSensitiveString(String((err as any)?.message || err));
+            console.error(JSON.stringify({ event: "STALE_RESUME_PIPELINE_FAILED", jobId: job.id, error: errMsg }));
+            await recordActivityLog(db, {
+              severity: "ERROR",
+              category: "generation",
+              action: "stale_resume_pipeline_failed",
+              description: `خطا در اجرای مجدد کار بازیابی‌شده ${job.id}: ${errMsg.slice(0, 240)}`,
+              status: "failed",
+              jobId: String(job.id),
+              errorCode: "STALE_RESUME_PIPELINE_FAILED",
+            }).catch(() => {});
           });
       }
     }
@@ -2426,14 +2461,24 @@ export async function processQueuedJobs(
         dispatchedRemotely = true;
       } catch (err) {
         dispatchAttemptFailed = true;
-        console.error(JSON.stringify({ event: "CRON_DISPATCH_FAILED", jobId: row.id, error: String(err) }));
+        const errMsg = redactSensitiveString(String((err as any)?.message || err));
+        console.error(JSON.stringify({ event: "CRON_DISPATCH_FAILED", jobId: row.id, error: errMsg }));
         await logJob(
           db,
           row.id,
           "warn",
           "pipeline",
-          `Cron continuation dispatch failed (${row.current_stage || "topic_selection"}); falling back to inline execution: ${String(err)}`
+          `Cron continuation dispatch failed (${row.current_stage || "topic_selection"}); falling back to inline execution: ${errMsg}`
         ).catch(() => {});
+        await recordActivityLog(db, {
+          severity: "WARNING",
+          category: "retry",
+          action: "cron_dispatch_failed",
+          description: `ارسال درخواست ادامه از Cron برای کار ${row.id} ناموفق بود؛ اجرای مستقیم جایگزین می‌شود: ${errMsg.slice(0, 240)}`,
+          status: "warning",
+          jobId: row.id,
+          errorCode: "CRON_DISPATCH_FAILED",
+        }).catch(() => {});
       }
     }
 
@@ -3197,7 +3242,17 @@ export async function runArticleJobPipeline(params: {
           triggerSource: "stage_yield",
         })
         .catch(async (err) => {
-          await logJob(db, jobId, "warn", "pipeline", `Continuation subrequest dispatch failed (${nextStepName}); Cron fallback will resume: ${String(err)}`);
+          const errMsg = redactSensitiveString(String((err as any)?.message || err));
+          await logJob(db, jobId, "warn", "pipeline", `Continuation subrequest dispatch failed (${nextStepName}); Cron fallback will resume: ${errMsg}`);
+          await recordActivityLog(db, {
+            severity: "WARNING",
+            category: "retry",
+            action: "continuation_dispatch_failed",
+            description: `ارسال درخواست ادامه برای مرحله ${nextStepName} ناموفق بود؛ Cron بعدی ادامه را بر عهده می‌گیرد: ${errMsg.slice(0, 240)}`,
+            status: "warning",
+            jobId,
+            errorCode: "CONTINUATION_DISPATCH_FAILED",
+          }).catch(() => {});
         });
     }
     return { status: "queued" as JobStatus, continued: true, nextStep: nextStepName };

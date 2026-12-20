@@ -37,7 +37,12 @@ export interface MaintenanceSummary {
 export async function runScheduledAiMaintenance(
   env: WorkerEnv,
   now = new Date(),
-  options?: { force?: boolean; adapterFactory?: AdapterFactory }
+  options?: {
+    force?: boolean;
+    adapterFactory?: AdapterFactory;
+    maxProbes?: number;
+    skipProbingIfPendingJobs?: boolean;
+  }
 ): Promise<Omit<MaintenanceSummary, "waitingJobsChecked" | "waitingJobsResumed" | "resumedJobIds">> {
   const db = env.DB;
   const config = await getAiOrchestrationConfig(db);
@@ -85,7 +90,24 @@ export async function runScheduledAiMaintenance(
   let probedModelsCount = 0;
   let recoveredHealthyCount = 0;
 
-  if (hasMh) {
+  const requestedMaxProbes =
+    typeof options?.maxProbes === "number" ? Math.max(0, Math.min(4, Math.floor(options.maxProbes))) : 2;
+  let effectiveMaxProbes = requestedMaxProbes;
+
+  if (options?.skipProbingIfPendingJobs && !options?.force && effectiveMaxProbes > 0) {
+    const pendingRow = await db
+      .prepare(
+        `SELECT COUNT(*) as cnt FROM article_jobs
+         WHERE status IN ('queued', 'planning', 'researching', 'outlining', 'writing', 'reviewing', 'revising', 'quality_check', 'submitting', 'running')`
+      )
+      .first<{ cnt: number }>()
+      .catch(() => null);
+    if (pendingRow && Number(pendingRow.cnt || 0) > 0) {
+      effectiveMaxProbes = 0;
+    }
+  }
+
+  if (hasMh && effectiveMaxProbes > 0) {
     const nowIso = now.toISOString();
     const unknownCutoff = new Date(now.getTime() - config.maintenance.unknownRecheckMinutes * 60_000).toISOString();
     const healthyCutoff = new Date(now.getTime() - config.maintenance.healthyRecheckHours * 3600_000).toISOString();
@@ -101,7 +123,7 @@ export async function runScheduledAiMaintenance(
            ) THEN 0 ELSE 1 END ASC,`
       : "";
 
-    // Tiered bounded checks (max 4 probes per cron tick to protect free quotas):
+    // Tiered bounded checks (default max 2 probes per cron tick so Cron stays well within Worker wall-clock budget):
     // Stored preferred models are prioritized first so rank-1 degradation is detected promptly.
     // Priority 1: Expired cooldown / quota reset pending
     // Priority 2: Unknown models never tested
@@ -117,6 +139,8 @@ export async function runScheduledAiMaintenance(
            AND pm.is_enabled = 1
            AND mh.is_archived = 0
            AND mh.is_deprecated = 0
+           AND COALESCE(mh.health_status, 'unknown') != 'deprecated'
+           AND COALESCE(pm.health_status, 'unknown') != 'deprecated'
            AND COALESCE(pm.supports_embeddings, 0) = 0
            AND COALESCE(ph.status, 'unknown') != 'configuration_missing'
            AND mh.audit_classification NOT IN ('AUTHENTICATION_FAILED', 'INVALID_CONFIGURATION', 'CONFIGURATION_MISSING', 'MODEL_NOT_FOUND', 'MODEL_DEPRECATED', 'MODEL_DUPLICATE')
@@ -134,9 +158,9 @@ export async function runScheduledAiMaintenance(
              WHEN mh.health_status = 'unknown' THEN 3
              ELSE 4
            END ASC
-         LIMIT 4`
+         LIMIT ?`
       )
-      .bind(nowIso, nowIso, unknownCutoff, healthyCutoff)
+      .bind(nowIso, nowIso, unknownCutoff, healthyCutoff, effectiveMaxProbes)
       .all<{ provider_id: string; model_id: string; health_status: string }>();
 
     for (const c of candidates.results) {
@@ -388,8 +412,17 @@ export async function recoverWaitingJobs(
     adapterFactory: params.adapterFactory,
     dispatchContinuation: params.dispatchContinuation,
     runPipelineFn: params.skipInlineExecution ? undefined : params.runPipelineFn,
-  }).catch((err) => {
-    console.error(JSON.stringify({ event: "MAINTENANCE_STALLED_RECOVERY_ERROR", error: String(err) }));
+  }).catch(async (err) => {
+    const errMsg = String((err as any)?.message || err);
+    console.error(JSON.stringify({ event: "MAINTENANCE_STALLED_RECOVERY_ERROR", error: errMsg }));
+    await recordActivityLog(db, {
+      severity: "ERROR",
+      category: "retry",
+      action: "stalled_recovery_error",
+      description: `خطا در بررسی و بازیابی کارهای متوقف‌شده: ${errMsg.slice(0, 300)}`,
+      status: "failed",
+      errorCode: "MAINTENANCE_STALLED_RECOVERY_ERROR",
+    }).catch(() => {});
     return {
       checkedCount: 0,
       recoveredCount: 0,
@@ -413,8 +446,17 @@ export async function recoverWaitingJobs(
           preferContinuationDispatch: params.preferContinuationDispatch ?? true,
           skipInlineFallback: params.skipInlineExecution,
           runPipelineFn: params.runPipelineFn,
-        }).catch((err) => {
-          console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: String(err) }));
+        }).catch(async (err) => {
+          const errMsg = String((err as any)?.message || err);
+          console.error(JSON.stringify({ event: "MAINTENANCE_QUEUED_PROCESS_ERROR", error: errMsg }));
+          await recordActivityLog(db, {
+            severity: "ERROR",
+            category: "retry",
+            action: "queued_process_error",
+            description: `خطا در پردازش صف کارهای در انتظار: ${errMsg.slice(0, 300)}`,
+            status: "failed",
+            errorCode: "MAINTENANCE_QUEUED_PROCESS_ERROR",
+          }).catch(() => {});
           return { queuedFound: 0, queuedProcessed: 0, jobIds: [] as string[] };
         });
 
@@ -550,17 +592,42 @@ export async function recoverWaitingJobs(
           triggerSource: "waiting_recovery",
         });
         dispatchedWaiting = true;
-      } catch {
+      } catch (err) {
         dispatchedWaiting = false;
+        const errMsg = String((err as any)?.message || err);
+        console.error(JSON.stringify({ event: "WAITING_DISPATCH_FAILED", jobId: job.id, error: errMsg }));
+        await recordActivityLog(db, {
+          severity: "WARNING",
+          category: "retry",
+          action: "waiting_dispatch_failed",
+          description: `ارسال درخواست ادامه برای کار در انتظار ${job.id} ناموفق بود؛ از اجرای مستقیم یا Cron بعدی استفاده می‌شود: ${errMsg.slice(0, 240)}`,
+          status: "warning",
+          jobId: job.id,
+          errorCode: "WAITING_DISPATCH_FAILED",
+        }).catch(() => {});
       }
     }
     if (!dispatchedWaiting && !params.skipInlineExecution) {
-      await params.runPipelineFn({
-        env,
-        jobId: job.id,
-        adapterFactory: params.adapterFactory,
-        dispatchContinuation: undefined,
-      });
+      await params
+        .runPipelineFn({
+          env,
+          jobId: job.id,
+          adapterFactory: params.adapterFactory,
+          maxInvocationDurationMs: 25_000,
+          dispatchContinuation: undefined,
+        })
+        .catch(async (err) => {
+          const errMsg = String((err as any)?.message || err);
+          await recordActivityLog(db, {
+            severity: "ERROR",
+            category: "generation",
+            action: "waiting_inline_resume_failed",
+            description: `خطا در اجرای مجدد کار ${job.id}: ${errMsg.slice(0, 240)}`,
+            status: "failed",
+            jobId: job.id,
+            errorCode: "WAITING_INLINE_RESUME_FAILED",
+          }).catch(() => {});
+        });
     }
   }
 

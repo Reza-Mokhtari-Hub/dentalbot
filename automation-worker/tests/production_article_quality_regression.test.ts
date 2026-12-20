@@ -19,13 +19,15 @@ import {
   evaluateArticleQuality,
   validateOutlineStructure,
 } from "../src/editorial/quality.ts";
-import { recoverWaitingJobs } from "../src/ai/maintenance.ts";
+import { recoverWaitingJobs, runScheduledAiMaintenance } from "../src/ai/maintenance.ts";
 import {
   createArticleJob,
   detectAndRecoverStalledJobs,
+  MIN_STAGE_BUDGET_MS,
   resolveTargetAndMinWords,
   runArticleJobPipeline,
 } from "../src/jobs/pipeline.ts";
+import { handleWorkerRequest } from "../src/router.ts";
 import type { AIProviderAdapter } from "../src/providers/adapters.ts";
 import {
   buildResearchSubQueries,
@@ -1419,3 +1421,219 @@ describe("Cross-Hop Resumability & Self-Healing Schema Regression", () => {
     assert.equal(res.queuedProcessed, 0);
   });
 });
+
+describe("Production Activity Log CSV Fixes Regression", () => {
+  it("runScheduledAiMaintenance defers model probing when pending jobs exist and caps default probes at 2", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+
+    const enc = await encryptSecret("sk-maint-key-123456", MASTER_KEY);
+    await db
+      .prepare(
+        `INSERT INTO providers (id, slug, name, category, protocol, base_url, billing_tier, encrypted_api_key, key_iv, key_mask, is_enabled)
+         VALUES ('prov-m', 'gemini', 'Maint Prov', 'primary', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'free_tier', ?, ?, 'AIza***', 1)`
+      )
+      .bind(enc.ciphertext, enc.iv)
+      .run();
+    for (let i = 1; i <= 4; i++) {
+      await db
+        .prepare(
+          `INSERT INTO provider_models (id, provider_id, model_id, display_name, is_enabled, is_free_tier, supports_json, context_window)
+           VALUES (?, 'prov-m', ?, ?, 1, 1, 1, 1000000)`
+        )
+        .bind(`pm-m-${i}`, `maint-model-${i}`, `Maint Model ${i}`)
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO model_health (provider_id, model_id, audit_classification, health_status, is_archived, is_deprecated)
+           VALUES ('prov-m', ?, 'UNKNOWN', 'unknown', 0, 0)`
+        )
+        .bind(`maint-model-${i}`)
+        .run();
+    }
+    await db
+      .prepare(
+        `INSERT INTO bot_kv_settings (key, value_json, updated_at)
+         VALUES ('ai_maintenance_state', ?, datetime('now'))`
+      )
+      .bind(JSON.stringify({ lastDiscoveryAt: new Date("2026-12-20T12:00:00.000Z").toISOString() }))
+      .run();
+
+    const env: WorkerEnv = { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY };
+    const probeCalls: string[] = [];
+    const adapterFactory = (): AIProviderAdapter => ({
+      getCapabilities: () => ({ supportsModelDiscovery: false, supportsJsonMode: true, supportsEmbeddings: false, supportsUsageHeaders: false }),
+      listModels: async () => [],
+      testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
+      classifyError: () => ({ category: "unknown", httpStatus: 500, retryable: false, skipModelImmediately: false, retryAfterSeconds: null, message: "err" }),
+      generateText: async (modelId) => {
+        probeCalls.push(modelId);
+        return {
+          text: "OK",
+          latencyMs: 5,
+          finishReason: "stop",
+          promptTokens: 2,
+          completionTokens: 2,
+          totalTokens: 4,
+          estimatedCostUsd: 0,
+          isCostEstimated: false,
+        };
+      },
+      generateStructuredOutput: async <T>() => {
+        throw new Error("unused");
+      },
+    });
+
+    // Insert a queued job -> skipProbingIfPendingJobs must defer all background probes
+    await createArticleJob(db, {
+      triggerType: "scheduled",
+      contentDepth: "deep",
+    });
+
+    const deferred = await runScheduledAiMaintenance(env, new Date("2026-12-20T12:05:00.000Z"), {
+      skipProbingIfPendingJobs: true,
+      adapterFactory,
+    });
+    assert.equal(deferred.probedModelsCount, 0);
+    assert.equal(probeCalls.length, 0);
+
+    // Clear queued job -> default maxProbes caps probes at 2 (never 4)
+    await db.prepare("UPDATE article_jobs SET status = 'completed'").run();
+    const idleRun = await runScheduledAiMaintenance(env, new Date("2026-12-20T12:05:00.000Z"), {
+      skipProbingIfPendingJobs: true,
+      adapterFactory,
+    });
+    assert.equal(idleRun.probedModelsCount, 2);
+    assert.equal(probeCalls.length, 2);
+  });
+
+  it("detectAndRecoverStalledJobs logs stale_dispatch_failed and bounds inline fallback duration", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+
+    const jobId = await createArticleJob(db, {
+      triggerType: "scheduled",
+      requestedTopic: "مدیریت خطای اپکس لوکیتور در کانال کلسیفیده",
+      contentDepth: "deep",
+    });
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'running', current_stage = 'outlining', execution_id = 'exec-fail-disp',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z',
+             updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running', execution_state = 'running', execution_id = 'exec-fail-disp',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z'
+         WHERE job_id = ? AND step_name = 'outlining'`
+      )
+      .bind(jobId)
+      .run();
+
+    let fallbackBudgetSeen: number | undefined;
+    await detectAndRecoverStalledJobs(
+      { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY },
+      {
+        now: new Date("2026-12-20T12:00:00.000Z"),
+        dispatchContinuation: async () => {
+          throw new Error("Continuation endpoint returned HTTP 404: error code: 1042");
+        },
+        runPipelineFn: async (args) => {
+          fallbackBudgetSeen = args.maxInvocationDurationMs;
+          return { status: "queued" };
+        },
+      }
+    );
+
+    assert.equal(fallbackBudgetSeen, 25_000);
+    const logRow = await db
+      .prepare(
+        "SELECT action, error_code FROM activity_logs WHERE job_id = ? AND action = 'stale_dispatch_failed' LIMIT 1"
+      )
+      .bind(jobId)
+      .first<{ action: string; error_code: string | null }>();
+    assert.equal(logRow?.action, "stale_dispatch_failed");
+    assert.equal(logRow?.error_code, "STALE_DISPATCH_FAILED");
+  });
+
+  it("POST /api/v1/providers returns 409 PROVIDER_ALREADY_CONNECTED on case-insensitive duplicate slug instead of 500", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+
+    const env: WorkerEnv = {
+      DB: db,
+      ENCRYPTION_MASTER_KEY: MASTER_KEY,
+    };
+    const setupRes = await handleWorkerRequest(
+      new Request("https://bot.dentalfy.ir/api/v1/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "StrongPassword123!", displayName: "Admin" }),
+      }),
+      env
+    );
+    const { sessionToken } = (await setupRes.json()) as { sessionToken: string };
+    assert.ok(sessionToken);
+
+    const req1 = new Request("https://bot.dentalfy.ir/api/v1/providers", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        slug: "google-gemini",
+        name: "Google Gemini",
+        protocol: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: "AIzaSyTestKey1234567890",
+      }),
+    });
+    const res1 = await handleWorkerRequest(req1, env);
+    assert.equal(res1.status, 201);
+
+    const req2 = new Request("https://bot.dentalfy.ir/api/v1/providers", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        slug: "GOOGLE-GEMINI",
+        name: "Google Gemini Duplicate",
+        protocol: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: "AIzaSyTestKey9876543210",
+      }),
+    });
+    const res2 = await handleWorkerRequest(req2, env);
+    assert.equal(res2.status, 409);
+    const json2 = (await res2.json()) as { code?: string };
+    assert.equal(json2.code, "PROVIDER_ALREADY_CONNECTED");
+  });
+
+  it("MIN_STAGE_BUDGET_MS prevents starved AI hops after earlier stages", () => {
+    for (const stage of [
+      "topic_selection",
+      "research_synthesis",
+      "outlining",
+      "drafting",
+      "independent_review",
+      "revision",
+    ]) {
+      assert.ok(
+        MIN_STAGE_BUDGET_MS[stage] >= 18_000,
+        `Expected MIN_STAGE_BUDGET_MS.${stage} >= 18000, got ${MIN_STAGE_BUDGET_MS[stage]}`
+      );
+    }
+  });
+});
+

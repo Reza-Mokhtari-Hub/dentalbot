@@ -570,10 +570,24 @@ export async function handleWorkerRequest(
       return respond({ success: true, jobId: contJobId, result });
     }
 
+    const loggedPipelineCall = pipelineCall.catch(async (err) => {
+      const errMsg = redactSensitiveString(String((err as any)?.message || err));
+      console.error(JSON.stringify({ event: "CONTINUATION_PIPELINE_ERROR", jobId: contJobId, error: errMsg }));
+      await recordActivityLog(db, {
+        severity: "ERROR",
+        category: "generation",
+        action: "continuation_pipeline_error",
+        description: `خطای پیش‌بینی‌نشده در اجرای ادامه کار ${contJobId}: ${errMsg.slice(0, 260)}`,
+        status: "failed",
+        jobId: contJobId,
+        errorCode: "CONTINUATION_PIPELINE_ERROR",
+      }).catch(() => {});
+    });
+
     if (options?.waitUntil) {
-      options.waitUntil(pipelineCall);
+      options.waitUntil(loggedPipelineCall);
     } else {
-      void pipelineCall;
+      void loggedPipelineCall;
     }
 
     return respond(
@@ -1103,56 +1117,76 @@ export async function handleWorkerRequest(
       const id = `prov-${slug || "custom"}-${Date.now()}`;
       const finalSlug = slug || `custom-${Date.now()}`;
 
-      if (slug) {
-        const existingSameSlug = await db
-          .prepare("SELECT id, name FROM providers WHERE slug = ?")
-          .bind(finalSlug)
-          .first<{ id: string; name: string }>();
-        if (existingSameSlug) {
+      const existingSameSlug = await db
+        .prepare("SELECT id, name FROM providers WHERE LOWER(slug) = LOWER(?) LIMIT 1")
+        .bind(finalSlug)
+        .first<{ id: string; name: string }>();
+      if (existingSameSlug) {
+        return respond(
+          {
+            success: false,
+            code: "PROVIDER_ALREADY_CONNECTED",
+            existingProviderId: existingSameSlug.id,
+            existingProviderName: existingSameSlug.name,
+            error: `ارائه‌دهنده ${existingSameSlug.name} قبلاً متصل شده است. برای افزودن حساب دیگر از بخش «مدیریت کلیدهای API» همین ارائه‌دهنده کلید جدید اضافه کنید.`,
+          },
+          409
+        );
+      }
+
+      try {
+        await db
+          .prepare(
+            `INSERT INTO providers (
+               id, slug, name, category, protocol, base_url, docs_url, api_key_page_url,
+               pricing_url, model_catalog_url, billing_tier, trial_available,
+               requires_payment_warning, limitations, encrypted_api_key, key_iv,
+               key_mask, is_enabled, is_custom
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            id,
+            finalSlug,
+            name,
+            catalogMatch ? "built_in" : "custom",
+            protocol,
+            urlCheck.url,
+            String(body.docsUrl || catalogMatch?.docsUrl || ""),
+            String(body.apiKeyPageUrl || catalogMatch?.apiKeyPageUrl || ""),
+            String(body.pricingUrl || catalogMatch?.pricingUrl || ""),
+            String(body.modelCatalogUrl || catalogMatch?.modelCatalogUrl || ""),
+            String(body.billingTier || catalogMatch?.billingTier || "unknown"),
+            catalogMatch?.trialAvailable ? 1 : 0,
+            catalogMatch?.requiresPaymentWarning ? 1 : 0,
+            String(body.limitations || catalogMatch?.limitations || ""),
+            encryptedApiKey,
+            keyIv,
+            keyMask,
+            body.isEnabled === false ? 0 : 1,
+            catalogMatch ? 0 : 1
+          )
+          .run();
+      } catch (insertErr: any) {
+        const errMsg = String(insertErr?.message || insertErr || "");
+        if (/UNIQUE constraint failed:\s*providers\.slug|SQLITE_CONSTRAINT_UNIQUE/i.test(errMsg)) {
+          const dup = await db
+            .prepare("SELECT id, name FROM providers WHERE LOWER(slug) = LOWER(?) LIMIT 1")
+            .bind(finalSlug)
+            .first<{ id: string; name: string }>()
+            .catch(() => null);
           return respond(
             {
               success: false,
               code: "PROVIDER_ALREADY_CONNECTED",
-              existingProviderId: existingSameSlug.id,
-              existingProviderName: existingSameSlug.name,
-              error: `ارائه‌دهنده ${existingSameSlug.name} قبلاً متصل شده است. برای افزودن حساب دیگر از بخش «مدیریت کلیدهای API» همین ارائه‌دهنده کلید جدید اضافه کنید.`,
+              existingProviderId: dup?.id || null,
+              existingProviderName: dup?.name || name,
+              error: `ارائه‌دهنده ${dup?.name || name} قبلاً متصل شده است. برای افزودن حساب دیگر از بخش «مدیریت کلیدهای API» همین ارائه‌دهنده کلید جدید اضافه کنید.`,
             },
             409
           );
         }
+        throw insertErr;
       }
-
-      await db
-        .prepare(
-          `INSERT INTO providers (
-             id, slug, name, category, protocol, base_url, docs_url, api_key_page_url,
-             pricing_url, model_catalog_url, billing_tier, trial_available,
-             requires_payment_warning, limitations, encrypted_api_key, key_iv,
-             key_mask, is_enabled, is_custom
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          id,
-          finalSlug,
-          name,
-          catalogMatch ? "built_in" : "custom",
-          protocol,
-          urlCheck.url,
-          String(body.docsUrl || catalogMatch?.docsUrl || ""),
-          String(body.apiKeyPageUrl || catalogMatch?.apiKeyPageUrl || ""),
-          String(body.pricingUrl || catalogMatch?.pricingUrl || ""),
-          String(body.modelCatalogUrl || catalogMatch?.modelCatalogUrl || ""),
-          String(body.billingTier || catalogMatch?.billingTier || "unknown"),
-          catalogMatch?.trialAvailable ? 1 : 0,
-          catalogMatch?.requiresPaymentWarning ? 1 : 0,
-          String(body.limitations || catalogMatch?.limitations || ""),
-          encryptedApiKey,
-          keyIv,
-          keyMask,
-          body.isEnabled === false ? 0 : 1,
-          catalogMatch ? 0 : 1
-        )
-        .run();
 
       if (encryptedApiKey && keyIv && (await hasTable(db, "provider_api_keys"))) {
         const keyLabel = String(body.keyLabel || "").trim() || "کلید ۱ (اصلی)";
@@ -3047,8 +3081,21 @@ export async function handleWorkerRequest(
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
-      if (options?.waitUntil) options.waitUntil(runPromise);
-      else void runPromise;
+      const loggedRunPromise = runPromise.catch(async (err) => {
+        const errMsg = redactSensitiveString(String((err as any)?.message || err));
+        console.error(JSON.stringify({ event: "MANUAL_RETRY_PIPELINE_ERROR", jobId: id, error: errMsg }));
+        await recordActivityLog(db, {
+          severity: "ERROR",
+          category: "generation",
+          action: "manual_retry_pipeline_error",
+          description: `خطا در اجرای مجدد کار ${id}: ${errMsg.slice(0, 260)}`,
+          status: "failed",
+          jobId: id,
+          errorCode: "MANUAL_RETRY_PIPELINE_ERROR",
+        }).catch(() => {});
+      });
+      if (options?.waitUntil) options.waitUntil(loggedRunPromise);
+      else void loggedRunPromise;
       return respond({ success: true, jobId: id, status: "queued", dispatchedVia: "background" });
     }
 
@@ -3112,8 +3159,21 @@ export async function handleWorkerRequest(
         queueRecordId: prep.queueId,
         dispatchContinuation: canSelfDispatchContinuation ? dispatchContinuation : undefined,
       });
-      if (options?.waitUntil) options.waitUntil(runPromise);
-      else void runPromise;
+      const loggedExpansionPromise = runPromise.catch(async (err) => {
+        const errMsg = redactSensitiveString(String((err as any)?.message || err));
+        console.error(JSON.stringify({ event: "EXPANSION_RETRY_PIPELINE_ERROR", jobId: id, error: errMsg }));
+        await recordActivityLog(db, {
+          severity: "ERROR",
+          category: "generation",
+          action: "expansion_retry_pipeline_error",
+          description: `خطا در اجرای مجدد بسط محتوای کار ${id}: ${errMsg.slice(0, 260)}`,
+          status: "failed",
+          jobId: id,
+          errorCode: "EXPANSION_RETRY_PIPELINE_ERROR",
+        }).catch(() => {});
+      });
+      if (options?.waitUntil) options.waitUntil(loggedExpansionPromise);
+      else void loggedExpansionPromise;
       return respond({
         success: true,
         jobId: id,
@@ -4702,13 +4762,29 @@ export async function runScheduledCronTick(
     }
   }
 
-  // 0. Run tiered AI health maintenance & recover eligible waiting_for_provider / queued / stalled jobs
-  const aiMaintenance = await runScheduledAiMaintenance(env, now).catch(() => ({
-    discoveryRan: false,
-    discoveredProviders: 0,
-    probedModelsCount: 0,
-    recoveredHealthyCount: 0,
-  }));
+  // 0. Run tiered AI health maintenance (deferring probes whenever jobs are queued/active)
+  //    and recover eligible waiting_for_provider / queued / stalled jobs
+  const aiMaintenance = await runScheduledAiMaintenance(env, now, {
+    maxProbes: 2,
+    skipProbingIfPendingJobs: true,
+  }).catch(async (err) => {
+    const errMsg = redactSensitiveString(String((err as any)?.message || err));
+    console.error(JSON.stringify({ event: "CRON_AI_MAINTENANCE_ERROR", error: errMsg }));
+    await recordActivityLog(env.DB, {
+      severity: "WARNING",
+      category: "ai_provider",
+      action: "cron_ai_maintenance_error",
+      description: `خطا در بررسی دوره‌ای سلامت مدل‌ها: ${errMsg.slice(0, 260)}`,
+      status: "warning",
+      errorCode: "CRON_AI_MAINTENANCE_ERROR",
+    }).catch(() => {});
+    return {
+      discoveryRan: false,
+      discoveredProviders: 0,
+      probedModelsCount: 0,
+      recoveredHealthyCount: 0,
+    };
+  });
   const heavyMaintenanceFetches = aiMaintenance.discoveryRan || aiMaintenance.probedModelsCount >= 3;
   const waitingRecovery = await recoverWaitingJobs(env, {
     now,
@@ -4716,7 +4792,19 @@ export async function runScheduledCronTick(
     preferContinuationDispatch: true,
     skipInlineExecution: heavyMaintenanceFetches,
     runPipelineFn: runArticleJobPipeline,
-  }).catch(() => ({ waitingJobsChecked: 0, waitingJobsResumed: 0, resumedJobIds: [] as string[] }));
+  }).catch(async (err) => {
+    const errMsg = redactSensitiveString(String((err as any)?.message || err));
+    console.error(JSON.stringify({ event: "CRON_RECOVERY_ERROR", error: errMsg }));
+    await recordActivityLog(env.DB, {
+      severity: "ERROR",
+      category: "retry",
+      action: "cron_recovery_error",
+      description: `خطا در بازیابی خودکار کارهای در انتظار: ${errMsg.slice(0, 260)}`,
+      status: "failed",
+      errorCode: "CRON_RECOVERY_ERROR",
+    }).catch(() => {});
+    return { waitingJobsChecked: 0, waitingJobsResumed: 0, resumedJobIds: [] as string[] };
+  });
 
   // 1. Evaluate Automatic Weekly Performance Review & Retention Cleanup
   const weeklyTick = await evaluateWeeklyReportCron(env.DB, now).catch(() => ({
@@ -4940,8 +5028,19 @@ export async function runScheduledCronTick(
         triggerSource: "scheduled_cron",
       });
       dispatchedScheduled = true;
-    } catch {
+    } catch (err) {
       dispatchedScheduled = false;
+      const errMsg = redactSensitiveString(String((err as any)?.message || err));
+      console.error(JSON.stringify({ event: "SCHEDULED_DISPATCH_FAILED", jobId, error: errMsg }));
+      await recordActivityLog(env.DB, {
+        severity: "WARNING",
+        category: "scheduler",
+        action: "scheduled_dispatch_failed",
+        description: `ارسال درخواست ادامه برای کار زمان‌بندی‌شده ${jobId} ناموفق بود؛ Cron بعدی ادامه را بر عهده می‌گیرد: ${errMsg.slice(0, 240)}`,
+        status: "warning",
+        jobId,
+        errorCode: "SCHEDULED_DISPATCH_FAILED",
+      }).catch(() => {});
     }
     if (!dispatchedScheduled && !aiMaintenance.discoveryRan && aiMaintenance.probedModelsCount < 3) {
       await runArticleJobPipeline({
@@ -4968,8 +5067,19 @@ export async function runScheduledCronTick(
           triggerSource: "scheduled_cron",
         });
         dispatchedCleanly = true;
-      } catch {
+      } catch (err) {
         dispatchedCleanly = false;
+        const errMsg = redactSensitiveString(String((err as any)?.message || err));
+        console.error(JSON.stringify({ event: "SCHEDULED_DISPATCH_FAILED", jobId, error: errMsg }));
+        await recordActivityLog(env.DB, {
+          severity: "WARNING",
+          category: "scheduler",
+          action: "scheduled_dispatch_failed",
+          description: `ارسال درخواست ادامه برای کار زمان‌بندی‌شده ${jobId} ناموفق بود؛ اجرای مستقیم جایگزین می‌شود: ${errMsg.slice(0, 240)}`,
+          status: "warning",
+          jobId,
+          errorCode: "SCHEDULED_DISPATCH_FAILED",
+        }).catch(() => {});
       }
     }
     if (!dispatchedCleanly) {
