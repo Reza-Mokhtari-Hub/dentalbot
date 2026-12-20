@@ -19,7 +19,13 @@ import {
   evaluateArticleQuality,
   validateOutlineStructure,
 } from "../src/editorial/quality.ts";
-import { createArticleJob, resolveTargetAndMinWords, runArticleJobPipeline } from "../src/jobs/pipeline.ts";
+import { recoverWaitingJobs } from "../src/ai/maintenance.ts";
+import {
+  createArticleJob,
+  detectAndRecoverStalledJobs,
+  resolveTargetAndMinWords,
+  runArticleJobPipeline,
+} from "../src/jobs/pipeline.ts";
 import type { AIProviderAdapter } from "../src/providers/adapters.ts";
 import {
   buildResearchSubQueries,
@@ -869,5 +875,547 @@ describe("Production Article Quality Regression Suite", () => {
       `Expected all ${substantiveH2Count} substantive H2 sections reviewed across yield/resume, got ${reviewOutput.sectionReviews?.length}. H2s=${JSON.stringify(h2List)} vs Revs=${JSON.stringify(revList)}`
     );
     assert.equal(reviewedHeadings.length, substantiveH2Count);
+  });
+});
+
+describe("Cross-Hop Resumability & Self-Healing Schema Regression", () => {
+  it("ensureWorkerRuntimeSchemaAndPrompt heals pre-0005 D1 schema so stale recovery uses full visibility & continuation queue", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange(4));
+    await ensureWorkerRuntimeSchemaAndPrompt(db);
+
+    const jobColsRes = await db.prepare("PRAGMA table_info(article_jobs)").all<{ name: string }>();
+    const jobColNames = new Set(jobColsRes.results.map((r) => r.name));
+    for (const col of [
+      "last_heartbeat_at",
+      "last_progress_at",
+      "execution_id",
+      "worker_id",
+      "pause_reason",
+      "continuation_hop",
+      "needs_review_reason",
+    ]) {
+      assert.ok(jobColNames.has(col), `Expected article_jobs.${col} after self-healing`);
+    }
+
+    const qTable = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'job_continuation_queue'")
+      .first<{ name: string }>();
+    assert.equal(qTable?.name, "job_continuation_queue");
+
+    const jobId = await createArticleJob(db, {
+      triggerType: "manual",
+      categoryId: "cat-impl",
+      categoryName: "ایمپلنتولوژی",
+      requestedTopic: "برنامه ریزی ایمپلنت با CBCT",
+      contentDepth: "deep",
+    });
+
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'running', current_stage = 'outlining', execution_id = 'exec-stale-1',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z',
+             updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running', execution_state = 'running', execution_id = 'exec-stale-1',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z'
+         WHERE job_id = ? AND step_name = 'outlining'`
+      )
+      .bind(jobId)
+      .run();
+
+    const env: WorkerEnv = {
+      DB: db,
+      ENCRYPTION_MASTER_KEY: MASTER_KEY,
+    };
+    const dispatched: Array<{ jobId: string; nextStepName: string }> = [];
+    const stalledRes = await detectAndRecoverStalledJobs(env, {
+      now: new Date("2026-12-18T12:00:00.000Z"),
+      dispatchContinuation: async (p) => {
+        dispatched.push({ jobId: p.jobId, nextStepName: p.nextStepName });
+      },
+    });
+
+    assert.equal(stalledRes.recoveredCount, 1);
+    assert.deepEqual(stalledRes.dispatchedJobIds, [jobId]);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].nextStepName, "outlining");
+
+    const updatedJob = await db
+      .prepare("SELECT status, error_summary FROM article_jobs WHERE id = ?")
+      .bind(jobId)
+      .first<{ status: string; error_summary: string | null }>();
+    assert.equal(updatedJob?.status, "queued");
+    assert.ok(
+      !String(updatedJob?.error_summary || "").includes("Recovered from stale execution in"),
+      `Expected full-visibility recovery message instead of legacy fallback: ${updatedJob?.error_summary}`
+    );
+
+    const qRow = await db
+      .prepare("SELECT step_name, trigger_source FROM job_continuation_queue WHERE job_id = ?")
+      .bind(jobId)
+      .first<{ step_name: string; trigger_source: string }>();
+    assert.equal(qRow?.step_name, "outlining");
+    assert.equal(qRow?.trigger_source, "stale_recovery");
+  });
+
+  it("Stage 4 outlining checkpoints failed validation attempts & yields cleanly across hops without repeating attempt 1", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+    await db
+      .prepare(
+        "UPDATE automation_settings SET quality_threshold = 70, min_word_count_deep = 2400 WHERE id = 'default'"
+      )
+      .run();
+
+    const enc = await encryptSecret("sk-outline-key-123456", MASTER_KEY);
+    await db
+      .prepare(
+        `INSERT INTO providers (id, slug, name, category, protocol, base_url, billing_tier, encrypted_api_key, key_iv, key_mask, is_enabled)
+         VALUES ('prov-o', 'gemini', 'Outline Prov', 'primary', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'free_tier', ?, ?, 'AIza***', 1)`
+      )
+      .bind(enc.ciphertext, enc.iv)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO provider_models (id, provider_id, model_id, display_name, is_enabled, is_free_tier, supports_json, context_window)
+         VALUES ('pm-o', 'prov-o', 'outline-v1', 'Outline V1', 1, 1, 1, 1000000)`
+      )
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO task_model_routes (id, task_type, provider_id, model_id, priority_order, is_enabled, max_retries, timeout_ms)
+         VALUES ('rt-o', 'article_outlining', 'prov-o', 'outline-v1', 1, 1, 1, 15000)`
+      )
+      .run();
+
+    const env: WorkerEnv = { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY };
+    const jobId = await createArticleJob(db, {
+      triggerType: "manual",
+      categoryId: "cat-impl",
+      categoryName: "ایمپلنتولوژی",
+      requestedTopic: "ارزیابی سه‌بعدی CBCT در ایمپلنت‌های ناحیه استتیک",
+      contentDepth: "deep",
+    });
+
+    const refs = makeEndoRefs();
+    const topicPayload = {
+      title: "ارزیابی سه‌بعدی CBCT در ایمپلنت‌های ناحیه استتیک",
+      slug: "cbct-esthetic-implant",
+      subcategory: "CBCT",
+      educationalObjective: "بررسی دقیق استخوان با CBCT",
+      keywords: ["CBCT", "ایمپلنت"],
+      seoTitle: "ارزیابی سه‌بعدی CBCT در ایمپلنت",
+      seoDescription: "تحلیل CBCT در ایمپلنت.",
+      shouldProceed: true,
+    };
+    const researchPayload = {
+      queries: ["CBCT implant"],
+      references: refs,
+      evidenceQuality: "strong",
+      conflictSummary: "None",
+    };
+    const synthesisPayload = {
+      establishedFacts: ["CBCT ضخامت صفحه باکال را دقیق نشان می‌دهد [1]."],
+      uncertainties: [],
+      clinicalConsiderations: ["فاصله ایمن تا کانال عصبی [2]."],
+      educationalGaps: [],
+    };
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'queued', current_stage = 'outlining', title = ?, slug = ?
+         WHERE id = ?`
+      )
+      .bind(topicPayload.title, topicPayload.slug, jobId)
+      .run();
+    for (const [step, out] of [
+      ["topic_selection", topicPayload],
+      ["research", researchPayload],
+      ["research_synthesis", synthesisPayload],
+    ] as const) {
+      await db
+        .prepare(
+          `UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ?
+           WHERE job_id = ? AND step_name = ?`
+        )
+        .bind(JSON.stringify(out), jobId, step)
+        .run();
+    }
+
+    const fullRoles = [
+      { heading: "مقدمه و اهمیت ارزیابی سه‌بعدی", role: "intro_epidemiology", hasTable: false, requiresCaseStudy: false },
+      { heading: "آناتومی باکال و پاتوفیزیولوژی تحلیل استخوان", role: "pathology_mechanism", hasTable: false, requiresCaseStudy: false },
+      { heading: "جدول علل و ریسک‌فاکتورهای شکست ایمپلنت", role: "etiology_risk_factors", hasTable: true, requiresCaseStudy: false },
+      { heading: "پروتکل تصویربرداری، تشخیص و CBCT", role: "diagnosis_imaging", hasTable: false, requiresCaseStudy: false },
+      { heading: "جدول مقایسه بالینی روش‌های جراحی دیجیتال", role: "differential_comparison", hasTable: true, requiresCaseStudy: false },
+      { heading: "پروتکل پیشگیری از آسیب عصبی و پیامدهای عدم درمان", role: "prevention_protocol", hasTable: false, requiresCaseStudy: false },
+      { heading: "جدول گام‌به‌گام برنامه‌ریزی و مدیریت ایمپلنت", role: "step_by_step_management", hasTable: true, requiresCaseStudy: false },
+      { heading: "ابزارها، گاید جراحی و نکات عملی کنار صندلی (Chairside)", role: "materials_and_tools", hasTable: false, requiresCaseStudy: false },
+      { heading: "خطاهای رایج و عوارض در تفسیر CBCT", role: "common_errors_complications", hasTable: false, requiresCaseStudy: false },
+      { heading: "سناریوی بالینی فرضی (آموزشی)", role: "clinical_case_study", hasTable: false, requiresCaseStudy: true },
+      { heading: "پیش‌آگهی و پیگیری رادیوگرافیک", role: "prognosis_followup", hasTable: false, requiresCaseStudy: false },
+      { heading: "چک‌لیست خلاصه و جمع‌بندی نهایی", role: "summary_checklist_conclusion", hasTable: false, requiresCaseStudy: false },
+    ];
+
+    let outlineCallCount = 0;
+    let sawAttempt1FeedbackOnCall2 = false;
+    const adapterFactory = (): AIProviderAdapter => ({
+      getCapabilities: () => ({ supportsModelDiscovery: false, supportsJsonMode: true, supportsEmbeddings: false, supportsUsageHeaders: false }),
+      listModels: async () => [],
+      testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
+      classifyError: () => ({ category: "unknown", httpStatus: 500, retryable: false, skipModelImmediately: false, retryAfterSeconds: null, message: "unknown" }),
+      generateText: async () => ({
+        text: "",
+        latencyMs: 10,
+        finishReason: "stop",
+        promptTokens: 10,
+        completionTokens: 10,
+        totalTokens: 20,
+        estimatedCostUsd: 0,
+        isCostEstimated: false,
+      }),
+      generateStructuredOutput: async <T>(_modelId: string, req: { userPrompt: string }) => {
+        outlineCallCount++;
+        if (outlineCallCount === 1) {
+          await new Promise((r) => setTimeout(r, 45));
+          return {
+            data: {
+              title: topicPayload.title,
+              learningObjectives: ["هدف ۱"],
+              sections: fullRoles.slice(0, 4).map((s) => ({
+                heading: s.heading,
+                role: s.role,
+                subheadings: ["زیربخش ۱", "زیربخش ۲"],
+                keyPoints: ["نکته ۱"],
+                mustInclude: ["جزئیات"],
+                targetWordCount: 250,
+                plannedTables: 0,
+                referenceIndices: [1],
+              })),
+              includeTableOrChecklist: false,
+              plannedTablesCount: 0,
+              includeHypotheticalScenario: false,
+              keyTakeaways: ["نکته کلیدی"],
+            } as unknown as T,
+            raw: { text: "{}", latencyMs: 45, finishReason: "stop", promptTokens: 50, completionTokens: 100, totalTokens: 150, estimatedCostUsd: 0, isCostEstimated: false },
+          };
+        }
+        sawAttempt1FeedbackOnCall2 = (req.userPrompt || "").includes("PREVIOUS OUTLINE WAS REJECTED");
+        return {
+          data: {
+            title: topicPayload.title,
+            learningObjectives: ["هدف ۱", "هدف ۲"],
+            sections: fullRoles.map((s) => ({
+              heading: s.heading,
+              role: s.role,
+              subheadings: ["مبانی", "پروتکل"],
+              keyPoints: ["تحلیل بالینی"],
+              mustInclude: ["جزئیات بالینی"],
+              subQuestions: ["چگونه ارزیابی شود؟"],
+              requiredSpecifics: ["پروتکل عملی"],
+              targetWordCount: 260,
+              plannedTables: s.hasTable ? 1 : 0,
+              hasTable: s.hasTable,
+              referenceIndices: [1, 2],
+            })),
+            includeTableOrChecklist: true,
+            plannedTablesCount: 3,
+            includeHypotheticalScenario: true,
+            keyTakeaways: ["جمع‌بندی بالینی"],
+          } as unknown as T,
+          raw: { text: "{}", latencyMs: 25, finishReason: "stop", promptTokens: 50, completionTokens: 300, totalTokens: 350, estimatedCostUsd: 0, isCostEstimated: false },
+        };
+      },
+    });
+
+    const hop1 = await runArticleJobPipeline({
+      env,
+      jobId,
+      adapterFactory,
+      strictMasterFixGates: true,
+      maxInvocationDurationMs: 70,
+      sleepMs: async () => {},
+    });
+    assert.equal(hop1.status, "queued");
+    assert.equal(hop1.continued, true);
+    assert.equal(hop1.nextStep, "outlining");
+    assert.equal(outlineCallCount, 1, "Expected Hop 1 to stop after Attempt 1 and yield before Attempt 2");
+
+    const outStepMid = await db
+      .prepare("SELECT input_json FROM job_steps WHERE job_id = ? AND step_name = 'outlining'")
+      .bind(jobId)
+      .first<{ input_json: string | null }>();
+    const outCp = JSON.parse(outStepMid!.input_json || "{}");
+    assert.equal(outCp.attemptsDone, 1);
+
+    const hop2 = await runArticleJobPipeline({
+      env,
+      jobId,
+      adapterFactory,
+      strictMasterFixGates: true,
+      maxStepsPerInvocation: 1,
+      sleepMs: async () => {},
+    });
+    assert.equal(hop2.status, "queued");
+    assert.equal(hop2.nextStep, "drafting");
+    assert.equal(outlineCallCount, 2, "Expected Hop 2 to resume directly at Attempt 2 without repeating Attempt 1");
+    assert.equal(sawAttempt1FeedbackOnCall2, true);
+  });
+
+  it("Stage 5 drafting saves initial section draft BEFORE yielding during auto-expansion and resumes expansion + SEO/FAQ cleanly", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+    await db
+      .prepare("UPDATE automation_settings SET quality_threshold = 70, min_word_count_standard = 700 WHERE id = 'default'")
+      .run();
+
+    const enc = await encryptSecret("sk-draft-key-123456", MASTER_KEY);
+    await db
+      .prepare(
+        `INSERT INTO providers (id, slug, name, category, protocol, base_url, billing_tier, encrypted_api_key, key_iv, key_mask, is_enabled)
+         VALUES ('prov-d', 'gemini', 'Draft Prov', 'primary', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'free_tier', ?, ?, 'AIza***', 1)`
+      )
+      .bind(enc.ciphertext, enc.iv)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO provider_models (id, provider_id, model_id, display_name, is_enabled, is_free_tier, supports_json, context_window)
+         VALUES ('pm-d', 'prov-d', 'draft-v1', 'Draft V1', 1, 1, 1, 1000000)`
+      )
+      .run();
+    for (const t of ["article_writing", "article_expansion", "seo_optimization", "faq_generation"]) {
+      await db
+        .prepare(
+          `INSERT INTO task_model_routes (id, task_type, provider_id, model_id, priority_order, is_enabled, max_retries, timeout_ms)
+           VALUES (?, ?, 'prov-d', 'draft-v1', 1, 1, 1, 15000)`
+        )
+        .bind(`rt-${t}`, t)
+        .run();
+    }
+
+    const env: WorkerEnv = { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY };
+    const jobId = await createArticleJob(db, {
+      triggerType: "manual",
+      categoryId: "cat-impl",
+      categoryName: "ایمپلنتولوژی",
+      requestedTopic: "ارزیابی استخوان آلوئولار با CBCT در ایمپلنت",
+      contentDepth: "standard",
+      enableImages: false,
+    });
+
+    const refs = makeEndoRefs();
+    const topicPayload = {
+      title: "ارزیابی استخوان آلوئولار با CBCT در ایمپلنت",
+      slug: "cbct-alveolar-implant",
+      subcategory: "CBCT",
+      educationalObjective: "بررسی استخوان آلوئولار با CBCT",
+      keywords: ["CBCT", "ایمپلنت"],
+      seoTitle: "ارزیابی استخوان آلوئولار با CBCT",
+      seoDescription: "تحلیل استخوان آلوئولار با CBCT.",
+      shouldProceed: true,
+    };
+    const researchPayload = { queries: ["CBCT"], references: refs, evidenceQuality: "strong", conflictSummary: "None" };
+    const synthesisPayload = { establishedFacts: ["CBCT [1]."], uncertainties: [], clinicalConsiderations: ["[2]."], educationalGaps: [] };
+    const outlinePayload = {
+      title: topicPayload.title,
+      learningObjectives: ["هدف ۱"],
+      sections: [
+        { heading: "بخش اول ارزیابی سه‌بعدی", subheadings: ["زیربخش"], keyPoints: ["نکته"], mustInclude: ["جزئیات"], targetWordCount: 400, referenceIndices: [1] },
+        { heading: "بخش دوم اجرای جراحی", subheadings: ["زیربخش"], keyPoints: ["نکته"], mustInclude: ["جزئیات"], targetWordCount: 400, referenceIndices: [2] },
+      ],
+      extraSections: [],
+      includeTableOrChecklist: false,
+      keyTakeaways: ["نکته کلیدی"],
+    };
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'queued', current_stage = 'drafting', title = ?, slug = ?
+         WHERE id = ?`
+      )
+      .bind(topicPayload.title, topicPayload.slug, jobId)
+      .run();
+    for (const [step, out] of [
+      ["topic_selection", topicPayload],
+      ["research", researchPayload],
+      ["research_synthesis", synthesisPayload],
+      ["outlining", outlinePayload],
+    ] as const) {
+      await db
+        .prepare(
+          `UPDATE job_steps SET status = 'completed', execution_state = 'completed', output_json = ?
+           WHERE job_id = ? AND step_name = ?`
+        )
+        .bind(JSON.stringify(out), jobId, step)
+        .run();
+    }
+
+    let writeCalls = 0;
+    let expandCalls = 0;
+    const adapterFactory = (): AIProviderAdapter => ({
+      getCapabilities: () => ({ supportsModelDiscovery: false, supportsJsonMode: true, supportsEmbeddings: false, supportsUsageHeaders: false }),
+      listModels: async () => [],
+      testConnection: async () => ({ ok: true, latencyMs: 5, message: "ok" }),
+      classifyError: () => ({ category: "unknown", httpStatus: 500, retryable: false, skipModelImmediately: false, retryAfterSeconds: null, message: "unknown" }),
+      generateText: async (_m, req: { userPrompt?: string }) => {
+        writeCalls++;
+        await new Promise((r) => setTimeout(r, 45));
+        const matchedHeading = String(req.userPrompt || "").match(/"heading":"([^"]+)"/)?.[1] || "";
+        const heading = matchedHeading || "بخش دوم اجرای جراحی";
+        // Section 1 initially short (~130 words < 320 minAccept) to trigger auto-expansion; Section 2 full (>= 360 body words)
+        const words = heading.includes("بخش اول") ? 130 : 420;
+        return {
+          text: `## ${heading}\n\n${makeClinicalPersianParagraph(heading, writeCalls, words)}`,
+          latencyMs: 45,
+          finishReason: "stop",
+          promptTokens: 50,
+          completionTokens: 200,
+          totalTokens: 250,
+          estimatedCostUsd: 0,
+          isCostEstimated: false,
+        };
+      },
+      generateStructuredOutput: async <T>(_m: string, req: { systemPrompt: string; userPrompt: string }) => {
+        const sys = req.systemPrompt || "";
+        const raw = { text: "{}", latencyMs: 30, finishReason: "stop", promptTokens: 40, completionTokens: 150, totalTokens: 190, estimatedCostUsd: 0, isCostEstimated: false };
+        if (sys.includes("Expand and enrich ONLY section")) {
+          expandCalls++;
+          await new Promise((r) => setTimeout(r, 30));
+          return {
+            data: {
+              title: "بخش اول ارزیابی سه‌بعدی",
+              blocks: [
+                { id: "h2-1", type: "heading", value: { text: "بخش اول ارزیابی سه‌بعدی", level: "h2" } },
+                { id: "p-1", type: "text", value: makeClinicalPersianParagraph("گسترش بخش اول", 1, 420) },
+              ],
+            } as unknown as T,
+            raw,
+          };
+        }
+        if (sys.includes("Generate refined Persian SEO")) {
+          return {
+            data: {
+              slug: "cbct-alveolar-implant",
+              summary: "خلاصه بالینی ایمپلنت",
+              seoTitle: "ارزیابی استخوان آلوئولار با CBCT در ایمپلنت",
+              seoDescription: "تحلیل CBCT در ایمپلنت‌های دندانی.",
+              seoKeywords: ["CBCT", "ایمپلنت"],
+              tags: ["ایمپلنتولوژی"],
+            } as unknown as T,
+            raw,
+          };
+        }
+        return {
+          data: {
+            faqs: Array.from({ length: 6 }, (_, i) => ({
+              question: `سوال بالینی ${i + 1} درباره CBCT چیست؟`,
+              answer: "ارزیابی استخوان با CBCT دقت جراحی را افزایش می‌دهد [1].",
+            })),
+          } as unknown as T,
+          raw,
+        };
+      },
+    });
+
+    // Hop 1: Drafts Section 1 short, persists checkpoint immediately, yields BEFORE expansion because remainingMs < 13s
+    const hop1 = await runArticleJobPipeline({
+      env,
+      jobId,
+      adapterFactory,
+      maxInvocationDurationMs: 70,
+      sleepMs: async () => {},
+    });
+    assert.equal(hop1.continued, true);
+    assert.equal(hop1.nextStep, "drafting");
+    assert.equal(writeCalls, 1);
+    assert.equal(expandCalls, 0);
+
+    const cp1Row = await db
+      .prepare("SELECT input_json FROM job_steps WHERE job_id = ? AND step_name = 'drafting'")
+      .bind(jobId)
+      .first<{ input_json: string | null }>();
+    const cp1 = JSON.parse(cp1Row!.input_json || "{}");
+    assert.equal(cp1.completedSections?.length, 1, "Section 1 initial draft must be checkpointed before yielding for expansion");
+    assert.equal(cp1.completedSections[0].expansionCount, 0);
+
+    // Subsequent hops: resume expansion for Section 1, draft Section 2, and complete SEO + FAQ across yields
+    let safetyHops = 0;
+    let finalRes: Awaited<ReturnType<typeof runArticleJobPipeline>> | null = null;
+    while (safetyHops < 8) {
+      safetyHops++;
+      const res = await runArticleJobPipeline({
+        env,
+        jobId,
+        adapterFactory,
+        maxStepsPerInvocation: 1,
+        maxInvocationDurationMs: 250,
+        sleepMs: async () => {},
+      });
+      finalRes = res;
+      if (res.nextStep === "independent_review") break;
+    }
+
+    assert.equal(finalRes?.nextStep, "independent_review");
+    assert.equal(writeCalls, 2, "Neither Section 1 nor Section 2 should ever be re-drafted across hops");
+    assert.equal(expandCalls, 1, "Pending expansion for Section 1 should run exactly once on resume");
+  });
+
+  it("recoverWaitingJobs does not double-dispatch a stalled job via processQueuedJobs in the same Cron tick", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange());
+    await ensureAutomationSeedData(db);
+
+    const jobId = await createArticleJob(db, {
+      triggerType: "manual",
+      categoryId: "cat-impl",
+      categoryName: "ایمپلنتولوژی",
+      requestedTopic: "ارزیابی استخوان با CBCT",
+      contentDepth: "deep",
+    });
+
+    await db
+      .prepare(
+        `UPDATE article_jobs
+         SET status = 'running', current_stage = 'drafting', execution_id = 'exec-stalled-dup',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z',
+             updated_at = '2020-01-01T00:00:00.000Z'
+         WHERE id = ?`
+      )
+      .bind(jobId)
+      .run();
+    await db
+      .prepare(
+        `UPDATE job_steps
+         SET status = 'running', execution_state = 'running', execution_id = 'exec-stalled-dup',
+             last_heartbeat_at = '2020-01-01T00:00:00.000Z',
+             lease_expires_at = '2020-01-01T00:01:00.000Z'
+         WHERE job_id = ? AND step_name = 'drafting'`
+      )
+      .bind(jobId)
+      .run();
+
+    const env: WorkerEnv = { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY };
+    const dispatchedIds: string[] = [];
+    const res = await recoverWaitingJobs(env, {
+      now: new Date("2026-12-18T12:00:00.000Z"),
+      skipInlineExecution: true,
+      dispatchContinuation: async (p) => {
+        dispatchedIds.push(p.jobId);
+      },
+      runPipelineFn: async () => ({ status: "queued" }),
+    });
+
+    assert.equal(res.stalledRecovered, 1);
+    assert.deepEqual(dispatchedIds, [jobId], "Job should be dispatched exactly once (not duplicated by processQueuedJobs)");
+    assert.equal(res.queuedProcessed, 0);
   });
 });

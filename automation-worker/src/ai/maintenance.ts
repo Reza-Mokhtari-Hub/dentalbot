@@ -394,6 +394,7 @@ export async function recoverWaitingJobs(
       checkedCount: 0,
       recoveredCount: 0,
       recoveredJobIds: [] as string[],
+      dispatchedJobIds: [] as string[],
       skippedActiveCount: 0,
     };
   });
@@ -405,7 +406,8 @@ export async function recoverWaitingJobs(
       : await processQueuedJobs(env, {
           now,
           limit: canDispatchIsolated ? 3 : 1,
-          maxInvocationDurationMs: 55_000,
+          maxInvocationDurationMs: canDispatchIsolated ? 25_000 : 35_000,
+          excludeJobIds: stalledRes.dispatchedJobIds,
           adapterFactory: params.adapterFactory,
           dispatchContinuation: params.dispatchContinuation,
           preferContinuationDispatch: params.preferContinuationDispatch ?? true,

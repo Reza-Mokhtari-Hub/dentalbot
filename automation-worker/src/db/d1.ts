@@ -380,6 +380,31 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
       .catch(() => {});
 
     await ensureAdditiveColumns(db, "article_jobs", [
+      { name: "last_heartbeat_at", sqlDef: "TEXT" },
+      { name: "last_progress_at", sqlDef: "TEXT" },
+      { name: "execution_id", sqlDef: "TEXT" },
+      { name: "worker_id", sqlDef: "TEXT" },
+      { name: "next_retry_at", sqlDef: "TEXT" },
+      { name: "stalled_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "pause_reason", sqlDef: "TEXT" },
+      { name: "continuation_hop", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "last_error_code", sqlDef: "TEXT" },
+      { name: "idempotency_key", sqlDef: "TEXT" },
+      { name: "requested_submission_status", sqlDef: "TEXT" },
+      { name: "submission_attempt_id", sqlDef: "TEXT" },
+      { name: "submission_endpoint", sqlDef: "TEXT" },
+      { name: "submission_http_status", sqlDef: "INTEGER" },
+      { name: "remote_post_status", sqlDef: "TEXT" },
+      { name: "submitted_at", sqlDef: "TEXT" },
+      { name: "submission_verification_status", sqlDef: "TEXT" },
+      { name: "submission_verified_at", sqlDef: "TEXT" },
+      { name: "submission_error_details", sqlDef: "TEXT" },
+      { name: "image_diagnostics_json", sqlDef: "TEXT" },
+      { name: "media_preflight_json", sqlDef: "TEXT" },
+      { name: "inline_images_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "needs_review_reason", sqlDef: "TEXT" },
+      { name: "needs_review_at", sqlDef: "TEXT" },
+      { name: "section_reviews_json", sqlDef: "TEXT" },
       { name: "word_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
       { name: "outline_json", sqlDef: "TEXT" },
       { name: "references_json", sqlDef: "TEXT" },
@@ -395,6 +420,47 @@ export async function ensureWorkerRuntimeSchemaAndPrompt(
       { name: "inline_images_plan_json", sqlDef: "TEXT" },
       { name: "expansion_retry_count", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
     ]);
+
+    await ensureAdditiveColumns(db, "job_steps", [
+      { name: "execution_type", sqlDef: "TEXT NOT NULL DEFAULT 'pending'" },
+      { name: "execution_state", sqlDef: "TEXT NOT NULL DEFAULT 'waiting'" },
+      { name: "last_heartbeat_at", sqlDef: "TEXT" },
+      { name: "last_progress_at", sqlDef: "TEXT" },
+      { name: "updated_at", sqlDef: "TEXT" },
+      { name: "attempt_number", sqlDef: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "execution_id", sqlDef: "TEXT" },
+      { name: "worker_id", sqlDef: "TEXT" },
+      { name: "lease_expires_at", sqlDef: "TEXT" },
+      { name: "error_code", sqlDef: "TEXT" },
+      { name: "next_retry_at", sqlDef: "TEXT" },
+      { name: "waiting_reason", sqlDef: "TEXT" },
+      { name: "recovery_metadata_json", sqlDef: "TEXT" },
+    ]);
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS job_continuation_queue (
+           id TEXT PRIMARY KEY,
+           job_id TEXT NOT NULL,
+           step_name TEXT NOT NULL,
+           trigger_source TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'queued',
+           attempts INTEGER NOT NULL DEFAULT 0,
+           max_attempts INTEGER NOT NULL DEFAULT 6,
+           hop INTEGER NOT NULL DEFAULT 0,
+           claim_token TEXT,
+           claimed_by TEXT,
+           claimed_at TEXT,
+           available_at TEXT NOT NULL DEFAULT (datetime('now')),
+           completed_at TEXT,
+           last_error TEXT,
+           created_at TEXT NOT NULL DEFAULT (datetime('now')),
+           updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+           FOREIGN KEY (job_id) REFERENCES article_jobs(id) ON DELETE CASCADE
+         )`
+      )
+      .run()
+      .catch(() => {});
 
     await ensureAdditiveColumns(db, "category_configs", [
       { name: "min_words", sqlDef: "INTEGER" },
