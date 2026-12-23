@@ -183,7 +183,15 @@ function extractGeminiQuotaDetails(message: string): {
   if (!hasProjectOrAccountScope && (lower.includes("per project") || lower.includes("project-wide") || lower.includes("account quota"))) {
     hasProjectOrAccountScope = true;
   }
-  if (!hasModelDimension && !hasProjectOrAccountScope && (lower.includes("per model") || lower.includes("model quota") || lower.includes("for model "))) {
+  if (
+    !hasModelDimension &&
+    !hasProjectOrAccountScope &&
+    (lower.includes("per model") ||
+      lower.includes("model quota") ||
+      lower.includes("for model ") ||
+      /\bmodel:\s*[a-z0-9._-]+/i.test(message || "") ||
+      (lower.includes("limit: 0") && lower.includes("free_tier")))
+  ) {
     hasModelDimension = true;
   }
 
@@ -353,13 +361,20 @@ export function classifyHttpError(
       lower.includes("unsupported parameter") ||
       lower.includes("unknown parameter") ||
       lower.includes("max_tokens") ||
-      lower.includes("system instruction is not enabled"))
+      lower.includes("thinkingbudget") ||
+      lower.includes("thinking_budget") ||
+      lower.includes("thinking config") ||
+      lower.includes("budget 0 is invalid") ||
+      lower.includes("system instruction is not enabled") ||
+      lower.includes("developer instruction is not enabled"))
   ) {
     const param = lower.includes("response_format") || lower.includes("json_object")
       ? "response_format"
       : lower.includes("responsemimetype")
       ? "responseMimeType"
-      : lower.includes("system")
+      : lower.includes("thinking") || lower.includes("budget 0")
+      ? "thinkingConfig"
+      : lower.includes("system") || lower.includes("developer instruction")
       ? "systemPrompt"
       : "parameter";
     return {
@@ -615,7 +630,8 @@ export class GeminiAdapter implements AIProviderAdapter {
   }
 
   async listModels(): Promise<NormalizedModelInfo[]> {
-    const base = this.config.baseUrl.replace(/\/+$/, "");
+    const rawBase = this.config.baseUrl.replace(/\/+$/, "");
+    const base = /^https:\/\/generativelanguage\.googleapis\.com$/i.test(rawBase) ? `${rawBase}/v1beta` : rawBase;
     const { res, rawText: text } = await fetchWithTimeoutAndSsrfCheck(`${base}/models?pageSize=100`, {
       method: "GET",
       headers: {
@@ -640,7 +656,7 @@ export class GeminiAdapter implements AIProviderAdapter {
 
       const lower = modelId.toLowerCase();
       const isTts = lower.includes("tts") || lower.includes("native-audio") || (lower.includes("audio") && !lower.includes("audio-in"));
-      const isImageGen = lower.includes("image") || lower.includes("imagen");
+      const isImageGen = lower.includes("image") || lower.includes("imagen") || lower.includes("nano-banana");
       const isVideoOrMusic = lower.includes("veo") || lower.includes("lyria");
       const isSpecializedNonText =
         lower.includes("robotics") ||
@@ -649,6 +665,12 @@ export class GeminiAdapter implements AIProviderAdapter {
         lower.includes("live-preview") ||
         /-live-\d+/.test(lower) ||
         lower.endsWith("-live") ||
+        lower.includes("antigravity") ||
+        lower.includes("deep-research") ||
+        lower.includes("transcribe") ||
+        lower.includes("gemini-omni") ||
+        lower.includes("omni-flash") ||
+        lower.includes("customtools") ||
         lower === "aqa" ||
         lower.startsWith("aqa-");
       const isEmbed = supportsEmbed;
@@ -845,7 +867,8 @@ export class GeminiAdapter implements AIProviderAdapter {
 
   async generateText(modelId: string, req: GenerateTextRequest): Promise<GenerateTextResponse> {
     const start = Date.now();
-    const base = this.config.baseUrl.replace(/\/+$/, "");
+    const rawBase = this.config.baseUrl.replace(/\/+$/, "");
+    const base = /^https:\/\/generativelanguage\.googleapis\.com$/i.test(rawBase) ? `${rawBase}/v1beta` : rawBase;
     const cleanModel = modelId.replace(/^models\//, "");
 
     const generationConfig: Record<string, unknown> = {};
@@ -911,7 +934,7 @@ export class GeminiAdapter implements AIProviderAdapter {
       if (
         classified.category === "unsupported_parameter" &&
         "thinkingConfig" in generationConfig &&
-        /thinking/i.test(rawText)
+        /thinking|budget/i.test(rawText)
       ) {
         const retryCfg = { ...generationConfig };
         delete retryCfg.thinkingConfig;

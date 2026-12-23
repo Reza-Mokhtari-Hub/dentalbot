@@ -540,6 +540,7 @@ export async function selectModelCandidatesForTask(
       lowerModel.includes("tts") ||
       (lowerModel.includes("audio") && !lowerModel.includes("audio-in")) ||
       lowerModel.includes("imagen") ||
+      lowerModel.includes("nano-banana") ||
       lowerModel.includes("veo") ||
       lowerModel.includes("lyria") ||
       lowerModel.includes("robotics") ||
@@ -548,6 +549,12 @@ export async function selectModelCandidatesForTask(
       lowerModel.includes("live-preview") ||
       /-live-\d+/.test(lowerModel) ||
       lowerModel.endsWith("-live") ||
+      lowerModel.includes("antigravity") ||
+      lowerModel.includes("deep-research") ||
+      lowerModel.includes("transcribe") ||
+      lowerModel.includes("gemini-omni") ||
+      lowerModel.includes("omni-flash") ||
+      lowerModel.includes("customtools") ||
       lowerModel === "aqa" ||
       lowerModel.startsWith("aqa-");
     if (r.supportsTextOutput === 0 || isKnownAudioOrTts) {
@@ -928,6 +935,23 @@ export async function selectModelCandidatesForTask(
     }
     if (b.selectionScore !== a.selectionScore) return b.selectionScore - a.selectionScore;
     if (a.priorityOrder !== b.priorityOrder) return a.priorityOrder - b.priorityOrder;
+    const editorialStabilityRank = (id: string): number => {
+      const l = id.toLowerCase();
+      let score = 0;
+      if (l.includes("gemini-2.5-flash") && !l.includes("lite")) score += 60;
+      else if (l.includes("gemini-3.1-flash-lite") && !l.includes("preview")) score += 58;
+      else if (l.includes("gemini-2.5-flash-lite")) score += 10;
+      else if (l.includes("flash-lite")) score += 48;
+      else if (l.includes("flash")) score += 50;
+      else if (l.includes("gemini-2.5-pro")) score += 42;
+      else if (l.includes("pro")) score += 30;
+      if (l.includes("preview") || l.includes("exp")) score -= 25;
+      if (l.includes("latest")) score -= 5;
+      if (l.includes("gemma")) score -= 35;
+      return score;
+    };
+    const rankDiff = editorialStabilityRank(b.modelId) - editorialStabilityRank(a.modelId);
+    if (rankDiff !== 0) return rankDiff;
     return a.modelId.localeCompare(b.modelId);
   });
 

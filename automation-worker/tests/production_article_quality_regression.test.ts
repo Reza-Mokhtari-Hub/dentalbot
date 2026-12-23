@@ -30,7 +30,11 @@ import {
   runArticleJobPipeline,
 } from "../src/jobs/pipeline.ts";
 import { handleWorkerRequest } from "../src/router.ts";
-import type { AIProviderAdapter } from "../src/providers/adapters.ts";
+import {
+  classifyHttpError,
+  createProviderAdapter,
+  type AIProviderAdapter,
+} from "../src/providers/adapters.ts";
 import {
   buildResearchSubQueries,
   extractCoreDentalQuery,
@@ -1843,7 +1847,7 @@ describe("Production Activity Log CSV Fixes Regression", () => {
     const legacyHealth = (await legacyHealthRes.json()) as any;
     assert.equal(legacyHealth.schemaOk, false);
     assert.ok(Array.isArray(legacyHealth.missingColumns) && legacyHealth.missingColumns.includes("article_jobs.last_heartbeat_at"));
-    assert.equal(legacyHealth.buildTag, "2026-12-20-root-cause-fix");
+    assert.equal(legacyHealth.buildTag, "2026-12-23-production-ready");
 
     await ensureWorkerRuntimeSchemaAndPrompt(legacyDb);
     const healedHealthRes = await handleWorkerRequest(
@@ -1853,6 +1857,71 @@ describe("Production Activity Log CSV Fixes Regression", () => {
     const healedHealth = (await healedHealthRes.json()) as any;
     assert.equal(healedHealth.schemaOk, true);
     assert.deepEqual(healedHealth.missingColumns, []);
+  });
+
+  it("classifies Gemini limit:0/model quota as model-scoped and thinkingBudget/developer instruction as unsupported_parameter", () => {
+    const modelQuotaErr = classifyHttpError(
+      429,
+      "You exceeded your current quota, limit: 0, free_tier_requests, model: gemini-pro-latest"
+    );
+    assert.equal(modelQuotaErr.quotaScope, "model");
+
+    const thinkingErr = classifyHttpError(400, "Budget 0 is invalid. This model only works in thinking mode.");
+    assert.equal(thinkingErr.category, "unsupported_parameter");
+
+    const devInstrErr = classifyHttpError(
+      400,
+      "Developer instruction is not enabled for models/antigravity-preview-05-2026"
+    );
+    assert.equal(devInstrErr.category, "unsupported_parameter");
+  });
+
+  it("excludes non-editorial Gemini models in selection and ranks active stable Flash models ahead of deprecated/preview models", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange(9999));
+    await ensureWorkerRuntimeSchemaAndPrompt(db);
+    await db
+      .prepare(
+        `INSERT INTO providers (id, name, slug, protocol, base_url, billing_tier, is_enabled, encrypted_api_key, key_iv, key_mask)
+         VALUES ('p-gem', 'Google Gemini', 'google-gemini', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'free_tier', 1, 'enc-test', 'iv-test', 'AIza***test')`
+      )
+      .run();
+
+    const modelIds = [
+      "antigravity-preview-05-2026",
+      "deep-research-max-preview-04-2026",
+      "gemini-nano-banana-3",
+      "gemini-omni-1.2-flash",
+      "gemini-3.5-transcribe",
+      "gemini-3.1-pro-preview-customtools",
+      "gemini-2.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-2.5-flash",
+    ];
+    for (const mid of modelIds) {
+      await db
+        .prepare(
+          `INSERT INTO provider_models (id, provider_id, model_id, display_name, is_enabled, is_free_tier, supports_json, supports_text_output)
+           VALUES (?, 'p-gem', ?, ?, 1, 1, 1, 1)`
+        )
+        .bind(`pm-${mid}`, mid, mid)
+        .run();
+    }
+
+    const plan = await selectModelCandidatesForTask(db, "topic_planning", { workersAiAvailable: false });
+    const ids = plan.candidates.map((c) => c.modelId);
+    assert.ok(!ids.includes("antigravity-preview-05-2026"));
+    assert.ok(!ids.includes("deep-research-max-preview-04-2026"));
+    assert.ok(!ids.includes("gemini-nano-banana-3"));
+    assert.ok(!ids.includes("gemini-omni-1.2-flash"));
+    assert.ok(!ids.includes("gemini-3.5-transcribe"));
+    assert.ok(!ids.includes("gemini-3.1-pro-preview-customtools"));
+    assert.equal(ids[0], "gemini-2.5-flash");
+    assert.equal(ids[1], "gemini-3.1-flash-lite");
+
+    assert.ok(MIN_STAGE_BUDGET_MS.research >= 22_000);
+    assert.ok(MIN_STAGE_BUDGET_MS.revision >= 22_000);
+    assert.ok(MIN_STAGE_BUDGET_MS.independent_review >= 20_000);
+    assert.ok(createProviderAdapter);
   });
 });
 

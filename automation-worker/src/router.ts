@@ -456,7 +456,7 @@ export async function handleWorkerRequest(
     return respond({
       ok: true,
       service: "dentalfy-ai-editorial-worker",
-      buildTag: "2026-12-20-root-cause-fix",
+      buildTag: "2026-12-23-production-ready",
       schemaOk: missingColumns.length === 0,
       missingColumns,
       hasSelfBinding: Boolean(env.SELF),

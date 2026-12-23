@@ -282,6 +282,7 @@ function isAudioOrNonEditorialModel(modelId: string, supportsTextOutput: unknown
     lower.includes("tts") ||
     (lower.includes("audio") && !lower.includes("audio-in")) ||
     lower.includes("imagen") ||
+    lower.includes("nano-banana") ||
     lower.includes("veo") ||
     lower.includes("lyria") ||
     lower.includes("robotics") ||
@@ -290,6 +291,12 @@ function isAudioOrNonEditorialModel(modelId: string, supportsTextOutput: unknown
     lower.includes("live-preview") ||
     /-live-\d+/.test(lower) ||
     lower.endsWith("-live") ||
+    lower.includes("antigravity") ||
+    lower.includes("deep-research") ||
+    lower.includes("transcribe") ||
+    lower.includes("gemini-omni") ||
+    lower.includes("omni-flash") ||
+    lower.includes("customtools") ||
     lower === "aqa" ||
     lower.startsWith("aqa-")
   );

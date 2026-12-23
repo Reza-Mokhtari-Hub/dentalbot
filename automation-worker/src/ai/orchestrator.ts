@@ -1066,7 +1066,15 @@ export async function orchestrateAiTask<T = string>(params: {
             durationMs,
           });
 
-          const isKeyRotatableError = shouldRotateApiKeyOnError(classified.category);
+          const isModelScopedQuota =
+            (classified.category === "rate_limit" ||
+              classified.category === "daily_quota" ||
+              classified.category === "monthly_quota" ||
+              classified.category === "quota_exhausted") &&
+            classified.quotaScope === "model";
+          const isKeyRotatableError =
+            shouldRotateApiKeyOnError(classified.category) &&
+            (hasMoreKeysInPool || !isModelScopedQuota);
 
           // If another healthy API key exists in this provider's pool and the error is quota/rate-limit/credits/auth,
           // do NOT burn retry budget waiting on the exhausted key — rotate immediately to the next key!
@@ -1407,6 +1415,39 @@ export async function orchestrateAiTask<T = string>(params: {
     selectedCandidates: selectedSummary,
     rejectedCandidates: plan.rejectedCandidates,
   });
+
+  // If independent review excluded writer models and all remaining candidates failed at runtime,
+  // retry once allowing writer models with an explicit non-independent review warning.
+  if (preferExcludeSet && preferExcludeSet.size > 0 && isIndependentReview) {
+    if (jobId) {
+      await db
+        .prepare(
+          `INSERT INTO job_logs (id, job_id, level, category, provider_id, model_id, error_type, message, details_json)
+           VALUES (?, ?, 'warn', 'model_selection', 'fallback', 'writer_models', 'non_independent_review_fallback', ?, ?)`
+        )
+        .bind(
+          crypto.randomUUID(),
+          jobId,
+          `تمام مدل‌های مستقل برای ${canonicalTask} با خطا مواجه شدند؛ بازبینی به‌صورت موقت با مدل نویسنده (non-independent review) انجام می‌شود.`,
+          JSON.stringify({ excluded_writer_models: Array.from(preferExcludeSet), reason: budgetExceeded ? "budget_exceeded" : "all_independent_failed" })
+        )
+        .run()
+        .catch(() => {});
+    }
+    const failedKeys = new Set<string>(
+      [
+        ...(hardExcludeSet ? Array.from(hardExcludeSet) : []),
+        ...failedModels.map((fm) => `${fm.providerId}::${fm.modelId}`),
+      ]
+    );
+    const fallbackRes = await orchestrateAiTask<T>({
+      ...params,
+      excludeModelKeys: failedKeys,
+      preferExcludeModelKeys: undefined,
+      maxTotalDurationMs: Math.max(8_000, Math.min(maxTotalDurationMs, 15_000)),
+    });
+    return { ...fallbackRes, isIndependentReview: false };
+  }
 
   throw new AllProvidersUnavailableError(
     budgetExceeded

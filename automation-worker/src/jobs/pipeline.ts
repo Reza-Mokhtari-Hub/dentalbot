@@ -220,12 +220,12 @@ export const MAX_CONTINUATION_HOPS = computeMaxContinuationHops({
 
 export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   topic_selection: 18_000,
-  research: 18_000,
+  research: 22_000,
   research_synthesis: 18_000,
-  outlining: 18_000,
-  drafting: 18_000,
-  independent_review: 18_000,
-  revision: 18_000,
+  outlining: 20_000,
+  drafting: 20_000,
+  independent_review: 20_000,
+  revision: 22_000,
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
@@ -5715,7 +5715,10 @@ export async function runArticleJobPipeline(params: {
           preferExcludeModelKeys: writerModelKeys,
           adapterFactory,
           sleepMs: params.sleepMs,
-          maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 30_000),
+          maxTotalDurationMs:
+            typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0
+              ? Math.min(getStepTimeout(currentStep), 20_000)
+              : Math.min(getStepTimeout(currentStep), 30_000),
           heartbeatIntervalMs,
           onProgress: hooks.onProgress,
           shouldAbort: hooks.shouldAbort,
@@ -5927,13 +5930,32 @@ export async function runArticleJobPipeline(params: {
         draftGarbledHits.length > 0 ||
         hasDeterministicGenericityIssues;
 
-      const revisionInputCheckpoint = {
+      let priorRevisedSectionsByIdx: Record<string, DentalfyBlock[]> = {};
+      if (caps.hasStepCheckpointCols) {
+        try {
+          const prevRevRow = await db
+            .prepare("SELECT input_json FROM job_steps WHERE job_id = ? AND step_name = 'revision'")
+            .bind(jobId)
+            .first<{ input_json: string | null }>();
+          if (prevRevRow?.input_json) {
+            const parsedPrevRev = JSON.parse(prevRevRow.input_json);
+            if (parsedPrevRev?.revisedSectionsByIdx && typeof parsedPrevRev.revisedSectionsByIdx === "object") {
+              priorRevisedSectionsByIdx = parsedPrevRev.revisedSectionsByIdx;
+            }
+          }
+        } catch {
+          priorRevisedSectionsByIdx = {};
+        }
+      }
+
+      const revisionInputCheckpoint: Record<string, unknown> = {
         needsRevision: Boolean(resolvedReviewReport.needsRevision),
         reviewIssuesCount: Array.isArray(resolvedReviewReport.issues) ? resolvedReviewReport.issues.length : 0,
         unsupportedClaimsCount: Array.isArray(resolvedReviewReport.unsupportedClaims) ? resolvedReviewReport.unsupportedClaims.length : 0,
         persianIssuesCount: Array.isArray(resolvedReviewReport.persianIssues) ? resolvedReviewReport.persianIssues.length : 0,
         failingSectionHeadings: resolvedReviewReport.failingSectionHeadings || draftGenDiag.failingSectionHeadings,
         draftBlocksCount: Array.isArray(draftArticle?.blocks) ? draftArticle.blocks.length : 0,
+        revisedSectionsByIdx: priorRevisedSectionsByIdx,
       };
       await markStepRunning(db, caps, jobId, currentStep, "revising", {
         ...execCtx,
@@ -5981,8 +6003,25 @@ export async function runArticleJobPipeline(params: {
           let lastProv = "article_editing";
           let lastModel = "section_revision";
           let totalRevLatency = 0;
+          let revisedInHop = 0;
+          const hasBoundedRevInvocation =
+            typeof params.maxInvocationDurationMs === "number" && params.maxInvocationDurationMs > 0;
 
           for (const secIdx of indicesToRevise) {
+            const savedRevisedBlocks = priorRevisedSectionsByIdx[String(secIdx)];
+            if (Array.isArray(savedRevisedBlocks) && savedRevisedBlocks.length > 0) {
+              updatedSections[secIdx].blocks = savedRevisedBlocks;
+              wasRevisedAfterReview = true;
+              continue;
+            }
+            if (revisedInHop > 0) {
+              const revYield = await yieldForContinuationIfBudgetReached("revision", {
+                midStageBudgetMs: 15_000,
+                sectionsExecutedInStage: revisedInHop,
+                budgetOnly: true,
+              });
+              if (revYield) return revYield;
+            }
             const targetSec = updatedSections[secIdx];
             const secPacket = sectionPackets[secIdx];
             const specificReview = secReviewMap.get(targetSec.heading.trim().toLowerCase());
@@ -6014,6 +6053,7 @@ export async function runArticleJobPipeline(params: {
                 `Revise ONLY this single Persian dental H2 section ("${targetSec.heading}") to fix reviewer/specificity issues, eliminate generic filler openers, fix any garbled Persian terminology/orthography, clarify specialized dental terms on first mention, and enrich concrete chairside clinical detail strictly grounded in verified references WITHOUT shortening or summarizing existing valid content. Keep the H2 heading intact. Return JSON with title and blocks. ${BLOCK_FORMAT_INSTRUCTIONS}`,
             });
             const hooks = makeStageAiHooks(currentStep);
+            const revCallBudget = getStepTimeout(currentStep, revisedInHop === 0 && stepsExecutedThisRun === 0);
             const revRes = await executeWithFailover<ArticleDraftPayload>({
               env,
               taskType: "article_editing",
@@ -6021,7 +6061,7 @@ export async function runArticleJobPipeline(params: {
               structured: true,
               adapterFactory,
               sleepMs: params.sleepMs,
-              maxTotalDurationMs: Math.min(getStepTimeout(currentStep), 32_000),
+              maxTotalDurationMs: hasBoundedRevInvocation ? Math.min(revCallBudget, 22_000) : Math.min(revCallBudget, 32_000),
               heartbeatIntervalMs,
               onProgress: hooks.onProgress,
               shouldAbort: hooks.shouldAbort,
@@ -6078,7 +6118,16 @@ export async function runArticleJobPipeline(params: {
                   lastModel = revRes.modelId;
                   totalRevLatency += Number(revRes.raw.latencyMs || 0);
                   updatedSections[secIdx].blocks = candidateSecBlocks;
+                  priorRevisedSectionsByIdx[String(secIdx)] = candidateSecBlocks;
                   wasRevisedAfterReview = true;
+                  if (caps.hasStepCheckpointCols) {
+                    revisionInputCheckpoint.revisedSectionsByIdx = priorRevisedSectionsByIdx;
+                    await db
+                      .prepare("UPDATE job_steps SET input_json = ? WHERE job_id = ? AND step_name = 'revision'")
+                      .bind(JSON.stringify(revisionInputCheckpoint), jobId)
+                      .run()
+                      .catch(() => {});
+                  }
                 } else {
                   await logJob(
                     db,
@@ -6098,6 +6147,7 @@ export async function runArticleJobPipeline(params: {
                 );
               }
             }
+            revisedInHop++;
           }
 
           const splicedBlocks = [
