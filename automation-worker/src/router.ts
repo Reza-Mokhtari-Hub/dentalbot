@@ -5083,7 +5083,7 @@ export async function runScheduledCronTick(
         env,
         jobId,
         maxStepsPerInvocation: undefined,
-        maxInvocationDurationMs: 25_000,
+        maxInvocationDurationMs: 22_000,
         triggerSource: "scheduled_cron",
         dispatchContinuation: undefined,
       });
