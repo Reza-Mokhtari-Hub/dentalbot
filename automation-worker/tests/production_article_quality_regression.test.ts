@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { benchmarkSingleModel } from "../src/ai/benchmarks.ts";
+import { orchestrateAiTask as executeWithFailover } from "../src/ai/orchestrator.ts";
 import { selectModelCandidatesForTask } from "../src/ai/selection.ts";
 import {
   createLocalNodeD1Database,
@@ -33,6 +34,7 @@ import { handleWorkerRequest } from "../src/router.ts";
 import {
   classifyHttpError,
   createProviderAdapter,
+  ProviderApiError,
   type AIProviderAdapter,
 } from "../src/providers/adapters.ts";
 import {
@@ -1922,6 +1924,232 @@ describe("Production Activity Log CSV Fixes Regression", () => {
     assert.ok(MIN_STAGE_BUDGET_MS.revision >= 22_000);
     assert.ok(MIN_STAGE_BUDGET_MS.independent_review >= 20_000);
     assert.ok(createProviderAdapter);
+  });
+
+  it("filters Gemini thought parts, falls back to thinkingLevel=minimal on Gemini 3, and repairs trailing commas/raw newlines in JSON", async () => {
+    const origFetch = globalThis.fetch;
+    const seenThinkingConfigs: unknown[] = [];
+    let callCount = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callCount++;
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      seenThinkingConfigs.push(body?.generationConfig?.thinkingConfig ?? null);
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 400, message: "Invalid thinkingBudget parameter for this model" },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } }
+        );
+      }
+      // Second call uses thinkingLevel: "minimal" and returns a thought part plus JSON with raw newline + trailing comma
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [
+                  { thought: true, text: "Internal reasoning {not valid json}" },
+                  {
+                    text: '{\n  "title": "خط اول\nخط دوم",\n  "items": ["یک", "دو",],\n}',
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 20, totalTokenCount: 30 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const adapter = createProviderAdapter({
+        id: "p-gem-test",
+        name: "Google Gemini",
+        slug: "google-gemini",
+        protocol: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        billingTier: "free_tier",
+        apiKey: "dummy-not-real-key-1234",
+      });
+      const out = await adapter.generateStructuredOutput<{ title: string; items: string[] }>(
+        "gemini-3-flash-preview",
+        {
+          systemPrompt: "sys",
+          userPrompt: "usr",
+          maxOutputTokens: 1000,
+          thinkingBudget: 0,
+        }
+      );
+      assert.deepEqual(seenThinkingConfigs, [{ thinkingBudget: 0 }, { thinkingLevel: "minimal" }]);
+      assert.equal(out.data.title, "خط اول\nخط دوم");
+      assert.deepEqual(out.data.items, ["یک", "دو"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("includes finishReason, length, and redacted preview in malformed_json error diagnostics", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [{ text: "not json at all AIzaSySecretKeyLeakCheck123456" }],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 12, totalTokenCount: 17 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as typeof fetch;
+
+    try {
+      const adapter = createProviderAdapter({
+        id: "p-gem-diag",
+        name: "Google Gemini",
+        slug: "google-gemini",
+        protocol: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        billingTier: "free_tier",
+        apiKey: "dummy-not-real-key-5678",
+      });
+      await assert.rejects(
+        () =>
+          adapter.generateStructuredOutput("gemini-2.5-flash", {
+            systemPrompt: "sys",
+            userPrompt: "usr",
+            maxOutputTokens: 500,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof ProviderApiError);
+          assert.equal(err.classified.category, "malformed_json");
+          assert.match(err.classified.message, /finish=STOP/);
+          assert.match(err.classified.message, /len=\d+/);
+          assert.ok(!err.classified.message.includes("AIzaSySecretKeyLeakCheck123456"));
+          assert.match(err.classified.message, /\[REDACTED\]/);
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("skips same-model malformed_json retry when remaining budget < 6000ms and fails over immediately", async () => {
+    const db = await createLocalNodeD1Database(":memory:", loadMigrationsRange(9999));
+    await ensureWorkerRuntimeSchemaAndPrompt(db);
+    const enc = await encryptSecret("dummy-key-alpha", MASTER_KEY);
+    await db
+      .prepare(
+        `INSERT INTO providers (id, name, slug, protocol, base_url, billing_tier, is_enabled, encrypted_api_key, key_iv, key_mask)
+         VALUES
+           ('p-1', 'Google Gemini', 'google-gemini', 'gemini', 'https://generativelanguage.googleapis.com/v1beta', 'free_tier', 1, ?, ?, 'AIza***1'),
+           ('p-2', 'Mistral AI', 'mistral-ai', 'openai_compatible', 'https://api.mistral.ai/v1', 'free_tier', 1, ?, ?, 'mst***2')`
+      )
+      .bind(enc.ciphertext, enc.iv, enc.ciphertext, enc.iv)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO provider_models (id, provider_id, model_id, display_name, is_enabled, is_free_tier, supports_json, supports_text_output)
+         VALUES
+           ('m-1', 'p-1', 'gemini-2.5-flash', 'Gemini 2.5 Flash', 1, 1, 1, 1),
+           ('m-2', 'p-2', 'mistral-small-latest', 'Mistral Small', 1, 1, 1, 1)`
+      )
+      .run();
+
+    const calls: string[] = [];
+    const res = await executeWithFailover<{ ok: boolean }>({
+      env: { DB: db, ENCRYPTION_MASTER_KEY: MASTER_KEY },
+      taskType: "topic_planning",
+      structured: true,
+      skipOutputValidation: true,
+      maxTotalDurationMs: 4_500,
+      request: { systemPrompt: "sys", userPrompt: "usr", maxOutputTokens: 1000 },
+      adapterFactory: (cfg: { id: string }) => ({
+        getCapabilities: () => ({
+          supportsModelDiscovery: false,
+          supportsJsonMode: true,
+          supportsEmbeddings: false,
+          supportsUsageHeaders: false,
+        }),
+        getRateLimitStatus: () => ({ state: "UNKNOWN", remainingRequests: null, remainingTokens: null, resetAt: null }),
+        classifyError: classifyHttpError,
+        discoverModels: async () => [],
+        validateCredentials: async () => ({ valid: true, httpStatus: 200, message: "ok", latencyMs: 1 }),
+        listModels: async () => [],
+        testConnection: async () => ({ ok: true, latencyMs: 1, httpStatus: 200, message: "ok" }),
+        generate: async () => ({
+          text: "",
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          latencyMs: 1,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        }),
+        generateText: async () => ({
+          text: "",
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          latencyMs: 1,
+          estimatedCostUsd: 0,
+          isCostEstimated: true,
+        }),
+        generateStructuredOutput: async (modelId: string) => {
+          calls.push(`${cfg.id}:${modelId}`);
+          if (cfg.id === "p-1") {
+            throw new ProviderApiError({
+              category: "malformed_json",
+              httpStatus: 200,
+              retryable: true,
+              skipModelImmediately: false,
+              retryAfterSeconds: 1,
+              message: "Model returned invalid JSON structure (finish=STOP, len=50)",
+            });
+          }
+          return {
+            data: { ok: true } as any,
+            raw: {
+              text: '{"ok":true}',
+              promptTokens: 5,
+              completionTokens: 5,
+              totalTokens: 10,
+              latencyMs: 10,
+              estimatedCostUsd: 0,
+              isCostEstimated: true,
+            },
+          };
+        },
+      }),
+    });
+
+    assert.equal(res.output.ok, true);
+    assert.deepEqual(calls, ["p-1:gemini-2.5-flash", "p-2:mistral-small-latest"]);
+  });
+
+  it("caps topic_planning timeout to preserve waitUntil headroom while setting maxOutputTokens to 3000", async () => {
+    const pipelineSrc = fs.readFileSync(
+      new URL("../src/jobs/pipeline.ts", import.meta.url),
+      "utf8"
+    );
+    const routerSrc = fs.readFileSync(
+      new URL("../src/router.ts", import.meta.url),
+      "utf8"
+    );
+    assert.match(pipelineSrc, /stepName === "topic_selection"\s*\?\s*19_000/);
+    assert.match(pipelineSrc, /taskType: "topic_planning"[\s\S]{0,400}maxOutputTokens: 3000/);
+    assert.match(routerSrc, /action === "retry" \? "manual_retry" : "manual_resume"/);
+    const waitUntil25Count = (routerSrc.match(/options\?\.waitUntil \? 25_000/g) || []).length;
+    assert.equal(waitUntil25Count, 0);
+    const waitUntil22Count = (routerSrc.match(/options\?\.waitUntil \? 22_000/g) || []).length;
+    assert.ok(waitUntil22Count >= 3);
   });
 });
 

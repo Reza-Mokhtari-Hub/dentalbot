@@ -586,7 +586,12 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
     assert.equal(resumeRes.status, 200);
     await Promise.all(bgPromises);
 
-    const doneJob = await env.DB.prepare("SELECT status, pause_reason FROM article_jobs WHERE id = ?").bind(jobId).first<any>();
+    // Under the safe 22s HTTP waitUntil budget, heavy stages (e.g., revision) cleanly yield to a fresh invocation.
+    let doneJob = await env.DB.prepare("SELECT status, pause_reason FROM article_jobs WHERE id = ?").bind(jobId).first<any>();
+    for (let hop = 0; hop < 4 && doneJob?.status === "queued"; hop++) {
+      await processQueuedJobs(env, { adapterFactory, researchProviderOverride });
+      doneJob = await env.DB.prepare("SELECT status, pause_reason FROM article_jobs WHERE id = ?").bind(jobId).first<any>();
+    }
     assert.equal(doneJob.status, "completed");
     assert.equal(doneJob.pause_reason, null);
     assert.equal(stageTracker.filter((s) => s === "topic_selection").length, 1, "Completed checkpoint must never be re-run after Pause+Resume");
@@ -1444,7 +1449,7 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
       enableImages: false,
     });
 
-    // Even with a tight 24s invocation budget and prior sync delay, topic_planning must receive >= 25_000ms (never 6000ms)
+    // Even with a tight 24s invocation budget and prior sync delay, topic_planning must receive >= 19_000ms (never 6000ms) while preserving waitUntil headroom
     const stage1Res = await runArticleJobPipeline({
       env,
       jobId,
@@ -1454,7 +1459,7 @@ describe("Production Workflow Reliability, Revision Recovery & Dentalfy Validati
       researchProviderOverride: createResearchOverride(),
     });
     assert.equal(stage1Res.status, "queued");
-    assert.ok(topicTimeoutMs >= 22_000, `Expected topic_planning timeoutMs >= 22000ms (25s floor minus 1.5s cap), got ${topicTimeoutMs}ms`);
+    assert.ok(topicTimeoutMs >= 19_000, `Expected topic_planning timeoutMs >= 19000ms (safe waitUntil floor), got ${topicTimeoutMs}ms`);
 
     // Verify subrequestHopCapReached does NOT yield right before local duplicate_check after 3 steps (revision + reference_check wait: drafting -> review -> ref_check)
     const localJobId = await createArticleJob(env.DB, {

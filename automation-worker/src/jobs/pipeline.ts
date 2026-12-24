@@ -229,7 +229,7 @@ export const MIN_STAGE_BUDGET_MS: Record<string, number> = {
   reference_check: 2_500,
   duplicate_check: 2_500,
   quality_evaluation: 2_500,
-  dentalfy_submission: 24_000,
+  dentalfy_submission: 20_000,
 };
 
 interface SchemaCapabilities {
@@ -3440,15 +3440,15 @@ export async function runArticleJobPipeline(params: {
           params.stepTimeoutMs || isTinyTestBudget || !allowInitialFloor
             ? 100
             : stepName === "dentalfy_submission"
-            ? 22_000
-            : stepName === "topic_selection"
-            ? 25_000
-            : AI_STAGES.has(stepName)
             ? 20_000
+            : stepName === "topic_selection"
+            ? 19_000
+            : AI_STAGES.has(stepName)
+            ? 18_000
             : stepName === "research"
             ? 16_000
             : 6_000;
-        const safeCap = Math.max(minFloor, remainingMs - 1_500);
+        const safeCap = Math.max(minFloor, remainingMs - 2_000);
         return Math.min(baseTimeout, safeCap);
       }
       return baseTimeout;
@@ -3575,7 +3575,7 @@ export async function runArticleJobPipeline(params: {
           heartbeatIntervalMs,
           onProgress: hooks.onProgress,
           shouldAbort: hooks.shouldAbort,
-          request: { systemPrompt: sysPrompt, userPrompt, maxOutputTokens: 2000 },
+          request: { systemPrompt: sysPrompt, userPrompt, maxOutputTokens: 3000 },
         });
         modelsUsed.add(`${res.providerName}:${res.modelId}`);
         await recordStageAiOutcome("topic_selection", "topic_planning", res);

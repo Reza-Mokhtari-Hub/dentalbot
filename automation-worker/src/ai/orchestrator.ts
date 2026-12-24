@@ -1203,6 +1203,11 @@ export async function orchestrateAiTask<T = string>(params: {
             !validationCorrectionTried &&
             attempt < maxLoopAttempts;
 
+          const remainingMsForRetry = deadlineMs - Date.now();
+          const minRetryHeadroomMs =
+            isTruncationRetry || isOutputAdaptable
+              ? 6_000
+              : (classified.retryAfterSeconds ?? 2) * 1000 + 500;
           const canShortRetry =
             (isTruncationRetry ||
               isOutputAdaptable ||
@@ -1210,7 +1215,7 @@ export async function orchestrateAiTask<T = string>(params: {
                 !classified.skipModelImmediately &&
                 attempt < maxAttempts &&
                 (classified.retryAfterSeconds === null || classified.retryAfterSeconds <= 8))) &&
-            Date.now() + (isTruncationRetry || isOutputAdaptable ? 400 : (classified.retryAfterSeconds ?? 2) * 1000 + 500) < deadlineMs;
+            remainingMsForRetry >= minRetryHeadroomMs;
 
           if (canShortRetry) {
             if (isTruncationRetry) {

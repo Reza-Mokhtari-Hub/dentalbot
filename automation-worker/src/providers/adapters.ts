@@ -561,6 +561,82 @@ function extractBalancedJsonSubstring(text: string): string | null {
   return null;
 }
 
+function sanitizeJsonControlCharsAndTrailingCommas(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code === 0x0a) {
+        out += "\\n";
+        continue;
+      }
+      if (code === 0x0d) {
+        out += "\\r";
+        continue;
+      }
+      if (code === 0x09) {
+        out += "\\t";
+        continue;
+      }
+      if (code < 0x20) {
+        out += " ";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < input.length && (input[j] === " " || input[j] === "\t" || input[j] === "\n" || input[j] === "\r")) {
+        j++;
+      }
+      if (input[j] === "}" || input[j] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function formatMalformedJsonDiagnostic(raw: GenerateTextResponse, parseErr?: unknown): string {
+  const finish = raw.finishReason || "unknown";
+  const textLen = raw.text ? raw.text.length : 0;
+  const preview = (raw.text || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/(?:AIza[0-9A-Za-z_-]{10,}|sk-[0-9A-Za-z_-]{10,}|Bearer\s+\S+)/gi, "[REDACTED]")
+    .trim()
+    .slice(0, 100);
+  const reason = parseErr instanceof Error ? parseErr.message.slice(0, 80) : "";
+  const parts = [`finish=${finish}`, `len=${textLen}`];
+  if (reason) parts.push(`parseErr=${reason}`);
+  if (preview) parts.push(`preview="${preview}"`);
+  return parts.join(", ");
+}
+
 function parseJsonSafely<T>(rawText: string): T {
   const cleaned = rawText
     .trim()
@@ -571,9 +647,25 @@ function parseJsonSafely<T>(rawText: string): T {
   try {
     return JSON.parse(cleaned) as T;
   } catch (err) {
+    const repairedCleaned = sanitizeJsonControlCharsAndTrailingCommas(cleaned);
+    if (repairedCleaned !== cleaned) {
+      try {
+        return JSON.parse(repairedCleaned) as T;
+      } catch {
+        // Fall through to balanced substring extraction
+      }
+    }
     const extracted = extractBalancedJsonSubstring(cleaned);
     if (extracted) {
-      return JSON.parse(extracted) as T;
+      try {
+        return JSON.parse(extracted) as T;
+      } catch (extractErr) {
+        const repairedExtracted = sanitizeJsonControlCharsAndTrailingCommas(extracted);
+        if (repairedExtracted !== extracted) {
+          return JSON.parse(repairedExtracted) as T;
+        }
+        throw extractErr;
+      }
     }
     throw err;
   }
@@ -936,11 +1028,33 @@ export class GeminiAdapter implements AIProviderAdapter {
         "thinkingConfig" in generationConfig &&
         /thinking|budget/i.test(rawText)
       ) {
-        const retryCfg = { ...generationConfig };
-        delete retryCfg.thinkingConfig;
-        const retryOut = await sendGeminiRequest(retryCfg);
-        res = retryOut.res;
-        rawText = retryOut.rawText;
+        let retryDone = false;
+        if (cleanModel.toLowerCase().includes("gemini-3")) {
+          const minimalCfg = {
+            ...generationConfig,
+            thinkingConfig: { thinkingLevel: "minimal" },
+          };
+          const minimalOut = await sendGeminiRequest(minimalCfg);
+          if (minimalOut.res.ok) {
+            res = minimalOut.res;
+            rawText = minimalOut.rawText;
+            retryDone = true;
+          } else {
+            const minClassified = this.classifyError(minimalOut.res.status, minimalOut.rawText, minimalOut.res.headers);
+            if (minClassified.category !== "unsupported_parameter") {
+              res = minimalOut.res;
+              rawText = minimalOut.rawText;
+              retryDone = true;
+            }
+          }
+        }
+        if (!retryDone) {
+          const retryCfg = { ...generationConfig };
+          delete retryCfg.thinkingConfig;
+          const retryOut = await sendGeminiRequest(retryCfg);
+          res = retryOut.res;
+          rawText = retryOut.rawText;
+        }
       }
     }
 
@@ -954,7 +1068,8 @@ export class GeminiAdapter implements AIProviderAdapter {
     const truncated = finishReason === "MAX_TOKENS";
     const candidateText =
       firstCandidate?.content?.parts
-        ?.map((p: any) => p?.text || "")
+        ?.filter((p: any) => !p?.thought && typeof p?.text === "string")
+        .map((p: any) => p.text)
         .join("") || "";
 
     if (!candidateText.trim()) {
@@ -1007,7 +1122,7 @@ export class GeminiAdapter implements AIProviderAdapter {
     try {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
-    } catch {
+    } catch (parseErr) {
       if (raw.truncated || raw.finishReason === "MAX_TOKENS") {
         throw new ProviderApiError({
           category: "output_truncated",
@@ -1024,7 +1139,7 @@ export class GeminiAdapter implements AIProviderAdapter {
         retryable: true,
         skipModelImmediately: false,
         retryAfterSeconds: 1,
-        message: "Model returned invalid JSON structure",
+        message: `Model returned invalid JSON structure (${formatMalformedJsonDiagnostic(raw, parseErr)})`,
       });
     }
   }
@@ -1463,7 +1578,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
     try {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
-    } catch {
+    } catch (parseErr) {
       if (raw.truncated || raw.finishReason === "length") {
         throw new ProviderApiError({
           category: "output_truncated",
@@ -1480,7 +1595,7 @@ export class OpenAICompatibleAdapter implements AIProviderAdapter {
         retryable: true,
         skipModelImmediately: false,
         retryAfterSeconds: 1,
-        message: "Model returned malformed JSON output",
+        message: `Model returned malformed JSON output (${formatMalformedJsonDiagnostic(raw, parseErr)})`,
       });
     }
   }
@@ -1779,7 +1894,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
     try {
       const data = parseJsonSafely<T>(raw.text);
       return { data, raw };
-    } catch {
+    } catch (parseErr) {
       if (raw.truncated) {
         throw new ProviderApiError({
           category: "output_truncated",
@@ -1796,7 +1911,7 @@ export class AnthropicAdapter implements AIProviderAdapter {
         retryable: true,
         skipModelImmediately: false,
         retryAfterSeconds: 1,
-        message: "Anthropic returned invalid JSON",
+        message: `Anthropic returned invalid JSON (${formatMalformedJsonDiagnostic(raw, parseErr)})`,
       });
     }
   }
@@ -2283,14 +2398,24 @@ export class CloudflareWorkersAIAdapter implements AIProviderAdapter {
     });
     try {
       return { data: parseJsonSafely<T>(raw.text), raw };
-    } catch {
+    } catch (parseErr) {
+      if (raw.truncated) {
+        throw new ProviderApiError({
+          category: "output_truncated",
+          httpStatus: 200,
+          retryable: true,
+          skipModelImmediately: false,
+          retryAfterSeconds: 0,
+          message: `Workers AI structured output truncated (finishReason=${raw.finishReason || "length"})`,
+        });
+      }
       throw new ProviderApiError({
         category: "malformed_json",
         httpStatus: 200,
         retryable: true,
         skipModelImmediately: false,
         retryAfterSeconds: 1,
-        message: "Workers AI returned malformed JSON",
+        message: `Workers AI returned malformed JSON (${formatMalformedJsonDiagnostic(raw, parseErr)})`,
       });
     }
   }
